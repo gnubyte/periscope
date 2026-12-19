@@ -104,3 +104,7 @@ This runs labeling, trace, breakpoints, compare, skills, and weight edit and und
 ```bash
 .venv/bin/python tests/api_smoke.py wait labels trace debug skills weights export
 ```
+
+## License
+
+Public domain, under the [Unlicense](LICENSE). Use, copy, modify, sell or redistribute it for any purpose, with no attribution required. Third-party components keep their own licenses: Electron, PyTorch, FastAPI and the other dependencies bundled in the release builds, and the model weights you load, which follow their publishers' terms.
