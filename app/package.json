@@ -1,7 +1,7 @@
 {
   "name": "periscope",
   "productName": "Periscope",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Open up an LLM: map, label, trace, freeze, edit and transplant its parts.",
   "main": "main.js",
   "scripts": {
