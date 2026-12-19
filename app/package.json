@@ -24,6 +24,7 @@
         "dmg"
       ],
       "category": "public.app-category.developer-tools",
+      "identity": null,
       "extraResources": [
         {
           "from": "../engine/dist/periscope-engine",

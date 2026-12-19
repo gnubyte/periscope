@@ -20,8 +20,29 @@ const python = fs.existsSync(venvPy) ? venvPy : py;
 const pip = (args) => { console.log('> pip', args.join(' ')); execFileSync(python, ['-m', 'pip', ...args], { cwd: engineDir, stdio: 'inherit' }); };
 pip(['install', '-q', '-r', 'requirements.txt', 'pyinstaller>=6']);
 
+// Python's build-config module (_sysconfigdata_*) records where Python was installed, which is usually under the
+// builder's home folder (e.g. /Users/<name>/...). Bundle a copy with that prefix replaced so release builds don't
+// carry the builder's username. Nothing in the engine reads these values at runtime.
+const sanitized = path.join('build', 'sanitized');
+fs.rmSync(path.join(engineDir, sanitized), { recursive: true, force: true });
+fs.mkdirSync(path.join(engineDir, sanitized), { recursive: true });
+execFileSync(python, ['-c', `
+import os, sys, sysconfig, importlib
+name = getattr(sysconfig, '_get_sysconfigdata_name', lambda: None)()
+if name:
+    try: mod = importlib.import_module(name)
+    except ImportError: mod = None
+    if mod and getattr(mod, '__file__', None):
+        src = open(mod.__file__, encoding='utf-8').read()
+        home = os.path.expanduser('~')
+        out = src.replace(sys.base_prefix, '/opt/python').replace(home, '/home/builder')
+        open(os.path.join(sys.argv[1], name + '.py'), 'w', encoding='utf-8').write(out)
+        print('sanitized', name, '(' + str(src.count(home)) + ' home-folder paths replaced)')
+`, sanitized], { cwd: engineDir, stdio: 'inherit' });
+
 execFileSync(python, [
   '-m', 'PyInstaller', 'run_engine.py',
+  '--paths', sanitized,
   '--name', 'periscope-engine',
   '--onedir', '--noconfirm', '--clean',
   '--paths', '.',

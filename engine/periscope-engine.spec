@@ -15,7 +15,7 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 a = Analysis(
     ['run_engine.py'],
-    pathex=['.'],
+    pathex=['build/sanitized', '.'],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
