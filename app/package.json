@@ -1,0 +1,77 @@
+{
+  "name": "periscope",
+  "productName": "Periscope",
+  "version": "0.1.0",
+  "description": "Open up an LLM: map, label, trace, freeze, edit and transplant its parts.",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build:engine": "node scripts/build-engine.js",
+    "dist:mac": "npm run build:engine && electron-builder --mac",
+    "dist:win": "electron-builder --win nsis zip --x64",
+    "dist:win:zip": "electron-builder --win zip --x64"
+  },
+  "build": {
+    "appId": "dev.periscope.app",
+    "productName": "Periscope",
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**"
+    ],
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.developer-tools",
+      "extraResources": [
+        {
+          "from": "../engine/dist/periscope-engine",
+          "to": "engine",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ]
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "extraResources": [
+        {
+          "from": "../engine/periscope",
+          "to": "engine-src/periscope",
+          "filter": [
+            "**/*.py"
+          ]
+        },
+        {
+          "from": "../engine/requirements.txt",
+          "to": "engine-src/requirements.txt"
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false
+    }
+  },
+  "devDependencies": {
+    "electron": "^39.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "author": "Periscope"
+}

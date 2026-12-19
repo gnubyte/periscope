@@ -1,0 +1,9 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+const q = new URLSearchParams(location.search);
+contextBridge.exposeInMainWorld('periscope', {
+  port: Number(q.get('port')) || 8977,
+  platform: q.get('platform') || process.platform,
+  // First-run / startup progress from the main process (setup.html).
+  onSetup: (cb) => ipcRenderer.on('setup', (_e, msg) => cb(msg)),
+});

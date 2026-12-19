@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src http://127.0.0.1:* http://localhost:*; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>Periscope</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="window" id="win">
+  <header class="titlebar">
+    <div class="lights"><i></i><i></i><i></i></div>
+    <div class="brand"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg>Periscope</div>
+    <div class="model-pill" id="modelPill" title="Switch model"><span class="dot"></span><b class="mono" id="pillName">No model</b><span class="sub" id="pillSub"></span><span class="dim">▾</span></div>
+    <div class="spacer"></div>
+    <div class="seg plain-toggle" id="plainToggle" title="Explain things in plain English, or show the technical terms"><button data-p="1">Plain English</button><button data-p="0">Technical</button></div>
+    <div class="search"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="search" placeholder="Find component, label or tensor…" style="flex:1;background:none;border:0;color:var(--text);outline:none;font:inherit"><kbd>⌘K</kbd></div>
+  </header>
+  <div class="body">
+    <nav class="rail" id="rail"></nav>
+    <aside class="sidebar" id="sidebar"></aside>
+    <main class="main" id="main"></main>
+    <aside class="inspector" id="inspector"></aside>
+  </div>
+  <footer class="statusbar" id="statusbar"></footer>
+</div>
+<div id="overlay"></div>
+<div id="tip"></div>
+<script src="plain.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

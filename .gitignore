@@ -1,0 +1,18 @@
+# dependencies and build output
+node_modules/
+app/dist/
+engine/.venv/
+engine/dist/
+engine/build/
+__pycache__/
+*.pyc
+
+# local / editor / tool state
+.DS_Store
+.claude/
+.env
+*.log
+
+# model files never belong in the repo
+*.gguf
+*.safetensors
