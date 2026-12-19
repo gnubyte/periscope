@@ -6,7 +6,7 @@
 //      On first run it creates a Python venv in the user data folder and installs the requirements.
 //   3. Development: ../engine/.venv (or PERISCOPE_PYTHON).
 // PERISCOPE_ENGINE_MODE=source forces (2), which is how the first-run setup is tested on macOS.
-const { app, BrowserWindow, dialog, shell } = require('electron');
+const { app, BrowserWindow, dialog, shell, ipcMain } = require('electron');
 const { spawn, execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -133,6 +133,20 @@ async function startEngine() {
     });
   });
 }
+
+/* ---------------------------------------------------------------- native pickers for model files and folders */
+ipcMain.handle('pick-model-file', async () => {
+  const r = await dialog.showOpenDialog(win, {
+    title: 'Open a model file', buttonLabel: 'Open model', properties: ['openFile'],
+    filters: [{ name: 'GGUF model', extensions: ['gguf'] }, { name: 'All files', extensions: ['*'] }],
+  });
+  return r.canceled ? null : r.filePaths[0];
+});
+ipcMain.handle('pick-model-folder', async () => {
+  const r = await dialog.showOpenDialog(win, { title: 'Add a folder of models', buttonLabel: 'Add folder', properties: ['openDirectory'] });
+  return r.canceled ? null : r.filePaths[0];
+});
+ipcMain.handle('reveal-path', (_e, p) => { if (typeof p === 'string' && fs.existsSync(p)) shell.showItemInFolder(p); });
 
 function createWindow() {
   win = new BrowserWindow({

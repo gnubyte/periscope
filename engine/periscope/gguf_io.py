@@ -311,3 +311,219 @@ def ollama_create(name: str, gguf_path: str, renderer: str | None, parser: str |
     if p.returncode != 0:
         raise RuntimeError(p.stderr.strip() or p.stdout.strip())
     return p.stdout.strip()
+
+
+# ---------------------------------------------------------------------------- GGUF files outside Ollama
+# Other apps keep plain .gguf files on disk: the Hugging Face cache, Atomic Chat and Jan (both keep a settings.json
+# whose data_folder holds llamacpp/models/<org>/<model>/model.gguf), LM Studio, GPT4All and llama.cpp's own cache.
+
+def _app_support_dirs() -> list[Path]:
+    h = Path.home()
+    out = [h / "Library" / "Application Support", h / ".config", h / ".local" / "share"]
+    for env in ("APPDATA", "LOCALAPPDATA"):
+        if os.environ.get(env):
+            out.append(Path(os.environ[env]))
+    return out
+
+
+def known_model_folders() -> list[dict]:
+    """Model folders of common local-AI apps that exist on this machine: [{label, path}]."""
+    h, out = Path.home(), []
+
+    def add(label, p):
+        p = Path(p)
+        try:
+            if p.is_dir() and all(Path(o["path"]).resolve() != p.resolve() for o in out):
+                out.append({"label": label, "path": str(p)})
+        except OSError:
+            pass
+    for env in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        if os.environ.get(env):
+            add("Hugging Face", os.environ[env])
+    if os.environ.get("HF_HOME"):
+        add("Hugging Face", Path(os.environ["HF_HOME"]) / "hub")
+    add("Hugging Face", h / ".cache" / "huggingface" / "hub")
+    for base in _app_support_dirs():
+        for app_dir, label in (("Atomic-Chat", "Atomic Chat"), ("chat.atomic.app", "Atomic Chat"), ("Atomic Chat", "Atomic Chat"),
+                               ("Jan", "Jan"), ("jan.ai.app", "Jan")):
+            d = base / app_dir
+            datas = [d / "data", d]
+            try:
+                df = json.loads((d / "settings.json").read_text()).get("data_folder")
+                if df:
+                    datas.insert(0, Path(df))
+            except Exception:
+                pass
+            for data in datas:
+                add(label, data / "llamacpp" / "models")
+        add("GPT4All", base / "nomic.ai" / "GPT4All")
+        add("llama.cpp", base / "llama.cpp")
+    add("LM Studio", h / ".lmstudio" / "models")
+    add("LM Studio", h / ".cache" / "lm-studio" / "models")
+    add("llama.cpp", h / "Library" / "Caches" / "llama.cpp")
+    add("llama.cpp", h / ".cache" / "llama.cpp")
+    return out
+
+
+def total_memory() -> int:
+    """Physical memory in bytes (unified memory on Apple Silicon), or 0 if unknown."""
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, ValueError, OSError):
+        pass
+    try:   # Windows
+        import ctypes
+
+        class MS(ctypes.Structure):
+            _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(n, ctypes.c_ulonglong) for n in
+                        ("total", "avail", "tpage", "apage", "tvirt", "avirt", "aext")]
+        m = MS(); m.len = ctypes.sizeof(MS)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        return int(m.total)
+    except Exception:
+        return 0
+
+
+def _params_from_label(label) -> float:
+    """'2B' -> 2e9, '1B-a400M' -> 1e9, '8x7B' -> 56e9, '461M' -> 4.61e8; 0 when unknown."""
+    m = re.match(r"\s*(?:(\d+)x)?([\d.]+)\s*([KMBT])", str(label or ""), re.I)
+    if not m:
+        return 0.0
+    mult = {"K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}[m.group(3).upper()]
+    return float(m.group(2)) * mult * (int(m.group(1)) if m.group(1) else 1)
+
+
+_FILE_TYPE = {}
+
+
+def _quant_name(ft) -> str | None:
+    if ft is None:
+        return None
+    if not _FILE_TYPE:
+        try:
+            from gguf import LlamaFileType
+            _FILE_TYPE.update({int(e.value): e.name.replace("MOSTLY_", "") for e in LlamaFileType})
+        except Exception:
+            pass
+    return _FILE_TYPE.get(int(ft), f"type {ft}")
+
+
+_META_CACHE: dict = {}
+
+
+def gguf_file_info(path: str) -> dict:
+    """Header facts about one .gguf file (cached by path + mtime)."""
+    key = (path, os.path.getmtime(path))
+    if key not in _META_CACHE:
+        info = {}
+        try:
+            meta = quick_meta(path)
+            f = meta.get
+            arch = f("general.architecture")
+            info = {"arch": arch, "layers": f(f"{arch}.block_count"), "d_model": f(f"{arch}.embedding_length"),
+                    "experts": f(f"{arch}.expert_count"), "parameter_size": f("general.size_label"),
+                    "title": f("general.name"), "gguf_type": f("general.type"), "quantization": _quant_name(f("general.file_type"))}
+        except Exception as e:
+            info = {"error": f"Not a readable GGUF file ({e.__class__.__name__})"}
+        _META_CACHE[key] = info
+    return dict(_META_CACHE[key])
+
+
+_SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.I)
+_GENERIC = {"model", "ggml-model", "weights", "main"}
+
+
+def _display_name(p: Path, root: Path, label: str) -> str:
+    try:
+        rel = p.relative_to(root).parts
+    except ValueError:
+        rel = p.parts[-3:]
+    if label == "Hugging Face" and rel and rel[0].startswith("models--"):   # models--org--repo/snapshots/<rev>/file
+        repo = rel[0][len("models--"):].replace("--", "/")
+        return f"{repo} · {p.stem}"
+    if p.stem.lower() in _GENERIC and len(rel) >= 2:
+        return "/".join(rel[-3:-1]) if len(rel) >= 3 else rel[-2]
+    return p.stem
+
+
+def describe_file(path: str, label: str = "File", root: str | None = None) -> dict:
+    """A picker entry for one .gguf file."""
+    p = Path(path)
+    item = {"name": _display_name(p, Path(root) if root else p.parent, label), "path": str(p), "source": "file",
+            "where": label, "size": p.stat().st_size if p.exists() else 0}
+    item.update(gguf_file_info(str(p)))
+    sm = _SPLIT.search(p.name)
+    if sm:
+        item["split"] = int(sm.group(2))
+    need = _params_from_label(item.get("parameter_size")) or item["size"] * 2   # int8 in memory ≈ 1 byte per weight
+    item["mem_need"] = int(need * 1.1)
+    return item
+
+
+def _walk_gguf(root: Path, max_depth: int = 7, limit: int = 400):
+    root_depth = len(root.parts)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+        if len(Path(dirpath).parts) - root_depth >= max_depth:
+            dirnames[:] = []
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "blobs"]
+        for fn in filenames:
+            if fn.lower().endswith(".gguf"):
+                yield Path(dirpath) / fn
+                limit -= 1
+                if limit <= 0:
+                    return
+
+
+def _hf_safetensors(root: Path) -> list[dict]:
+    """Hugging Face repos in the cache that hold only .safetensors weights (listed so people know why they can't open)."""
+    out = []
+    try:
+        repos = [d for d in root.iterdir() if d.name.startswith("models--")]
+    except OSError:
+        return out
+    for repo in repos:
+        snaps = sorted((repo / "snapshots").glob("*"), key=lambda s: s.stat().st_mtime, reverse=True) if (repo / "snapshots").is_dir() else []
+        for s in snaps[:1]:
+            files = [f.name for f in s.iterdir()]
+            if any(f.endswith(".safetensors") for f in files) and not any(f.lower().endswith(".gguf") for f in files):
+                out.append({"name": repo.name[len("models--"):].replace("--", "/"), "path": str(s), "source": "file",
+                            "where": "Hugging Face", "format": "safetensors", "size": 0})
+    return out
+
+
+def local_models(extra_folders: list[str] = (), recent_files: list[str] = ()) -> list[dict]:
+    """GGUF models found outside Ollama: known app folders, folders the user added, and files they opened before."""
+    out, seen = [], set()
+
+    def push(item):
+        rp = os.path.realpath(item["path"])
+        if rp in seen:
+            return
+        seen.add(rp)
+        out.append(item)
+    folders = known_model_folders() + [{"label": "Your folder", "path": f, "custom": True} for f in extra_folders]
+    for fd in folders:
+        root = Path(fd["path"])
+        if not root.is_dir():
+            continue
+        for p in _walk_gguf(root):
+            sm = _SPLIT.search(p.name)
+            if sm and sm.group(1) != "00001":
+                continue   # list a split model once, by its first part
+            try:
+                it = describe_file(str(p), fd["label"], str(root))
+            except OSError:
+                continue
+            if it.get("gguf_type") == "mmproj" or it.get("arch") == "clip" or "mmproj" in p.name.lower():
+                continue   # vision projector that belongs to another model, not a model itself
+            push(it)
+        if fd["label"] == "Hugging Face":
+            for it in _hf_safetensors(root):
+                push(it)
+    for f in recent_files:
+        if os.path.isfile(f):
+            try:
+                push(describe_file(f, "Opened before"))
+            except OSError:
+                pass
+    return out

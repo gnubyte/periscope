@@ -45,6 +45,17 @@ def models():
     return E.models()
 
 
+@app.get("/models/folders")
+def model_folders():
+    return E.model_folders()
+
+
+@app.post("/models/folders")
+async def set_model_folder(req: Request):
+    b = await req.json()
+    return E.set_model_folder(b.get("add"), b.get("remove"))
+
+
 @app.post("/load")
 async def load(req: Request):
     b = await req.json()

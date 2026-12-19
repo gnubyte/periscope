@@ -139,13 +139,30 @@ class Qwen35:
         self.ssm_state = int(hp("ssm.state_size"))       # head dim (128)
         self.ssm_groups = int(hp("ssm.group_count"))     # key heads (16)
         self.ssm_vheads = int(hp("ssm.time_step_rank"))  # value heads (32)
+        # When there are more value heads than key heads, Ollama's converter stores the value heads "tiled" (v head j
+        # reads key head j % Hk) and says so with ssm.v_head_reordered. Without that flag the file keeps Hugging Face's
+        # "grouped" order (v head j reads key head j // (Hv/Hk)), as llama.cpp-converted files do.
+        self.v_tiled = bool(gf.meta.get(f"{gf.arch()}.ssm.v_head_reordered", False))
         self.ssm_kernel = int(hp("ssm.conv_kernel"))
         self.key_dim = self.ssm_groups * self.ssm_state
         self.vocab = gf.tensors["token_embd.weight"].shape[1]
         self.n_ffn_groups = 24
         self.ffn_group = self.FF // self.n_ffn_groups
-        self.n_mix = 16
-        self.mix_dim = 4096   # attention: 16 heads x 256; DeltaNet: 32 value heads x 128
+        # "Context readers" per layer = the attention head count (16 on the 4B, 8 on the 2B). A DeltaNet layer's value
+        # heads are split into the same number of components, keeping heads that share a key group together.
+        self.n_mix = self.H
+        self.mix_dim = self.H * self.HD   # attention: H heads x head_dim; DeltaNet: value heads x state size (same size)
+        Hk, Hv = self.ssm_groups, self.ssm_vheads
+        if self.ssm_inner != self.mix_dim:
+            raise RuntimeError(f"Unexpected Qwen 3.5 shape: attention output {self.mix_dim} != DeltaNet output {self.ssm_inner}")
+        kg = [(j % Hk) if self.v_tiled else (j * Hk // Hv) for j in range(Hv)]       # key group of each value head
+        if Hk >= self.n_mix and Hk % self.n_mix == 0:
+            comp_of = [kg[j] * self.n_mix // Hk for j in range(Hv)]
+        else:
+            comp_of = [j * self.n_mix // Hv for j in range(Hv)]
+        self.dn_heads = [[j for j in range(Hv) if comp_of[j] == c] for c in range(self.n_mix)]   # component -> value heads
+        self.dn_kgroups = [sorted({kg[j] for j in hs}) for hs in self.dn_heads]                 # component -> key groups
+        self.dn_comp_of = torch.tensor(comp_of)
         self.moe = False
         self.arch = gf.arch()
         self.W: dict[str, QW | torch.Tensor] = {}
@@ -184,8 +201,14 @@ class Qwen35:
         x[0, torch.from_numpy(idx).to(self.device)] = torch.from_numpy(ffn_mean[l, idx]).to(self.device)
         return self.w(l, "ffn_down.weight").mm(x)[0]
 
+    # llama.cpp's converter names a few tensors differently from Ollama's: accept both spellings.
+    ALIASES = {"ssm_dt": "ssm_dt.bias"}
+
     def w(self, l, name):
-        return self.W[f"blk.{l}.{name}"]
+        k = f"blk.{l}.{name}"
+        if k not in self.W and name in self.ALIASES:
+            k = f"blk.{l}.{self.ALIASES[name]}"
+        return self.W[k]
 
     def embed(self, ids):
         E = self.W["token_embd.weight"]
@@ -238,8 +261,8 @@ class Qwen35:
         att = sc.softmax(-1)
         o = (att @ vv).permute(1, 0, 2)                     # [T, H, HD]
         o = o * torch.sigmoid(gate)
-        o = self.apply_mixer_ivs(l, o, ivs, heads_per_comp=1)
-        comp = o.norm(dim=-1)                               # [T, 16]
+        o = self.apply_mixer_ivs(l, o, ivs, None)
+        comp = o.norm(dim=-1)                               # [T, H]
         out = self.w(l, "attn_output.weight").mm(o.reshape(T, -1))
         return out, comp, att, o
 
@@ -265,7 +288,11 @@ class Qwen35:
         q = F.normalize(q, dim=-1, eps=1e-6) / math.sqrt(dk)
         k = F.normalize(k, dim=-1, eps=1e-6)
         rep = Hv // Hk
-        q, k = q.repeat(1, rep, 1), k.repeat(1, rep, 1)          # v heads are reordered: v head j uses k head j % Hk
+        if rep > 1:
+            if self.v_tiled:
+                q, k = q.repeat(1, rep, 1), k.repeat(1, rep, 1)                      # v head j uses k head j % Hk
+            else:
+                q, k = q.repeat_interleave(rep, 1), k.repeat_interleave(rep, 1)      # v head j uses k head j // rep
         beta = torch.sigmoid(b)
         g = self.w(l, "ssm_a")[None] * F.softplus(a + self.w(l, "ssm_dt")[None])  # [T, 32] (log decay)
         decay = g.exp()
@@ -283,17 +310,18 @@ class Qwen35:
         st.ssm[l] = S
         o = torch.stack(outs)                                     # [T, 32, 128]
         o = rms(o, self.w(l, "ssm_norm.weight"), self.eps) * F.silu(z)
-        o = self.apply_mixer_ivs(l, o, ivs, heads_per_comp=rep)
-        comp = o.norm(dim=-1).view(T, rep, Hk).pow(2).sum(1).sqrt()  # key group g = v heads {g, g+16}
+        o = self.apply_mixer_ivs(l, o, ivs, self.dn_heads)
+        sq = o.norm(dim=-1).pow(2)                                 # [T, Hv]
+        comp = torch.zeros(T, self.n_mix, device=o.device).index_add_(1, self.dn_comp_of.to(o.device), sq).sqrt()
         out = self.w(l, "ssm_out.weight").mm(o.reshape(T, -1))
         return out, comp, o
 
-    def apply_mixer_ivs(self, l, o, ivs, heads_per_comp):
+    def apply_mixer_ivs(self, l, o, ivs, comp_heads):
+        """comp_heads: component -> list of head indices in o (None = one head per component)."""
         for iv in ivs:
             if iv.kind != "mixer":
                 continue
-            n = o.shape[1] // heads_per_comp
-            heads = [iv.idx + r * n for r in range(heads_per_comp)]
+            heads = [iv.idx] if comp_heads is None else comp_heads[iv.idx]
             for r, hh in enumerate(heads):
                 if iv.mode == "zero":
                     o[:, hh] = 0

@@ -114,21 +114,67 @@ async function pollStatus() {
 }
 async function renderPicker() {
   const st = S.status;
-  if (!S.models || S.models._t < Date.now() - 8000) { try { S.models = await api('/models'); S.models._t = Date.now(); } catch (_) { S.models = []; } }
-  const ms = S.models;
+  if (!S.models || S.models._t < Date.now() - 8000) {
+    try { S.models = await api('/models'); S.models._t = Date.now(); } catch (_) { S.models = []; }
+    try { S.folders = await api('/models/folders'); } catch (_) { S.folders = { known: [], custom: [] }; }
+  }
+  const ms = S.models, F = S.folders || { known: [], custom: [] }, native = !!(window.periscope && window.periscope.pickModelFile);
+  const busy = st.state === 'loading';
+  const groupOf = (m) => (m.source === 'file' ? m.where : 'Ollama');
+  const order = ['Ollama', 'Hugging Face', 'Atomic Chat', 'LM Studio', 'Jan', 'GPT4All', 'llama.cpp', 'Your folder', 'Opened before'];
+  const groups = [...new Set(ms.map(groupOf))].sort((a, b) => ((order.indexOf(a) + 1) || 99) - ((order.indexOf(b) + 1) || 99));
+  const tail = (p) => { const parts = String(p || '').split(/[\\/]/); return (parts.length > 3 ? '…/' : '') + parts.slice(-3).join('/'); };
+  const gb = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.round(b / 1e6) + ' MB');
+  const row = (m) => `<div class="mrow ${m.supported ? '' : 'off'}"><div><b>${esc(m.name)}</b>${m.family ? ` <span class="fam fam-${m.family.kind}">${esc(m.family.name)} · ${m.family.kind === 'moe' ? 'mixture of experts' : m.family.kind}</span>` : ''}
+      <span>${[m.parameter_size, m.layers ? `${m.layers} layers` : '', m.experts ? `${m.experts} experts per layer` : '', m.quantization, m.format === 'safetensors' ? 'safetensors' : '', m.size ? gb(m.size) + ' file' : ''].filter(Boolean).map(esc).join(' · ')}</span>
+      ${m.family && m.supported ? `<span class="fam-plain">${esc(m.family.plain)}</span>` : ''}
+      ${m.why ? `<span class="why">${esc(m.why)}</span>` : ''}
+      ${m.source === 'disk' ? '<span class="dim">Found in Ollama’s model folder (Ollama isn’t listing it right now). You can still open it; saving edited copies back into Ollama needs Ollama to see it.</span>' : ''}
+      ${m.source === 'file' ? `<span class="dim mono path" title="${esc(m.path)}">${esc(tail(m.path))}${native ? ` · <a href="#" data-reveal="${esc(m.path)}">show in folder</a>` : ''}</span>` : ''}</div>
+      <button class="btn ${m.supported ? 'primary' : ''}" data-load="${esc(m.name)}" ${m.source === 'file' ? `data-path="${esc(m.path)}"` : ''} ${m.supported && !busy ? '' : 'disabled style="opacity:.4"'}>${m.loaded ? 'Loaded' : 'Open'}</button></div>`;
+  const GROUP_NOTE = {
+    Ollama: 'Models you pulled with <code>ollama pull</code>.',
+    'Hugging Face': 'GGUF files in your Hugging Face download cache.',
+    'Atomic Chat': 'Models downloaded in Atomic Chat.',
+    'Opened before': 'Files you opened from elsewhere on disk.',
+    'Your folder': 'Folders you asked Periscope to look in.',
+  };
+  const known = F.known || [], custom = F.custom || [];
   const html = `<div class="overlay"><div class="picker">
-    <h1>Open a model</h1><p class="muted">Pick one of the models you have downloaded with Ollama. Periscope reads its weights from disk and runs it itself, with a window into every layer. Nothing is uploaded anywhere.</p>
-    ${st.state === 'loading' ? `<div class="banner"><span class="spin"></span><div class="grow">${esc(st.msg)}</div><div class="prog"><i style="width:${(st.progress * 100).toFixed(0)}%"></i></div></div>` : ''}
+    <h1>Open a model</h1><p class="muted">Pick a model you’ve downloaded with Ollama, Hugging Face, Atomic Chat, LM Studio or Jan, or open any <b>.gguf</b> file on your computer. Periscope reads its weights from disk and runs it itself, with a window into every layer. Nothing is uploaded anywhere.</p>
+    <div class="ptools">${native
+      ? '<button class="btn primary" id="pickFile">Open a model file…</button><button class="btn" id="pickFolder">Add a folder of models…</button>'
+      : '<input class="inp" id="pathIn" placeholder="Full path to a .gguf file, or a folder of models" spellcheck="false"><button class="btn primary" id="openPath">Open file</button><button class="btn" id="addPath">Add folder</button>'}</div>
+    ${busy ? `<div class="banner"><span class="spin"></span><div class="grow">${esc(st.msg)}</div><div class="prog"><i style="width:${(st.progress * 100).toFixed(0)}%"></i></div></div>` : ''}
     ${st.state === 'error' ? `<div class="banner err">${esc(st.msg)}</div>` : ''}
-    ${ms.length ? ms.map((m) => `<div class="mrow"><div><b>${esc(m.name)}</b>${m.family ? ` <span class="fam fam-${m.family.kind}">${esc(m.family.name)} · ${m.family.kind === 'moe' ? 'mixture of experts' : m.family.kind}</span>` : ''}<span>${m.parameter_size ? esc(m.parameter_size) + ' · ' : ''}${m.layers || '?'} layers${m.experts ? ` · ${m.experts} experts per layer` : ''}${m.quantization ? ' · ' + esc(m.quantization) : ''}</span>
-      ${m.family ? `<span class="fam-plain">${esc(m.family.plain)}</span>` : ''}
-      ${m.supported ? '' : `<span>This model family (“${esc(m.arch)}”) isn’t supported yet. Periscope runs Qwen 3.5, Gemma 3 and Granite MoE models today.</span>`}
-      ${m.source === 'disk' ? '<span class="dim">Found in Ollama’s model folder (Ollama isn’t listing it right now). You can still open it; saving edited copies back into Ollama needs Ollama to see it.</span>' : ''}</div>
-      <button class="btn ${m.supported ? 'primary' : ''}" data-load="${esc(m.name)}" ${m.supported && st.state !== 'loading' ? '' : 'disabled style="opacity:.4"'}>${m.loaded ? 'Loaded' : 'Open'}</button></div>`).join('')
-      : `<div class="banner">No Ollama models found. Install Ollama from ollama.com, then download a small model in a terminal, for example <code>ollama pull gemma3:1b</code> (0.8 GB), <code>ollama pull granite3.1-moe:1b</code> (1.4 GB, mixture of experts) or <code>ollama pull qwen3.5:4b</code> (3.4 GB).</div>`}
+    ${groups.map((g) => `<div class="pgroup"><div class="pg-h"><b>${esc(g)}</b><span>${GROUP_NOTE[g] || ''}</span></div>${ms.filter((m) => groupOf(m) === g).map(row).join('')}</div>`).join('')}
+    ${ms.length ? '' : `<div class="banner">No models found yet. Either open a .gguf file you downloaded (for example from Hugging Face), or install Ollama from ollama.com and download a small model in a terminal: <code>ollama pull gemma3:1b</code> (0.8 GB), <code>ollama pull granite3.1-moe:1b</code> (1.4 GB, mixture of experts) or <code>ollama pull qwen3.5:4b</code> (3.4 GB).</div>`}
+    <div class="pfoot">
+      <div><b>Where Periscope looks:</b> Ollama’s model folder${known.map((k) => `, <span title="${esc(k.path)}">${esc(k.label)}</span>`).join('')}${custom.map((c) => `, <span class="mono" title="${esc(c)}">${esc(tail(c))}</span> <a href="#" data-unfolder="${esc(c)}" title="Stop looking in this folder">✕</a>`).join('')}.</div>
+      <div><b>Downloading from Hugging Face?</b> Periscope opens <b>GGUF</b> files. Many models are also published as GGUF (by ggml-org, bartowski or unsloth): download a single <code>.gguf</code> file, such as a Q4_K_M or Q8_0 one, then open it here. Models that only come as <code>.safetensors</code> need converting first.</div>
+    </div>
   </div></div>`;
   if (S._pickerHtml !== html || !$('#overlay .picker')) { $('#overlay').innerHTML = html; S._pickerHtml = html; }
-  $('#overlay').onclick = async (e) => { const b = e.target.closest('[data-load]'); if (!b) return; try { await api('/load', { name: b.dataset.load }); S.struct = null; } catch (er) { toast(er.message, true); } };
+  const openPath = async (path) => {
+    if (!path) return;
+    try { await api('/load', { name: '', path }); S.struct = null; S.models = null; } catch (er) { toast(er.message, true); }
+  };
+  const addFolder = async (path) => {
+    if (!path) return;
+    try { S.folders = await api('/models/folders', { add: path }); S.models = null; renderPicker(); toast('Added. Models in that folder are listed under “Your folder”.'); } catch (er) { toast(er.message, true); }
+  };
+  $('#overlay').onclick = async (e) => {
+    if (e.target.closest('a[href="#"]')) e.preventDefault();
+    if (e.target.id === 'pickFile') return openPath(await window.periscope.pickModelFile());
+    if (e.target.id === 'pickFolder') return addFolder(await window.periscope.pickModelFolder());
+    if (e.target.id === 'openPath') return openPath($('#pathIn').value.trim());
+    if (e.target.id === 'addPath') return addFolder($('#pathIn').value.trim());
+    const rv = e.target.closest('[data-reveal]'); if (rv) return window.periscope.revealPath(rv.dataset.reveal);
+    const uf = e.target.closest('[data-unfolder]'); if (uf) { S.folders = await api('/models/folders', { remove: uf.dataset.unfolder }); S.models = null; return renderPicker(); }
+    const b = e.target.closest('[data-load]'); if (!b) return;
+    try { await api('/load', b.dataset.path ? { name: b.dataset.load, path: b.dataset.path } : { name: b.dataset.load }); S.struct = null; } catch (er) { toast(er.message, true); }
+  };
+  const pi = $('#pathIn'); if (pi) pi.onkeydown = (e) => { if (e.key === 'Enter') openPath(pi.value.trim()); };
 }
 
 /* ------------------------------------------------------------------ jobs */

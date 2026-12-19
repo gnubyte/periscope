@@ -6,4 +6,8 @@ contextBridge.exposeInMainWorld('periscope', {
   platform: q.get('platform') || process.platform,
   // First-run / startup progress from the main process (setup.html).
   onSetup: (cb) => ipcRenderer.on('setup', (_e, msg) => cb(msg)),
+  // Native dialogs: resolve to an absolute path, or null if cancelled.
+  pickModelFile: () => ipcRenderer.invoke('pick-model-file'),
+  pickModelFolder: () => ipcRenderer.invoke('pick-model-folder'),
+  revealPath: (p) => ipcRenderer.invoke('reveal-path', p),
 });

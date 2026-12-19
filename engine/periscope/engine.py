@@ -15,7 +15,8 @@ import numpy as np
 import torch
 
 from .data import CATEGORIES, CORPUS, PROBES, NEUTRAL
-from .gguf_io import GGUFFile, list_ollama_models, write_edited_gguf, ollama_create
+from .gguf_io import (GGUFFile, list_ollama_models, write_edited_gguf, ollama_create, local_models, describe_file,
+                      known_model_folders, total_memory, _params_from_label)
 from .qwen35 import Qwen35, Recorder, Intervention
 from .transformer import Transformer
 from .tokenizer import make_tokenizer
@@ -93,11 +94,67 @@ class Engine:
         self.view_cache: tuple[str, np.ndarray] | None = None
 
     # ================================================================ models
+    # ---------------------------------------------------------------- app settings: extra model folders, recent files
+    def _settings(self) -> dict:
+        try:
+            st = json.loads((self.data_dir / "settings.json").read_text())
+        except Exception:
+            st = {}
+        st.setdefault("model_folders", [])
+        st.setdefault("recent_files", [])
+        return st
+
+    def _save_settings(self, st: dict):
+        (self.data_dir / "settings.json").write_text(json.dumps(st, indent=1))
+
+    def model_folders(self):
+        return {"known": known_model_folders(), "custom": self._settings()["model_folders"], "memory": total_memory()}
+
+    def set_model_folder(self, add: str | None = None, remove: str | None = None):
+        st = self._settings()
+        if add:
+            add = os.path.abspath(os.path.expanduser(add))
+            if not os.path.isdir(add):
+                raise RuntimeError(f"Not a folder: {add}")
+            if add not in st["model_folders"]:
+                st["model_folders"].append(add)
+        if remove in st["model_folders"]:
+            st["model_folders"].remove(remove)
+        self._save_settings(st)
+        return self.model_folders()
+
+    @staticmethod
+    def why_not(m: dict, mem: int) -> str | None:
+        """Why a model can't be opened here, in plain words (None if it can)."""
+        if m.get("format") == "safetensors":
+            return ("This Hugging Face download is in .safetensors format. Periscope opens GGUF files: download a GGUF "
+                    "version of the same model (ggml-org, bartowski and unsloth publish them for most models), or convert "
+                    "it with llama.cpp's convert_hf_to_gguf.py.")
+        if m.get("error"):
+            return m["error"]
+        if m.get("split"):
+            return (f"This model is split into {m['split']} files. Periscope can't open split GGUFs yet; merge them into one "
+                    "file first with llama.cpp's llama-gguf-split --merge.")
+        if m.get("arch") not in SUPPORTED_ARCHS:
+            return (f"This model family (“{m.get('arch')}”) isn’t supported yet. Periscope runs Qwen 3.5, Gemma 3 and "
+                    "Granite MoE models today.")
+        if mem and m.get("mem_need", 0) > 0.8 * mem:
+            return (f"Too big for this computer: Periscope needs about {m['mem_need'] / 1e9:.0f} GB of memory for it (it holds "
+                    f"the weights as 8-bit numbers so it can read and edit every one), and this machine has {mem / 1e9:.0f} GB.")
+        return None
+
     def models(self):
+        st, mem = self._settings(), total_memory()
         ms = list_ollama_models()
+        seen = {os.path.realpath(m["path"]) for m in ms if m.get("path")}
+        ms += [m for m in local_models(st["model_folders"], st["recent_files"]) if os.path.realpath(m["path"]) not in seen]
+        cur = os.path.realpath((self.model_info or {}).get("path") or "") if self.model_name else None
         for m in ms:
-            m["supported"] = m.get("arch") in SUPPORTED_ARCHS
-            m["loaded"] = m["name"] == self.model_name
+            if "mem_need" not in m:
+                m["mem_need"] = int(_params_from_label(m.get("parameter_size")) * 1.1)
+            m["why"] = self.why_not(m, mem)
+            m["supported"] = m["why"] is None
+            m["loaded"] = bool(cur and m.get("path") and os.path.realpath(m["path"]) == cur) or (m.get("source") != "file" and m["name"] == self.model_name)
             m["family"] = FAMILY.get(m.get("arch"))
             m.pop("template", None)
         return ms
@@ -110,8 +167,26 @@ class Engine:
             for m in list_ollama_models():
                 if m["name"] == name:
                     info, path = m, m["path"]
-        if not path or not os.path.exists(path):
-            raise RuntimeError(f"Could not find a GGUF file for {name}")
+            if not path or not os.path.exists(path):
+                raise RuntimeError(f"Could not find a GGUF file for {name}")
+        else:   # a .gguf file from anywhere on disk (Hugging Face, Atomic Chat, LM Studio, a file the user picked...)
+            path = os.path.abspath(os.path.expanduser(path))
+            if os.path.isdir(path):
+                raise RuntimeError("That's a folder. To list every model in it, use “Add a folder”; to open one model, pick its .gguf file.")
+            if not os.path.isfile(path):
+                raise RuntimeError(f"File not found: {path}")
+            if not path.lower().endswith(".gguf"):
+                raise RuntimeError("Periscope opens .gguf model files. Hugging Face models that only come as .safetensors "
+                                   "need a GGUF version first (search the model name plus “GGUF” on huggingface.co).")
+            st = self._settings()
+            info = next((m for m in local_models(st["model_folders"], []) if os.path.realpath(m["path"]) == os.path.realpath(path)), None) \
+                or describe_file(path, "Opened before")
+            why = self.why_not(info, total_memory())
+            if why:
+                raise RuntimeError(why)
+            name = info["name"]
+            st["recent_files"] = [path] + [f for f in st["recent_files"] if f != path][:11]
+            self._save_settings(st)
         self.status = {"state": "loading", "msg": "Reading GGUF", "progress": 0.02}
 
         def run():
@@ -249,7 +324,7 @@ class Engine:
                         vec = torch.from_numpy(o.reshape(m.H, m.HD)[idx:idx + 1].astype(np.float32))
                     else:
                         oo = o.reshape(m.ssm_vheads, m.ssm_state)
-                        vec = torch.from_numpy(oo[[idx, idx + m.ssm_groups]].astype(np.float32))
+                        vec = torch.from_numpy(oo[m.dn_heads[idx]].astype(np.float32))
                 if mode == "clamp":
                     # "pin on": the component's mean direction scaled up to its 99th-percentile strength
                     key = "ffn" if kind == "ffn" else "mix"
@@ -911,8 +986,10 @@ class Engine:
             return [(p + "attn_q.weight", 0, idx * 2 * m.HD, (idx + 1) * 2 * m.HD),
                     (p + "attn_output.weight", 1, idx * m.HD, (idx + 1) * m.HD)]
         dk, Kd = m.ssm_state, m.key_dim
-        sl = [(p + "attn_qkv.weight", 0, idx * dk, (idx + 1) * dk), (p + "attn_qkv.weight", 0, Kd + idx * dk, Kd + (idx + 1) * dk)]
-        for j in (idx, idx + m.ssm_groups):
+        sl = []
+        for g in m.dn_kgroups[idx]:   # the component's key groups: their q and k rows
+            sl += [(p + "attn_qkv.weight", 0, g * dk, (g + 1) * dk), (p + "attn_qkv.weight", 0, Kd + g * dk, Kd + (g + 1) * dk)]
+        for j in m.dn_heads[idx]:     # its value heads: v rows, output-gate rows, output columns
             sl += [(p + "attn_qkv.weight", 0, 2 * Kd + j * dk, 2 * Kd + (j + 1) * dk),
                    (p + "attn_gate.weight", 0, j * dk, (j + 1) * dk),
                    (p + "ssm_out.weight", 1, j * dk, (j + 1) * dk)]

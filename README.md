@@ -2,13 +2,26 @@
 
 A desktop app (macOS and Windows) for opening up a local LLM. You can map its structure, label what its parts do, trace a chat through it, freeze parts like debug symbols, measure its skills, edit weights, and move a skill's components into another model.
 
-It reads the GGUF weights Ollama already has on disk and runs them in a hookable PyTorch reimplementation, so every head, neuron cluster and expert can be watched and changed. Three model families run today, each checked against Ollama's own output:
+It reads GGUF weights straight from disk and runs them in a hookable PyTorch reimplementation, so every head, neuron cluster and expert can be watched and changed. Three model families run today, each checked against Ollama's own output:
 
 | Family | Example | Kind | What you can see |
 |---|---|---|---|
 | Qwen 3.5 | `qwen3.5:4b` | hybrid: DeltaNet "running summary" layers + full attention every 4th layer | heads, 24 neuron clusters per layer |
 | Gemma 3 | `gemma3:1b` | dense: sliding-window layers + a global layer every 6th | heads, 24 neuron clusters per layer |
 | Granite MoE | `granite3.1-moe:1b` | mixture of experts: 32 experts per layer, the router picks 8 per word | heads, every expert, which experts each word was routed to |
+
+### Where models come from
+
+The picker lists:
+- **Ollama:** every model you've pulled.
+- **Other apps' downloads:** GGUF files that other apps have downloaded, found automatically in the Hugging Face cache, Atomic Chat, Jan, LM Studio, GPT4All and llama.cpp's cache.
+- **Your own files and folders:** use **Open a model file…** to open any `.gguf` from anywhere, or **Add a folder of models…** to keep a folder in the list.
+
+Files converted by llama.cpp (what you get from Hugging Face) and by Ollama both work, and any size in a supported family runs. For example, a Hugging Face `Qwen3.5-2B-Q4_K_M.gguf` works alongside Ollama's `qwen3.5:4b`. Models that can't run here are still listed, with the reason in plain words:
+- an unsupported family
+- too big for this machine's memory
+- split into several files
+- a Hugging Face download that is only in `.safetensors` format
 
 Greedy output matches Ollama token for token on the test prompts. On Granite, where a near-tie can flip, Periscope's full-precision log-probabilities equal the ones Ollama reports (0.6259 vs 0.3739 at the divergence point); the int8 weights it runs with can flip such near-ties.
 
@@ -45,6 +58,7 @@ Switch to **Technical** for the original terminology.
 
 - **Architectures:** running a model needs a hookable implementation of its architecture: `qwen35`, `gemma3` and `granitemoe` today (`engine/periscope/qwen35.py`, `transformer.py`). Other Ollama models appear in the picker, but disabled. DeepSeek (MLA attention + shared experts) and GLM need their own blocks. They are also far too large for a 16 GB machine: even the smallest DeepSeek-V3/GLM-4.5-class MoE needs well over 100 GB. Granite MoE shows the same mixture-of-experts mechanics (router, top-k experts, per-expert freezing and editing) at a size that runs locally.
 - **Ollama listing:** Periscope also scans Ollama's model folders directly (`~/.ollama/models`, `$OLLAMA_MODELS`, the folder in Ollama's server log, or `$PERISCOPE_MODEL_DIRS`). So models stored on an external drive still open if Ollama started before the drive was mounted. Exporting an edited model back into Ollama (`ollama create`) needs Ollama to see that folder: quit and reopen Ollama.
+- **Model files:** Periscope needs about 1 byte of memory per weight (it keeps weights as int8 so every one can be read and edited), so a 27B model needs about 30 GB. It can't open split GGUFs (`-00001-of-0000N.gguf`; merge them with `llama-gguf-split --merge`) or `.safetensors`-only models yet. For Qwen 3.5 files from llama.cpp that have more value heads than key heads (the 4B and larger), the head order follows Hugging Face's layout. That path is implemented but has only been tested on Ollama's files and on a llama.cpp 2B file.
 - **Steering strength:** k = 4 is about one typical "topic shift" at that layer. Small models drift fast: at k = 4, Gemma 3 1B answers in Chinese when nudged toward Multilingual.
 - **Cross-architecture transplant:** "targeted distillation" is planned and not implemented. Weight patches need identical shapes, such as two fine-tunes of the same base.
 - **Labels are evidence, not ground truth.** They come from a small built-in corpus. Re-run labeling, or name components with the model, and confirm with ablation in Skills.
