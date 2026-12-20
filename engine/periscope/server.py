@@ -268,6 +268,9 @@ async def strand_import(req: Request):
 
 @app.post("/strands/{sid}/delete")
 def strand_delete(sid: str):
+    if any(e.get("op") == "strand" and e.get("strand") == sid for e in (E.project or {}).get("edits", [])):
+        raise RuntimeError("This strand is merged into the loaded model's weights. Remove its edits in Weights first "
+                           "(or export the model), then delete it.")
     if (getattr(E, "strand_live", None) or {}).get("id") == sid:
         SJ.apply(E, sid, "off")
     SJ._stores(E)[0].delete(sid)

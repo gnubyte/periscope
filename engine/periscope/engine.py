@@ -1098,7 +1098,10 @@ class Engine:
                 if e["tensor"] == name:
                     if e.get("op") == "strand":   # a strand merged into the weights (strand_jobs.apply)
                         from .strand_jobs import delta_array
-                        arr += delta_array(self, e).astype(arr.dtype)
+                        try:
+                            arr += delta_array(self, e).astype(arr.dtype)
+                        except Exception as ex:  # noqa: BLE001 — its files are gone: the rest of the model still loads
+                            print(f"strand {e.get('strand')} merged into {name} can't be read ({ex}); left out", flush=True)
                     else:
                         self.apply_op(arr, e)
             has = any(e["tensor"] == name for e in self.project["edits"])

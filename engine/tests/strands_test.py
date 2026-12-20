@@ -224,6 +224,13 @@ class StrandsTest(unittest.TestCase):
         np.testing.assert_allclose(gf.load(t0), a.load(t0) + SJ.delta_array(E, next(e for e in E.project["edits"] if e["tensor"] == t0)),
                                    atol=2e-3)
         np.testing.assert_array_equal(gf.load("blk.0.attn_q.weight"), a.load("blk.0.attn_q.weight"))
+        # A merged strand can't be deleted out from under the model.
+        from fastapi.testclient import TestClient
+        from periscope import server
+        server.E = E
+        r = TestClient(server.app, raise_server_exceptions=False).post(f"/strands/{sid}/delete")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("merged", r.json()["error"])
         # The edits survive a reload of the project, and removing them restores the original.
         E.load_project()
         self.assertTrue(all(t in E.edit_cache for t in fit["targets"]))
