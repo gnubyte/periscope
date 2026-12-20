@@ -44,7 +44,19 @@ mockup/   the approved GUI mockup (simulated data)
 | **Transplant** | Modules (lists of components) can be applied in three ways: a weight patch into a same-shape model, amplify ×k into a copy of this model, or a runtime steering vector. Builds are registered with Ollama. |
 | **Weights** | A browser for every tensor (expert tensors are shown one band per expert), with original/edited/diff views and a histogram. Select a region or a functional neuron cluster, then zero, scale, prune, add noise or mean-fill. Edits apply live and are saved with the project. Export writes a new GGUF (edited tensors as F16, everything else copied byte for byte) and runs `ollama create`. The original model is never modified. |
 
+| **Strands** | Weights learned from what a person actually accepted. Pick conversations [Vision](https://github.com/gnubyte/vision) recorded (each answer, and the point the person accepted or corrected it) and PDFs (each page read by a vision model, which also writes questions from it). Periscope replays the evidence with its hooks on: a gradient probe finds the projections the accepted behaviour pulls on, the recorder finds the heads and neuron clusters the accepted answers use, and corrected→accepted pairs give a steering direction. It then trains a low-rank delta (LoRA) on just those projections — next-token loss on accepted answers and document text, DPO on the pairs — with the base weights frozen. A strand runs live (on/off, any strength), merges into the weights as an edit (Export then writes the GGUF and Ollama model), applies as-is to a model of the same shape, and re-fits from its own evidence on any other model. Strands export and import as `.strand` files. |
+
 Project state (symbols, freezes, breakpoints, edits, modules, labels, skill results) is saved per model under the app's data folder.
+
+### Strands in detail
+
+- **Evidence from Vision.** In Vision, turn on *Settings ▸ General ▸ Periscope ▸ Record open-model chats* (or `/periscope on`). Each chat becomes `~/Library/Application Support/Vision/periscope-captures/<chat>.jsonl`, one `periscope.trace/1` object per turn: `messages`, `steps`, `response`, `verdict` (accepted / corrected / unrated), `signal` (explicit / followup / moved_on / goal_complete), `feedback`, `accepted_at`, `correction_of`. Periscope also scans `~/.periscope/inbox`, folders listed in `$PERISCOPE_CAPTURES`, and folders added in the Strands screen; `POST /strands/captures/import` takes a capture directly. Accepted answers become targets (an explicit accept weighs 1.5, a weak "moved on" 0.5); an answer the person corrected plus the one they then accepted becomes a preference pair.
+- **Evidence from PDFs.** *Add PDFs…* renders every page (PDFium), sends it as an image to the reader model — any OpenAI-compatible server, Ollama by default (`gemma3:4b` reads images) — and keeps its Markdown reading; with no reader, or if a page fails, the PDF's text layer is used. The reader also writes question-and-answer pairs per page. Pages train as documents (next-token loss), the pairs as chat answers.
+- **Where it goes.** The analysis screen shows the gradient probe per projection (the strand is trained on roughly the top two thirds of layers by pull, or a number you set), the most active parts on accepted-answer tokens (with their labels once the model is mapped), and the loss curve.
+- **Across models.** A strand keeps its evidence and one delta per model it was fitted on (keyed by model, checked by tensor shapes). Same family and shapes: the delta applies as it is. Anything else: *Re-fit* trains a new delta on the loaded model from the same evidence. Raw weights don't carry across architectures; the evidence does.
+- **Cost.** Training runs locally through a dequantised copy of each weight per step (the int8 kernel has no backward), so it is slower than inference: minutes for a 1–4B model with the default 60 steps, rank 8, 384-token examples.
+
+Tested end to end on tiny random GGUF models (`engine/tests/strands_test.py`, which needs no download): capture → analysis → training → live → merged → exported GGUF → re-fit on a model of another shape → `.strand` round trip, and PDFs read through a stand-in vision server.
 
 **Plain English mode** (the default; switch it in the titlebar):
 - Every screen opens with a short "what am I looking at" card: what the screen shows, a programmer analogy, and three things to try. "Got it" collapses the card.
@@ -60,7 +72,8 @@ Switch to **Technical** for the original terminology.
 - **Ollama listing:** Periscope also scans Ollama's model folders directly (`~/.ollama/models`, `$OLLAMA_MODELS`, the folder in Ollama's server log, or `$PERISCOPE_MODEL_DIRS`). So models stored on an external drive still open if Ollama started before the drive was mounted. Exporting an edited model back into Ollama (`ollama create`) needs Ollama to see that folder: quit and reopen Ollama.
 - **Model files:** Periscope needs about 1 byte of memory per weight (it keeps weights as int8 so every one can be read and edited), so a 27B model needs about 30 GB. It can't open split GGUFs (`-00001-of-0000N.gguf`; merge them with `llama-gguf-split --merge`) or `.safetensors`-only models yet. For Qwen 3.5 files from llama.cpp that have more value heads than key heads (the 4B and larger), the head order follows Hugging Face's layout. That path is implemented but has only been tested on Ollama's files and on a llama.cpp 2B file.
 - **Steering strength:** k = 4 is about one typical "topic shift" at that layer. Small models drift fast: at k = 4, Gemma 3 1B answers in Chinese when nudged toward Multilingual.
-- **Cross-architecture transplant:** "targeted distillation" is planned and not implemented. Weight patches need identical shapes, such as two fine-tunes of the same base.
+- **Cross-architecture transplant:** module weight patches need identical shapes, such as two fine-tunes of the same base. Strands go further: across architectures they re-fit a delta from the evidence they carry, which is retraining, not copying weights.
+- **Strands learn from little data.** A few dozen accepted answers move a model's style and habits; they don't teach it new skills reliably. Check the result with *Compare with and without* and the Skills profile before merging it.
 - **Labels are evidence, not ground truth.** They come from a small built-in corpus. Re-run labeling, or name components with the model, and confirm with ablation in Skills.
 - **Windows:** the code paths are cross-platform (CUDA or CPU instead of MPS), but only macOS (Apple M4) has been tested. The Windows zip has **not been run on Windows**. It ships the engine as Python source, and on first launch it creates a virtualenv and installs PyTorch, which needs Python 3.10+ on PATH and a few minutes.
 
@@ -113,7 +126,13 @@ cd engine
 .venv/bin/python tests/api_smoke.py        # needs a running engine on :8977
 ```
 
-This runs labeling, trace, breakpoints, compare, skills, and weight edit and undo. Add `export` to the step list to also test exporting to Ollama (this writes a full GGUF copy, about 5 GB, which you should remove afterwards):
+This runs labeling, trace, breakpoints, compare, skills, and weight edit and undo. Strands have their own test, which builds tiny random models itself and needs no running engine:
+
+```bash
+.venv/bin/python -m unittest tests/strands_test.py -v
+```
+
+ Add `export` to the step list to also test exporting to Ollama (this writes a full GGUF copy, about 5 GB, which you should remove afterwards):
 
 ```bash
 .venv/bin/python tests/api_smoke.py wait labels trace debug skills weights export
