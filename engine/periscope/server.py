@@ -189,6 +189,91 @@ async def export(req: Request):
     return E.export(b["name"], bool(b.get("register", True)))
 
 
+# ---------------------------------------------------------------------------------------------- strands
+from . import strand_jobs as SJ  # noqa: E402
+
+
+@app.get("/strands")
+def strands_list():
+    store, sources = SJ._stores(E)
+    return {"strands": store.list(), "documents": sources.list(), "captures": SJ.captures(E), "status": SJ.status(E),
+            "settings": SJ.reader_settings(E)}
+
+
+@app.get("/strands/settings")
+def strands_settings():
+    return SJ.reader_settings(E)
+
+
+@app.post("/strands/settings")
+async def strands_settings_set(req: Request):
+    return SJ.reader_settings(E, await req.json())
+
+
+@app.post("/strands/captures/import")
+async def strands_capture_import(req: Request):
+    b = await req.json()
+    return SJ.import_capture(E, b["jsonl"], b.get("name", "capture"))
+
+
+@app.post("/strands/documents/pdf")
+async def strands_pdf(req: Request):
+    return SJ.read_pdfs(E, await req.json())
+
+
+@app.post("/strands/documents/{did}/delete")
+def strands_doc_delete(did: str):
+    SJ._stores(E)[1].delete(did)
+    return {"ok": True}
+
+
+@app.post("/strands/build")
+async def strands_build(req: Request):
+    return SJ.build(E, await req.json())
+
+
+@app.get("/strands/{sid}")
+def strand_get(sid: str):
+    s = SJ._stores(E)[0].get(sid)
+    fit = SJ.fit_for(E, s) if E.model is not None else (None, "no model loaded")
+    return {**s, "applies": {"key": fit[0], "why": fit[1]}, "status": SJ.status(E)}
+
+
+@app.post("/strands/{sid}/apply")
+async def strand_apply(sid: str, req: Request):
+    b = await req.json()
+    return SJ.apply(E, sid, b.get("mode", "live"), float(b.get("k", 1.0)))
+
+
+@app.post("/strands/{sid}/refit")
+async def strand_refit(sid: str, req: Request):
+    return SJ.refit(E, sid, await req.json())
+
+
+@app.post("/strands/{sid}/try")
+async def strand_try(sid: str, req: Request):
+    b = await req.json()
+    return SJ.try_strand(E, sid, b["prompt"], int(b.get("max_new", 120)), float(b.get("k", 1.0)))
+
+
+@app.post("/strands/{sid}/export")
+def strand_export(sid: str):
+    return {"path": SJ._stores(E)[0].export(sid, E.data_dir / "strand-exports")}
+
+
+@app.post("/strands/import")
+async def strand_import(req: Request):
+    return SJ._stores(E)[0].import_file((await req.json())["path"])
+
+
+@app.post("/strands/{sid}/delete")
+def strand_delete(sid: str):
+    if (getattr(E, "strand_live", None) or {}).get("id") == sid:
+        SJ.apply(E, sid, "off")
+    SJ._stores(E)[0].delete(sid)
+    return {"ok": True}
+
+
 def main():
     global E
     ap = argparse.ArgumentParser()

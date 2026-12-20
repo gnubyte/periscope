@@ -51,6 +51,10 @@ class QW:
         """x [..., in] float32 -> [..., out] float32."""
         sh = x.shape
         x2 = x.reshape(-1, sh[-1]).float().contiguous()
+        if x2.requires_grad and torch.is_grad_enabled():
+            # Training a strand: the fused int8 kernel has no backward, so gradients go through a dequantized copy
+            # (made per call and freed straight after; the weights themselves stay int8 and frozen).
+            return (x2 @ self.full().T).view(*sh[:-1], -1)
         try:
             y = torch._weight_int8pack_mm(x2, self.q, self.s)
         except Exception:

@@ -92,6 +92,7 @@ class Engine:
         self.skill_results = None
         self.edit_cache: dict[str, np.ndarray] = {}
         self.view_cache: tuple[str, np.ndarray] | None = None
+        self.strand_live = None   # the strand running live on the loaded model (see strand_jobs)
 
     # ================================================================ models
     # ---------------------------------------------------------------- app settings: extra model folders, recent files
@@ -215,6 +216,7 @@ class Engine:
                 self.model_info = info or {"name": name, "path": path}
                 self.traces.clear()
                 self.edit_cache.clear()
+                self.strand_live = None
                 self.view_cache = None
                 self.load_project()
                 self.status = {"state": "ready", "msg": f"{name} loaded on {model.device}", "progress": 1.0}
@@ -1094,7 +1096,11 @@ class Engine:
             arr = self.original_array(name).copy()
             for e in self.project["edits"]:
                 if e["tensor"] == name:
-                    self.apply_op(arr, e)
+                    if e.get("op") == "strand":   # a strand merged into the weights (strand_jobs.apply)
+                        from .strand_jobs import delta_array
+                        arr += delta_array(self, e).astype(arr.dtype)
+                    else:
+                        self.apply_op(arr, e)
             has = any(e["tensor"] == name for e in self.project["edits"])
             if has:
                 self.edit_cache[name] = arr
