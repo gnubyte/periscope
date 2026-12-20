@@ -46,6 +46,7 @@ const S = {
   skills: null, skill: 'code', verify: null, module: null, method: 'patch', ampK: 1.5, targets: null, buildRes: null,
   steer: null, steerCfg: { cat: 'code', layer: 14, k: 4 },
   tensor: null, tview: null, wmode: 'edited', wsel: null, wgroup: null, models: null, jobs: {},
+  strands: null, strandSel: null, strandPick: { captures: new Set(), sources: new Set() }, strandTry: null, strandK: 1,
 };
 const PL = window.PLAIN;
 S.plain = localStorage.getItem('periscope.plain') !== '0';
@@ -220,8 +221,9 @@ const IC = {
   skills: '<circle cx="12" cy="12" r="8"/><path d="M12 4v8l6 4"/>',
   transplant: '<path d="M4 8h12l-3-3M20 16H8l3 3"/>',
   weights: '<path d="M5 4v16M12 4v16M19 4v16"/><circle cx="5" cy="9" r="2"/><circle cx="12" cy="15" r="2"/><circle cx="19" cy="7" r="2"/>',
+  strands: '<path d="M7 3c0 6 10 6 10 12s-10 6-10 6M17 3c0 6-10 6-10 12"/><path d="M8.5 7h7M8.5 17h7"/>',
 };
-const VIEWS = [['start', 'Start'], ['atlas', 'Atlas'], ['trace', 'Trace'], ['debug', 'Debug'], ['skills', 'Skills'], ['transplant', 'Transplant'], ['weights', 'Weights']];
+const VIEWS = [['start', 'Start'], ['atlas', 'Atlas'], ['trace', 'Trace'], ['debug', 'Debug'], ['skills', 'Skills'], ['transplant', 'Transplant'], ['weights', 'Weights'], ['strands', 'Strands']];
 function renderRail() { $('#rail').innerHTML = VIEWS.map(([k, n], i) => `<button data-v="${k}" class="${S.view === k ? 'on' : ''}"><span class="k">${i + 1}</span><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${IC[k]}</svg>${n}</button>`).join(''); }
 $('#rail').onclick = (e) => { const b = e.target.closest('button'); if (b) go(b.dataset.v); };
 document.addEventListener('keydown', (e) => {
@@ -275,6 +277,7 @@ function renderStatus() {
     ${st.gpu_bytes ? `<span>GPU memory ${(st.gpu_bytes / 1e9).toFixed(1)} GB</span>` : ''}
     ${S.struct ? `<span class="acc">❄ ${Object.keys(P().frozen).length} frozen</span><span class="${P().edits.length ? 'wrn' : ''}">✎ ${P().edits.length} weight edit${P().edits.length === 1 ? '' : 's'}</span>` : ''}
     ${S.steer ? '<span class="acc">⇢ steering on</span>' : ''}
+    ${S.strands && S.strands.status && S.strands.status.live ? '<span class="acc">≋ strand live</span>' : ''}
     ${js.map((j) => `<span><span class="spin"></span> ${esc(j.label)} ${(j.progress * 100).toFixed(0)}%</span>`).join('')}
     ${S.busy ? `<span><span class="spin"></span> ${esc(S.busy)}</span>` : ''}
     <span class="spacer"></span>
@@ -1049,6 +1052,129 @@ const transplant = {
   },
 };
 
+/* =================================================================== STRANDS */
+const ago = (t) => { const s = Date.now() / 1000 - t; return s < 90 ? 'just now' : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`; };
+async function loadStrands() { try { S.strands = await api('/strands'); } catch (e) { toast(e.message, true); S.strands = { strands: [], documents: [], captures: [], status: {}, settings: { reader: {} } }; } renderStatus(); if (S.view === 'strands') go('strands'); }
+function strandDetail() {
+  const d = S.strandSel && S.strandSel.detail; if (!d) return '';
+  const fits = Object.entries(d.fits || {}), live = S.strands.status.live, here = d.applies || {};
+  const isLive = live && live.id === d.id, merged = (S.strands.status.merged || []).some((m) => m.id === d.id);
+  const an = (d.fits[here.key] && d.fits[here.key].analysis) || d.analysis || {};
+  const sal = Object.entries(an.saliency || {}).sort((a, b) => (+a[0].split('.')[1]) - (+b[0].split('.')[1]));
+  const targets = new Set(an.targets || []);
+  const fit = d.fits[here.key];
+  const curve = fit ? fit.curve || [] : [];
+  return `<div class="panel"><div class="panel-h"><span>${esc(d.name)}</span><span class="r">${isLive ? '<span class="badge ok">live</span> ' : ''}${merged ? '<span class="badge warn">merged into the weights</span> ' : ''}learned from ${d.evidence.examples} examples</span></div><div class="pb">
+    <div class="muted" style="margin-bottom:8px">${esc(d.evidence.accepted || 0)} accepted answers · ${esc(d.evidence.pairs || 0)} corrected→accepted pairs · ${esc(d.evidence.docs || 0)} document pages · ${esc(d.evidence.qa || 0)} questions from documents</div>
+    <div style="margin-bottom:10px"><b>On ${esc(S.struct.name)}:</b> ${here.key ? esc(here.why) : `<span class="wrn">${esc(here.why)}</span>`}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      ${here.key ? `<button class="btn ${isLive ? 'on' : 'primary'}" data-sa="live">${isLive ? 'Live ✓ (update strength)' : 'Run it live'}</button>
+        ${isLive ? '<button class="btn" data-sa="off">Turn off</button>' : ''}
+        <span class="muted">strength <input class="inp" id="strandK" type="number" step="0.25" min="0" max="3" value="${S.strandK}" style="width:62px"></span>
+        <button class="btn" data-sa="merge" title="Write the delta into the weights as an edit: the Weights screen shows it, Export saves a new GGUF/Ollama model">Merge into the weights</button>
+        ${merged ? '<button class="btn" data-go-weights="1">Export from Weights →</button>' : ''}`
+      : `<button class="btn primary" data-sa="refit">Re-fit on ${esc(S.struct.name)}</button><span class="muted">Learns a delta for this model from the strand's own evidence.</span>`}
+      <span class="spacer" style="flex:1"></span>
+      <button class="btn" data-sa="export">Export .strand</button><button class="btn" data-sa="delete">Delete</button>
+    </div>
+    ${here.key ? `<div style="margin-top:14px;display:flex;gap:8px;align-items:center"><input class="inp" id="strandPrompt" placeholder="Try it: ask something the evidence is about…" style="flex:1" value="${esc((S.strandTry && S.strandTry.prompt) || '')}"><button class="btn" data-sa="try">Compare with and without</button></div>
+      ${S.strandTry && S.strandTry.id === d.id ? `<div class="cmp" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px"><div class="panel"><div class="panel-h"><span>Without</span></div><div class="pb mono" style="white-space:pre-wrap;font-size:11px;max-height:260px;overflow:auto">${esc(S.strandTry.without)}</div></div><div class="panel"><div class="panel-h"><span>With ${esc(d.name)}</span><span class="r">${S.strandTry.changed} of ${S.strandTry.n} tokens differ</span></div><div class="pb mono" style="white-space:pre-wrap;font-size:11px;max-height:260px;overflow:auto">${esc(S.strandTry.with)}</div></div></div>` : ''}` : ''}
+  </div></div>
+  <div class="panel"><div class="panel-h"><span>${PT('Where it lives (what the hooks found)', 'Analysis')}</span><span class="r">${targets.size} projections trained · ${esc(an.pairs || 0)} pairs contrasted</span></div><div class="pb">
+    <div class="muted" style="margin-bottom:6px">${PT('How hard the accepted answers pull on each layer’s outputs (a gradient probe). The strand was trained where the bars are green.', 'Normalised ‖∂L/∂B‖ per projection (gradient probe, zero delta); green = trained.')}</div>
+    <div style="display:grid;grid-template-columns:repeat(${Math.max(1, sal.length)},1fr);gap:2px;align-items:end;height:70px">${sal.map(([n, v]) => `<i title="${esc(n)} · ${(v * 100).toFixed(0)}%" style="display:block;height:${Math.max(3, v * 70)}px;background:${targets.has(n) ? '#7bd88f' : '#2a3342'}"></i>`).join('')}</div>
+    ${(an.components || []).length ? `<div class="muted" style="margin:12px 0 6px">${PT('Parts most active while writing the accepted answers (compared with reading the question)', 'Top components by target/context activation lift')}</div><div style="display:flex;flex-wrap:wrap;gap:5px">${an.components.slice(0, 12).map((c) => `<span class="badge" data-sel="${esc(c.id)}" style="cursor:pointer" title="×${c.lift}">${esc(symName(c.id) || c.id)}${c.label ? ' · ' + esc(c.label) : ''}</span>`).join('')}</div>` : ''}
+    ${curve.length ? `<div class="muted" style="margin:12px 0 4px">Training loss (${curve.length} steps): ${curve[0]} → ${curve[curve.length - 1]}</div>` : ''}
+    <div class="muted" style="margin-top:10px">Fitted on: ${fits.map(([k, f]) => `<span class="badge">${esc(f.signature.name)} · ${esc(f.how)} · r${f.rank}</span>`).join(' ')}</div>
+  </div></div>`;
+}
+const strands = {
+  html() {
+    if (!S.strands) { loadStrands(); return '<div class="vhead"><div><h1>Strands</h1></div></div><div class="empty"><span class="spin"></span></div>'; }
+    const R = S.strands, pick = S.strandPick, rd = (R.settings || {}).reader || {};
+    const caps = R.captures || [], docs = R.documents || [], list = R.strands || [];
+    return `
+    <div class="vhead"><div><h1>Strands</h1><p>${PT('Weights learned from what you actually accepted. Pick conversations Vision recorded (where you said “that’s it” or corrected the model) and PDFs, and Periscope works out where in the model that behaviour lives, trains a small weight change there, and keeps it as a strand you can switch on, merge into the weights, or carry to another model.', 'LoRA deltas fitted on accepted Vision turns (SFT) and corrected→accepted pairs (DPO), with target projections picked by a gradient probe; portable across same-shape models, re-fitted from stored evidence elsewhere.')}</p></div>
+      <div class="tools"><button class="btn" id="strandImport">Open a .strand…</button><button class="btn" id="strandRefresh">Refresh</button></div></div>
+    <div class="tp" style="grid-template-columns:1fr 1fr">
+      <div class="panel"><div class="panel-h"><span>1 · Conversations from Vision</span><span class="r">${caps.length} capture${caps.length === 1 ? '' : 's'}</span></div><div class="pb">
+        ${caps.length ? caps.map((c) => `<label class="tgt ${pick.captures.has(c.path) ? 'on' : ''}" style="cursor:pointer"><input type="checkbox" data-cap="${esc(c.path)}" ${pick.captures.has(c.path) ? 'checked' : ''} style="margin-right:8px"><div style="flex:1"><b>${esc(c.title)}</b><span>${esc(c.model || '?')} · ${c.episodes} turns · ${c.verdicts.accepted || 0} accepted · ${c.pairs} corrected→accepted · ${ago(c.modified)}</span></div></label>`).join('')
+        : `<div class="muted">No captures yet. In Vision, turn on <b>Settings ▸ Periscope ▸ Record open-model chats</b> (or type <code>/periscope on</code>), chat with an open model, and say when an answer is right or wrong. Captures land in:<br>${(R.settings.scanned || []).map((p) => `<code>${esc(p)}</code>`).join('<br>')}</div>`}
+      </div></div>
+      <div class="panel"><div class="panel-h"><span>2 · Documents (PDFs)</span><span class="r">${docs.length} set${docs.length === 1 ? '' : 's'}</span></div><div class="pb">
+        ${docs.map((d) => `<label class="tgt ${pick.sources.has(d.id) ? 'on' : ''}" style="cursor:pointer"><input type="checkbox" data-src="${esc(d.id)}" ${pick.sources.has(d.id) ? 'checked' : ''} style="margin-right:8px"><div style="flex:1"><b>${esc(d.name)}</b><span>${d.pages} pages (${d.vision} read with vision) · ${d.qa} questions · ${ago(d.created)}</span></div><button class="btn sm" data-del-src="${esc(d.id)}">✕</button></label>`).join('')}
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap"><button class="btn primary" id="addPdfs">Add PDFs…</button><span class="muted">Each page is read by <b>${esc(rd.model || 'no model')}</b> (vision), which also writes questions from it.</span></div>
+        <details style="margin-top:10px"><summary class="muted" style="cursor:pointer">Reader model (any OpenAI-compatible server: Ollama, LM Studio, Spark Swapper…)</summary>
+          <div style="display:grid;grid-template-columns:auto 1fr;gap:6px 8px;margin-top:8px;align-items:center">
+            <span class="muted">Server</span><input class="inp" id="rdUrl" value="${esc(rd.base_url || '')}" placeholder="http://127.0.0.1:11434/v1">
+            <span class="muted">Model</span><input class="inp" id="rdModel" value="${esc(rd.model || '')}" placeholder="gemma3:4b (must read images)">
+            <span class="muted">API key</span><input class="inp" id="rdKey" type="password" placeholder="${rd.api_key ? esc(rd.api_key) : 'none (local servers)'}">
+          </div><div style="margin-top:8px;display:flex;gap:8px;align-items:center"><button class="btn sm" id="rdSave">Save</button><label class="muted"><input type="checkbox" id="rdQa" checked> write questions per page</label></div></details>
+      </div></div>
+    </div>
+    <div class="panel"><div class="panel-h"><span>3 · Build a strand on ${esc(S.struct.name)}</span><span class="r">${pick.captures.size + pick.sources.size} selected</span></div><div class="pb" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <input class="inp" id="strandName" placeholder="Name (e.g. “my code review taste”)" style="width:280px">
+      <span class="muted">rank <input class="inp" id="strandRank" type="number" value="8" min="1" max="64" style="width:56px"></span>
+      <span class="muted">steps <input class="inp" id="strandSteps" type="number" value="60" min="5" max="2000" style="width:68px"></span>
+      <span class="muted">learning rate <input class="inp" id="strandLr" value="3e-4" style="width:70px"></span>
+      <label class="muted"><input type="checkbox" id="strandUnrated"> include unrated turns (weak)</label>
+      <button class="btn primary" id="strandBuild" ${pick.captures.size + pick.sources.size ? '' : 'disabled style="opacity:.4"'}>Analyse & train</button>
+      <div class="note" style="width:100%">Training runs on this computer with Periscope's own copy of the model (the base weights stay frozen; only a small low-rank delta is learned). A 1–4B model takes minutes; it shows progress in the status bar.</div>
+    </div></div>
+    <div class="panel"><div class="panel-h"><span>Your strands</span><span class="r">${list.length}</span></div><div class="pb">
+      ${list.length ? list.map((x) => { const live = R.status.live && R.status.live.id === x.id; return `<div class="tgt ${S.strandSel && S.strandSel.id === x.id ? 'on' : ''}" data-strand="${esc(x.id)}" style="cursor:pointer"><div><b>${esc(x.name)}</b><span>${x.evidence.examples} examples · fitted on ${Object.values(x.fits || {}).map((f) => esc(f.signature.name)).join(', ')} · ${ago(x.updated || x.created)}</span></div>${live ? '<span class="badge ok">live</span>' : ''}</div>`; }).join('') : '<div class="muted">None yet: pick some evidence above and build one.</div>'}
+    </div></div>
+    ${strandDetail()}`;
+  },
+  mount() {
+    const reload = async () => { await loadStrands(); };
+    const showStrand = async (id) => { try { S.strandSel = { id, detail: await api(`/strands/${id}`) }; } catch (e) { toast(e.message, true); } go('strands'); };
+    $('#main').onchange = (e) => {
+      const c = e.target.dataset.cap, sr = e.target.dataset.src;
+      if (c) { e.target.checked ? S.strandPick.captures.add(c) : S.strandPick.captures.delete(c); go('strands'); }
+      if (sr) { e.target.checked ? S.strandPick.sources.add(sr) : S.strandPick.sources.delete(sr); go('strands'); }
+      if (e.target.id === 'strandK') S.strandK = +e.target.value || 1;
+    };
+    $('#main').onclick = async (e) => {
+      const t = e.target;
+      if (t.id === 'strandRefresh') return reload();
+      if (t.id === 'strandImport') { const p = window.periscope && window.periscope.pickStrandFile ? await window.periscope.pickStrandFile() : prompt('Path to a .strand file:'); if (!p) return; try { await api('/strands/import', { path: p }); toast('Strand opened'); reload(); } catch (er) { toast(er.message, true); } return; }
+      if (t.id === 'rdSave') { try { await api('/strands/settings', { base_url: $('#rdUrl').value.trim(), model: $('#rdModel').value.trim(), ...($('#rdKey').value ? { api_key: $('#rdKey').value } : {}) }); toast('Reader saved'); reload(); } catch (er) { toast(er.message, true); } return; }
+      if (t.id === 'addPdfs') {
+        const paths = window.periscope && window.periscope.pickPdfs ? await window.periscope.pickPdfs() : (prompt('PDF paths (separate with ;):') || '').split(';').map((x) => x.trim()).filter(Boolean);
+        if (!paths || !paths.length) return;
+        runJob(api('/strands/documents/pdf', { paths, qa_per_page: $('#rdQa') && !$('#rdQa').checked ? 0 : 3 }), 'Reading PDFs', async (j) => { if (j.result) S.strandPick.sources.add(j.result.id); await reload(); });
+        return;
+      }
+      const ds = t.closest('[data-del-src]'); if (ds) { e.preventDefault(); await api(`/strands/documents/${ds.dataset.delSrc}/delete`, {}); S.strandPick.sources.delete(ds.dataset.delSrc); return reload(); }
+      if (t.id === 'strandBuild') {
+        const body = { name: $('#strandName').value.trim(), captures: [...S.strandPick.captures], sources: [...S.strandPick.sources], rank: +$('#strandRank').value || 8, steps: +$('#strandSteps').value || 60, lr: +$('#strandLr').value || 3e-4, include_unrated: $('#strandUnrated').checked };
+        runJob(api('/strands/build', body), 'Building strand', async (j) => { await reload(); if (j.result) showStrand(j.result.id); });
+        toast('Analysing the evidence, then training… you can keep exploring.');
+        return;
+      }
+      const st_ = t.closest('[data-strand]'); if (st_) return showStrand(st_.dataset.strand);
+      const sb = t.closest('[data-sel]'); if (sb) { select({ type: 'cell', id: sb.dataset.sel }); return; }
+      if (t.dataset.goWeights) { go('weights'); return; }
+      const a = t.dataset.sa, id = S.strandSel && S.strandSel.id;
+      if (!a || !id) return;
+      try {
+        if (a === 'live' || a === 'off' || a === 'merge') {
+          const r = await api(`/strands/${id}/apply`, { mode: a, k: S.strandK });
+          if (r.needs_refit) toast(r.why, true);
+          else toast(a === 'live' ? `Live at strength ${S.strandK}: traces, tests and Start now run with it` : a === 'off' ? 'Strand off' : `Merged into ${r.merged.length} tensors: export it from Weights`);
+          if (a === 'merge') await refreshStruct();
+          await reload(); return showStrand(id);
+        }
+        if (a === 'refit') { runJob(api(`/strands/${id}/refit`, { steps: +($('#strandSteps') || {}).value || 60 }), 'Re-fitting strand', async () => { await reload(); showStrand(id); }); return; }
+        if (a === 'try') { const prompt_ = $('#strandPrompt').value.trim(); if (!prompt_) return; t.disabled = true; t.innerHTML = '<span class="spin"></span> Asking twice…'; S.strandTry = { id, ...(await api(`/strands/${id}/try`, { prompt: prompt_, k: S.strandK })) }; return go('strands'); }
+        if (a === 'export') { const r = await api(`/strands/${id}/export`, {}); toast('Saved ' + r.path); if (window.periscope && window.periscope.revealPath) window.periscope.revealPath(r.path); return; }
+        if (a === 'delete') { if (!confirm('Delete this strand and every fit of it?')) return; await api(`/strands/${id}/delete`, {}); S.strandSel = null; return reload(); }
+      } catch (er) { toast(er.message, true); go('strands'); }
+    };
+  },
+};
+
 /* =================================================================== WEIGHTS */
 const weights = {
   html() {
@@ -1240,6 +1366,6 @@ function renderInspector() {
   const nlb = $('#nameLLM'); if (nlb) nlb.onclick = async () => { nlb.disabled = true; nlb.innerHTML = '<span class="spin"></span> Asking the model…'; try { const r = await api('/labels/name', { id }); S.struct.labels.components[id] = r; renderInspector(); const vi = VIEWS_IMPL[S.view]; vi.onSelect && vi.onSelect(); } catch (e) { toast(e.message, true); nlb.disabled = false; } };
 }
 
-const VIEWS_IMPL = { start, atlas, trace, debug, skills, transplant, weights };
+const VIEWS_IMPL = { start, atlas, trace, debug, skills, transplant, weights, strands };
 window.addEventListener('resize', () => { clearTimeout(window._rz); window._rz = setTimeout(() => S.struct && go(S.view), 150); });
 boot();

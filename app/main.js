@@ -147,6 +147,18 @@ ipcMain.handle('pick-model-folder', async () => {
   return r.canceled ? null : r.filePaths[0];
 });
 ipcMain.handle('reveal-path', (_e, p) => { if (typeof p === 'string' && fs.existsSync(p)) shell.showItemInFolder(p); });
+ipcMain.handle('pick-pdfs', async () => {
+  const r = await dialog.showOpenDialog(win, {
+    title: 'PDFs to learn from', buttonLabel: 'Read these', properties: ['openFile', 'multiSelections'],
+    filters: [{ name: 'PDF', extensions: ['pdf'] }],
+  });
+  return r.canceled ? null : r.filePaths;
+});
+ipcMain.handle('pick-strand-file', async () => {
+  const r = await dialog.showOpenDialog(win, { title: 'Open a strand', buttonLabel: 'Open', properties: ['openFile'],
+    filters: [{ name: 'Periscope strand', extensions: ['strand'] }] });
+  return r.canceled ? null : r.filePaths[0];
+});
 
 function createWindow() {
   win = new BrowserWindow({
