@@ -226,6 +226,7 @@ jobs:
     defaults:
       run:
         working-directory: app
+        shell: bash   # Windows runners default to PowerShell; every step here is written for Git Bash
     steps:
       - name: Check out the source
         uses: actions/checkout@v4
