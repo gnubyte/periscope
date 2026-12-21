@@ -13,4 +13,6 @@ contextBridge.exposeInMainWorld('periscope', {
   // Strands: PDFs to learn from, and .strand files to open.
   pickPdfs: () => ipcRenderer.invoke('pick-pdfs'),
   pickStrandFile: () => ipcRenderer.invoke('pick-strand-file'),
+  // Workshop: books you own (EPUB, PDF, photos/scans of pages) to read into a knowledge pack; resolves to a list of paths.
+  pickBooks: () => ipcRenderer.invoke('pick-books'),
 });

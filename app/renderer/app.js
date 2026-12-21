@@ -108,7 +108,8 @@ async function pollStatus() {
     $('#overlay').innerHTML = ''; S._pickerHtml = null;
     renderAll();
   } else if (st !== 'ready') {
-    renderPicker();
+    // The Workshop works without a model: don't cover it with the picker unless the person opened the picker.
+    if (!(S.view === 'workshop' && !$('#overlay .picker'))) renderPicker();
   }
   renderStatus();
   setTimeout(pollStatus, st === 'loading' ? 700 : 3000);
@@ -143,6 +144,7 @@ async function renderPicker() {
   const known = F.known || [], custom = F.custom || [];
   const html = `<div class="overlay"><div class="picker">
     <h1>Open a model</h1><p class="muted">Pick a model you’ve downloaded with Ollama, Hugging Face, Atomic Chat, LM Studio or Jan, or open any <b>.gguf</b> file on your computer. Periscope reads its weights from disk and runs it itself, with a window into every layer. Nothing is uploaded anywhere.</p>
+    <div class="ws-door"><div class="grow"><b>Want your own version of a model?</b> The Workshop builds one from a model file and the knowledge you choose (the Godot docs, books you own, answers you liked). You don’t need to open a model first.</div><button class="btn" id="goWorkshop">Open the Workshop →</button></div>
     <div class="ptools">${native
       ? '<button class="btn primary" id="pickFile">Open a model file…</button><button class="btn" id="pickFolder">Add a folder of models…</button>'
       : '<input class="inp" id="pathIn" placeholder="Full path to a .gguf file, or a folder of models" spellcheck="false"><button class="btn primary" id="openPath">Open file</button><button class="btn" id="addPath">Add folder</button>'}</div>
@@ -166,6 +168,11 @@ async function renderPicker() {
   };
   $('#overlay').onclick = async (e) => {
     if (e.target.closest('a[href="#"]')) e.preventDefault();
+    if (e.target.id === 'goWorkshop' || (e.target.classList.contains('overlay') && (S.struct || S.view === 'workshop'))) {
+      $('#overlay').innerHTML = ''; S._pickerHtml = null;
+      if (e.target.id === 'goWorkshop') { go('workshop'); renderSidebar(); }
+      return;
+    }
     if (e.target.id === 'pickFile') return openPath(await window.periscope.pickModelFile());
     if (e.target.id === 'pickFolder') return addFolder(await window.periscope.pickModelFolder());
     if (e.target.id === 'openPath') return openPath($('#pathIn').value.trim());
@@ -179,21 +186,41 @@ async function renderPicker() {
 }
 
 /* ------------------------------------------------------------------ jobs */
-async function runJob(startPromise, label, onDone) {
+// GET /jobs/{id} as the engine sends it. Unlike api(), a job whose `error` is set is a good answer here: it is how a
+// job says it failed (and why), so the caller can show that instead of losing it.
+async function jobGet(id) {
+  const r = await fetch(`${API}/jobs/${encodeURIComponent(id)}`);
+  let j = null;
+  try { j = await r.json(); } catch (_) { /* not JSON: handled below */ }
+  if (!r.ok || !j || typeof j !== 'object' || !('done' in j)) throw new Error((j && (j.error || j.detail)) || `the engine answered ${r.status} ${r.statusText}`);
+  return j;
+}
+// onFail (optional) is called when the job can't start, can't be followed, or ends with an error; each case is also
+// shown as a toast.
+async function runJob(startPromise, label, onDone, onFail) {
   let j;
-  try { j = await startPromise; } catch (e) { toast(e.message, true); return; }
+  try { j = await startPromise; } catch (e) { toast(e.message, true); onFail && onFail(e); return; }
+  if (!j || j.id == null) { const e = new Error(`${label}: the engine didn’t start a job`); toast(e.message, true); onFail && onFail(e); return; }
   S.jobs[j.id] = { ...j, label };
   renderStatus();
+  let misses = 0;
   const tick = async () => {
-    try { j = await api(`/jobs/${j.id}`); } catch (e) { delete S.jobs[j.id]; return; }
+    try { j = await jobGet(j.id); misses = 0; }
+    catch (e) {
+      if (++misses < 3) { setTimeout(tick, 900 * misses); return; }   // a busy or restarting engine: ask again
+      delete S.jobs[j.id]; renderStatus();
+      const err = new Error(`lost track of the job (${e.message})`);
+      toast(`${label}: ${err.message}`, true); onFail && onFail(err); return;
+    }
     S.jobs[j.id] = { ...j, label };
     renderStatus();
-    if (S.view === 'atlas' || S.view === 'skills' || S.view === 'start') { const b = $('#jobBanner'); if (b) b.innerHTML = jobHtml(); }
+    if (S.view === 'atlas' || S.view === 'skills' || S.view === 'start' || S.view === 'workshop') { const b = $('#jobBanner'); if (b) b.innerHTML = jobHtml(); }
+    if (S.view === 'workshop') wsTick();
     const hl = $('#hLabel'); if (hl && label === 'Labeling' && !j.done) { hl.disabled = true; hl.innerHTML = `<span class="spin"></span> Mapping ${Math.round(j.progress * 100)}%`; }
     if (!j.done) return setTimeout(tick, 900);
     delete S.jobs[j.id];
     renderStatus();
-    if (j.error) { toast(`${label} failed: ${j.error}`, true); return; }
+    if (j.error) { toast(`${label} failed: ${j.error}`, true); onFail && onFail(new Error(j.error)); return; }
     toast(`${label}: ${j.msg}`);
     onDone && await onDone(j);
   };
@@ -222,13 +249,17 @@ const IC = {
   transplant: '<path d="M4 8h12l-3-3M20 16H8l3 3"/>',
   weights: '<path d="M5 4v16M12 4v16M19 4v16"/><circle cx="5" cy="9" r="2"/><circle cx="12" cy="15" r="2"/><circle cx="19" cy="7" r="2"/>',
   strands: '<path d="M7 3c0 6 10 6 10 12s-10 6-10 6M17 3c0 6-10 6-10 12"/><path d="M8.5 7h7M8.5 17h7"/>',
+  workshop: '<path d="M14.7 6.3a4 4 0 0 0-5.2 5.2L3.6 17.4a1.4 1.4 0 0 0 0 2l1 1a1.4 1.4 0 0 0 2 0l5.9-5.9a4 4 0 0 0 5.2-5.2l-2.6 2.6-2.3-.5-.5-2.3z"/>',
 };
-const VIEWS = [['start', 'Start'], ['atlas', 'Atlas'], ['trace', 'Trace'], ['debug', 'Debug'], ['skills', 'Skills'], ['transplant', 'Transplant'], ['weights', 'Weights'], ['strands', 'Strands']];
+const VIEWS = [['start', 'Start'], ['atlas', 'Atlas'], ['trace', 'Trace'], ['debug', 'Debug'], ['skills', 'Skills'], ['transplant', 'Transplant'], ['weights', 'Weights'], ['strands', 'Strands'], ['workshop', 'Workshop']];
+// Screens that work with no model open (everything else looks inside the loaded model).
+const NO_MODEL_VIEWS = new Set(['workshop']);
 function renderRail() { $('#rail').innerHTML = VIEWS.map(([k, n], i) => `<button data-v="${k}" class="${S.view === k ? 'on' : ''}"><span class="k">${i + 1}</span><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${IC[k]}</svg>${n}</button>`).join(''); }
 $('#rail').onclick = (e) => { const b = e.target.closest('button'); if (b) go(b.dataset.v); };
 document.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'k') { e.preventDefault(); $('#search').focus(); return; }
   if (e.target.isContentEditable || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+  if (document.getElementById('wsModal')) return;   // the credentials dialog is open: keys don't switch screens behind it
   const i = +e.key; if (i >= 1 && i <= VIEWS.length) go(VIEWS[i - 1][0]);
 });
 $('#modelPill').onclick = () => { S.models = null; renderPicker(); $('#overlay').insertAdjacentHTML('beforeend', ''); const o = $('#overlay .overlay'); if (o) o.addEventListener('click', (e) => { if (e.target === o && S.struct) $('#overlay').innerHTML = ''; }); };
@@ -245,7 +276,7 @@ $('#search').addEventListener('keydown', (e) => {
 });
 
 function renderSidebar() {
-  if (!S.struct) { $('#sidebar').innerHTML = ''; return; }
+  if (!S.struct) { $('#sidebar').innerHTML = S.view === 'workshop' ? '<div class="sb-h">Model</div><div class="sb-open" id="openOther">Open a model to look inside it…</div>' : ''; return; }
   const p = P();
   const syms = Object.entries(p.symbols).map(([id, name]) => { const lb = labelOf(id); const fz = frozenSpec(id); return `<div class="sb-item ${S.sel && S.sel.id === id ? 'on' : ''}" data-sel="${id}"><span class="sdot" style="background:${lb && lb.cat ? CATC[lb.cat] : '#555'}"></span><div class="t"><b class="sym">${esc(name)}</b><span>${id} · ${esc((lb && lb.label) || PT('no clear specialty', 'unlabeled'))}${fz ? ' · ❄ ' + fz.mode : ''}</span></div></div>`; }).join('') || '<div class="sb-item"><div class="t"><span>Name a component in the inspector to add a symbol.</span></div></div>';
   const mods = Object.entries(p.modules || {}).map(([n, m]) => `<div class="sb-item" data-mod="${esc(n)}"><span class="sdot" style="background:#7bd88f"></span><div class="t"><b class="mono">${esc(n)}</b><span>${m.components.length} components · ${esc(m.source || '')}</span></div></div>`).join('') || '<div class="sb-item"><div class="t"><span>None yet. Create one from Skills.</span></div></div>';
@@ -285,8 +316,16 @@ function renderStatus() {
 }
 
 function go(v) {
-  if (!S.struct) return;
+  if (!S.struct && !NO_MODEL_VIEWS.has(v)) {
+    // Leaving the Workshop with no model open: show the picker; the screen asked for opens once a model is loaded.
+    if (S.view === 'workshop' && S.status && S.status.state !== 'ready') { S.view = v; renderRail(); renderSidebar(); renderPicker(); }
+    return;
+  }
+  // Coming to a no-model screen from elsewhere with no model open: the picker that screen left up goes away.
+  const clearPicker = !S.struct && S.view !== v;
+  if (clearPicker) { $('#overlay').innerHTML = ''; S._pickerHtml = null; }
   S.view = v; renderRail();
+  if (clearPicker) renderSidebar();
   const fn = VIEWS_IMPL[v];
   $('#main').onclick = null; $('#main').onchange = null; $('#main').oninput = null;
   $('#main').innerHTML = fn.html();
@@ -332,7 +371,7 @@ document.addEventListener('click', (e) => {
   if (sh) { localStorage.removeItem('periscope.guide.' + sh.dataset.guideShow); go(S.view); }
 }, true);
 function renderPlainToggle() { $('#plainToggle').querySelectorAll('button').forEach((b) => b.classList.toggle('on', (b.dataset.p === '1') === S.plain)); }
-$('#plainToggle').onclick = (e) => { const b = e.target.closest('button'); if (!b) return; S.plain = b.dataset.p === '1'; localStorage.setItem('periscope.plain', S.plain ? '1' : '0'); renderPlainToggle(); hideTip(); if (S.struct) renderAll(); };
+$('#plainToggle').onclick = (e) => { const b = e.target.closest('button'); if (!b) return; S.plain = b.dataset.p === '1'; localStorage.setItem('periscope.plain', S.plain ? '1' : '0'); renderPlainToggle(); hideTip(); if (S.struct) renderAll(); else if (S.view === 'workshop') go('workshop'); };
 renderPlainToggle();
 
 /* ------------------------------------------------------------------ trace helpers */
@@ -403,7 +442,7 @@ const start = {
       <div class="chips">${SUGGEST.map(([k, v]) => `<button class="chip" data-sug="${esc(v)}"><b>${k}</b> ${esc(v)}</button>`).join('')}</div></div></div>
     <div id="hResult">${H.tr ? homeResultHtml() : ''}</div>
     <div class="panel"><div class="panel-h"><span>Where to go next</span><span class="r">the other screens, from simplest to most advanced</span></div><div class="nextgrid">
-      ${[['atlas', 'Atlas', 'The map: every part of the model on one screen, coloured by what it seems to do.'], ['trace', 'Trace', 'The full recording of a run: activity for every word, layer and part.'], ['skills', 'Skills', 'Quizzes that measure what the model is good at, and which layers and parts that skill lives in.'], ['debug', 'Debug', 'Breakpoints and step-through, like a code debugger, over a recorded run.'], ['transplant', 'Transplant', 'Boost a skill, nudge the model toward it, or copy it into another model.'], ['weights', 'Weights', 'Edit the raw numbers and save the result as a new Ollama model.']].map(([v, n, d]) => `<button class="nextcard" data-go="${v}"><b>${n} →</b><span>${d}</span></button>`).join('')}</div></div>`;
+      ${[['atlas', 'Atlas', 'The map: every part of the model on one screen, coloured by what it seems to do.'], ['trace', 'Trace', 'The full recording of a run: activity for every word, layer and part.'], ['skills', 'Skills', 'Quizzes that measure what the model is good at, and which layers and parts that skill lives in.'], ['debug', 'Debug', 'Breakpoints and step-through, like a code debugger, over a recorded run.'], ['transplant', 'Transplant', 'Boost a skill, nudge the model toward it, or copy it into another model.'], ['weights', 'Weights', 'Edit the raw numbers and save the result as a new Ollama model.'], ['workshop', 'Workshop', 'Build your own version of a model file: teach it the Godot 4.8 docs, books you own and answers you liked, test it, keep it, and benchmark it at Godot.']].map(([v, n, d]) => `<button class="nextcard" data-go="${v}"><b>${n} →</b><span>${d}</span></button>`).join('')}</div></div>`;
   },
   mount() {
     const run = () => homeAsk($('#hPrompt').value);
@@ -1175,6 +1214,2014 @@ const strands = {
   },
 };
 
+/* =================================================================== WORKSHOP (build your own variant from a model file) */
+// The front door for making a private variant: a model file on disk + knowledge packs -> a plan -> a build, kept as a
+// recipe that can be rebuilt on a newer model file. Works with no model open: it only talks to the engine's /packs,
+// /variants, /godot and /teacher routes. Typed values live in S.ws so a re-render (job progress, a reply arriving)
+// never loses them; parts of the screen are re-rendered on their own (wsPart) so focus and scroll stay put.
+const WS_SRC = { packs: '/packs', models: '/models', variants: '/variants', godot: '/godot', teacher: '/teacher', tasks: '/godot/tasks' };
+const WS_PARTS = ['model', 'packs', 'plan', 'lora', 'build', 'variants', 'bench'];
+function wsLoadJSON(k, dflt) { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? dflt : v; } catch (_) { return dflt; } }
+// What localStorage holds may come from another version of the app, or be damaged: anything of the wrong shape is
+// ignored rather than allowed to stop the whole window from starting.
+function wsInit() {
+  const model = wsLoadJSON('periscope.ws.model', null), picked = wsLoadJSON('periscope.ws.packs', []);
+  return {
+    loaded: false, loading: false, errs: {}, running: {}, picking: false,
+    packs: null, roots: [], meta: {}, models: null, variants: null, godot: null, teacher: null, tasks: null,
+    model: model && typeof model === 'object' && typeof model.path === 'string' && model.path
+      ? { path: model.path, name: typeof model.name === 'string' && model.name ? model.name : model.path.split(/[\\/]/).pop() } : null,
+    pathIn: '',
+    picked: new Set(Array.isArray(picked) ? picked.filter((x) => typeof x === 'string') : []),
+    plan: null, planErr: null, planBusy: false, planFor: '', explain: null, explainBusy: false, explainTok: null,
+    name: '', nameTouched: false, register: localStorage.getItem('periscope.ws.register') !== '0', force: false,
+    build: null, form: null, last: null,
+    // consentFor: the reader signature (wsBookPrivacy().sig) the person ticked "send these pages" for; any change of
+    // reader, teacher or target pack makes it stale. refused: the engine refused a reader the screen thought local.
+    book: { target: '', newName: '', paths: '', consentFor: null, refused: null },
+    teach: { task: '', n: 4, target: '', base_url: '', model: '' },
+    // More Godot knowledge (official manual, demos, game feel, the suite's reference answers)
+    more: { demos: 'curated', refresh: false, confirm: false, refPack: '', verify: true, checklist: null, checklistErr: null, checklistBusy: false, checklistOpen: false },
+    // Check a script: the code, where it came from, and the last answers (for: the code they are about)
+    check: { code: '', file: '', strict: 'typed', busy: false, godot: null, godotErr: null, lint: null, lintErr: null, for: null, line: null },
+    bench: wsBenchInit(),
+    lora: wsLoraInit(),
+    extra: {},   // errors of the lists only some engines have (bench reports, recipes, cloud): shown where they are used
+  };
+}
+// The benchmark's and the judge's target servers are remembered: URL, model, kind and the NAME of the environment
+// variable that holds the API key (never a key).
+function wsBenchInit() {
+  const t = wsLoadJSON('periscope.ws.bench', {}), s = (k, d) => (t && typeof t[k] === 'string' ? t[k] : d);
+  return {
+    url: s('url', ''), model: s('model', ''), kind: ['openai', 'llama-server', 'tensorfold'].includes(s('kind')) ? s('kind') : 'openai', keyEnv: s('keyEnv', ''),
+    category: '', n: 3, conds: ['closed', 'rules', 'retrieval'], thinking: false,
+    // refused: the engine refused a target this screen took for local (it asks Vision about its routes); see wsHosted
+    report: null, reports: null, open: '', a: '', b: '', cmp: null, cmpBusy: false, allowFor: null, refused: null, err: null,
+  };
+}
+function wsLoraInit() {
+  const t = wsLoadJSON('periscope.ws.judge', {}), s = (k, d) => (t && typeof t[k] === 'string' ? t[k] : d);
+  return {
+    open: false, tab: 'recipe', model: 'auto', baseGguf: '', baseHf: '', route: 'auto', made: null,
+    recipes: null, recipe: '',
+    providers: null, provider: '', opts: { flavor: '', host: '', user: '', port: '', gpus: '', base_model_id: '', more: '' },
+    plan: null, planFor: '', planBusy: false, planErr: null, okUploads: false, okBooks: false, submitBusy: false,
+    jobs: null, job: '', jst: {}, logs: {}, fetched: {}, forgot: {}, actBusy: '', login: null, forgetOpts: {},
+    // recipe: the recipe the judge uses, only as chosen in its own tab ('' = none: the packs' tests as they are)
+    judge: { mode: 'toggle', url: s('url', ''), model: s('model', ''), aurl: s('aurl', ''), amodel: s('amodel', ''), keyEnv: s('keyEnv', ''), akeyEnv: s('akeyEnv', ''),
+      kind: ['openai', 'llama-server', 'tensorfold'].includes(s('kind')) ? s('kind') : 'openai', against: 'latest', godot: true, n: 3, recipe: '', result: null, allowFor: null, refused: null },
+  };
+}
+S.ws = wsInit();
+
+// Like api(), with messages a person can act on: an engine without these routes yet answers 404 "Not Found".
+async function wsApi(path, body) {
+  let r;
+  try { r = await fetch(API + path, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); }
+  catch (_) { throw new Error('Periscope’s engine isn’t answering. Is it still running?'); }
+  let j = null;
+  try { j = await r.json(); } catch (_) { /* not JSON: handled below */ }
+  const route = path.split('?')[0];
+  if (r.status === 404 && !(j && j.error)) throw new Error(`This Periscope engine doesn’t offer ${route} yet. Update the engine, then try again.`);
+  if (!r.ok || (j && j.error)) {
+    const d = j && (j.error || j.detail);
+    throw new Error(typeof d === 'string' ? d : d ? JSON.stringify(d).slice(0, 300) : `${route}: ${r.status} ${r.statusText}`);
+  }
+  if (j === null) throw new Error(`${route} sent an answer Periscope can’t read.`);
+  return j;
+}
+const wsEnc = encodeURIComponent;
+const wsKey = (p) => p.slug || p.id || p.key || p.name;
+const wsBase = (p) => String(p || '').split(/[\\/]/).pop().replace(/\.gguf$/i, '');
+const wsTail = (p) => { const parts = String(p || '').split(/[\\/]/); return (parts.length > 3 ? '…/' : '') + parts.slice(-3).join('/'); };
+const wsGB = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.round(b / 1e6) + ' MB');
+const wsSlug = (s) => String(s || '').toLowerCase().replace(/\.gguf$/, '').replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+const wsNative = (fn) => !!(window.periscope && window.periscope[fn]);
+function wsPackName(k) { const p = (S.ws.packs || []).find((x) => wsKey(x) === k || x.id === k || x.slug === k); return p ? p.name || k : k; }
+function wsSavePick() { localStorage.setItem('periscope.ws.packs', JSON.stringify([...S.ws.picked])); }
+function wsWhen(t) { const s = typeof t === 'number' ? (t > 1e12 ? t / 1000 : t) : Date.parse(t) / 1000; return isFinite(s) ? ago(s) : esc(String(t)); }
+function wsPct(a) { return a == null || !isFinite(a) ? '—' : Math.round(a * 100) + '%'; }
+// A count typed in a number box, checked against the engine's own limits for that route (WS_COUNTS: default, lowest,
+// highest). A blank box means the default; anything else must be a whole number in range. Returns {n} or {n: null,
+// why}: a number out of range is refused with the limit named, never quietly changed, so the line that says how
+// many runs there will be and the request always agree.
+const WS_COUNTS = { bench: [3, 1, 50, 'Tries per task'], judge: [3, 1, 50, 'Tries per Godot task'], loop: [4, 1, 64, 'Drafts per round'] };
+function wsCount(kind, v) {
+  const [dflt, lo, hi, what] = WS_COUNTS[kind], s = String(v ?? '').trim();
+  if (!s) return { n: dflt, dflt: true };
+  const x = Number(s);
+  if (!Number.isInteger(x) || x < lo || x > hi) return { n: null, why: `${what} is a whole number from ${lo} to ${hi} (you typed ${s})` };
+  return { n: x };
+}
+const WS_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;   // server.py _ENV_NAME
+const wsBadKeyEnv = (v) => !!v && !WS_ENV_NAME.test(v);
+const WS_KEY_ENV_WHY = 'The API key variable is the NAME of an environment variable (like SPARK_API_KEY), not the key itself';
+/* ---- where book pages would go. A line-by-line port of the engine's periscope.packs.books.is_local_url and
+   reader_privacy (Python's urllib.parse.urlsplit and ipaddress rules included), so the note on screen and the gate
+   on the Import button agree with what the engine will accept. The engine stays the gatekeeper: it refuses a hosted
+   reader without allow_hosted whatever this screen thinks, and app/tests/workshop.test.js checks this port against
+   the Python functions. */
+const WS_LAN_SUFFIXES = ['.local', '.lan', '.home.arpa', '.internal', '.localdomain', '.ts.net'];
+const WS_VISION_PORT = 8337;
+const WS_HOSTED_MODEL = /(^|[/:\s])(claude|anthropic|gpt-(?!oss)|chatgpt|openai|o[1345](-|$)|gemini|grok|kimi|moonshot|sonnet|opus|haiku|command-r|mistral-(large|medium)|deepseek-(chat|reasoner)|sonar|perplexity)/i;
+// ipaddress.IPv4Address: four decimal parts 0-255, no leading zeros -> [a, b, c, d], else null.
+function wsIPv4(s) {
+  const p = String(s).split('.'); if (p.length !== 4) return null;
+  const out = [];
+  for (const x of p) { if (!/^[0-9]{1,3}$/.test(x) || (x.length > 1 && x[0] === '0') || +x > 255) return null; out.push(+x); }
+  return out;
+}
+// ipaddress.IPv6Address (with an optional %scope) -> eight 16-bit groups, else null.
+function wsIPv6(s) {
+  let a = String(s);
+  const pc = a.indexOf('%');
+  if (pc >= 0) { const sc = a.slice(pc + 1); if (!sc || sc.includes('%')) return null; a = a.slice(0, pc); }
+  if (!a || a.length > 45) return null;
+  const parts = a.split(':');
+  if (parts.length < 3) return null;
+  if (parts[parts.length - 1].includes('.')) {
+    const v4 = wsIPv4(parts.pop()); if (!v4) return null;
+    parts.push(((v4[0] << 8) | v4[1]).toString(16), ((v4[2] << 8) | v4[3]).toString(16));
+  }
+  if (parts.length > 9) return null;
+  let skip = -1;
+  for (let i = 1; i < parts.length - 1; i++) if (!parts[i]) { if (skip >= 0) return null; skip = i; }
+  let hi, lo;
+  if (skip >= 0) {
+    hi = skip; lo = parts.length - skip - 1;
+    if (!parts[0] && --hi) return null;
+    if (!parts[parts.length - 1] && --lo) return null;
+    if (8 - (hi + lo) < 1) return null;
+  } else {
+    if (parts.length !== 8 || !parts[0] || !parts[7]) return null;
+    hi = 8; lo = 0;
+  }
+  const hex = (x) => (/^[0-9a-fA-F]{1,4}$/.test(x) ? parseInt(x, 16) : NaN);
+  const head = parts.slice(0, hi).map(hex), tail = lo ? parts.slice(parts.length - lo).map(hex) : [];
+  const out = [...head, ...new Array(8 - head.length - tail.length).fill(0), ...tail];
+  return out.some((x) => Number.isNaN(x)) ? null : out;
+}
+// {v: 4, b: [4 bytes]} or {v: 6, b: [16 bytes]} (ipaddress.ip_address), or null when `s` isn't an IP address.
+function wsIP(s) {
+  const v4 = wsIPv4(s); if (v4) return { v: 4, b: v4 };
+  const v6 = wsIPv6(s); if (!v6) return null;
+  return { v: 6, b: v6.flatMap((h) => [h >> 8, h & 255]) };
+}
+const WS_NETS = new Map();   // 'addr/len' -> parsed address bytes
+function wsInNet(b, net) {
+  const [addr, len] = net.split('/');
+  if (!WS_NETS.has(addr)) WS_NETS.set(addr, wsIP(addr).b);
+  const n = WS_NETS.get(addr);
+  if (n.length !== b.length) return false;
+  for (let i = 0, left = +len; left > 0; i++, left -= 8) { const m = left >= 8 ? 255 : (0xff << (8 - left)) & 255; if ((b[i] & m) !== (n[i] & m)) return false; }
+  return true;
+}
+// books.url_location's words for where a local URL points.
+const WS_WHERE = { computer: 'on this computer', lan: 'on your local network', own: 'on your own network' };
+// ipaddress's is_private networks (Python 3.12/3.13), with their exceptions.
+const WS_PRIVATE = {
+  4: [['0.0.0.0/8', '10.0.0.0/8', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24', '192.0.0.170/31', '192.0.2.0/24', '192.168.0.0/16', '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24', '240.0.0.0/4', '255.255.255.255/32'],
+    ['192.0.0.9/32', '192.0.0.10/32']],
+  6: [['::1/128', '::/128', '::ffff:0:0/96', '64:ff9b:1::/48', '100::/64', '2001::/23', '2001:db8::/32', '2002::/16', '3fff::/20', 'fc00::/7', 'fe80::/10'],
+    ['2001:1::1/128', '2001:1::2/128', '2001:3::/32', '2001:4:112::/48', '2001:20::/28', '2001:30::/28']],
+};
+// Loopback, private, link-local or unspecified (or in the tailnet range 100.64/10), as is_local_url checks an IP.
+function wsIPLocal(ip) {
+  let { v, b } = ip;
+  if (v === 6 && b.slice(0, 10).every((x) => x === 0) && b[10] === 255 && b[11] === 255) { v = 4; b = b.slice(12); }   // ipv4_mapped
+  const [nets, except] = WS_PRIVATE[v];
+  const priv = nets.some((n) => wsInNet(b, n)) && !except.some((n) => wsInNet(b, n));
+  const loop = wsInNet(b, v === 4 ? '127.0.0.0/8' : '::1/128'), link = wsInNet(b, v === 4 ? '169.254.0.0/16' : 'fe80::/10');
+  const unspec = b.every((x) => x === 0), tail = v === 4 && wsInNet(b, '100.64.0.0/10');
+  // where: books._ip_where (loopback/unspecified, then the tailnet, then private or link-local)
+  const where = loop || unspec ? 'computer' : tail ? 'own' : priv || link ? 'lan' : null;
+  return { local: !!where, here: loop || unspec, where };
+}
+// urllib.parse.urlsplit, as far as hostname and port go: {hostname, port} or {error}; port is null, a number, or
+// NaN when urlsplit(...).port would raise.
+function wsUrlSplit(url) {
+  let u = String(url ?? '').replace(/^[\x00-\x20]+/, '').replace(/[\t\r\n]/g, '');
+  const i = u.indexOf(':');
+  if (i > 0 && /^[A-Za-z][A-Za-z0-9+.-]*$/.test(u.slice(0, i))) u = u.slice(i + 1);
+  if (u.slice(0, 2) !== '//') return { hostname: null, port: null };
+  let end = u.length;
+  for (const c of '/?#') { const k = u.indexOf(c, 2); if (k >= 0 && k < end) end = k; }
+  const netloc = u.slice(2, end);
+  if (netloc.includes('[') !== netloc.includes(']')) return { error: 'Invalid IPv6 URL' };
+  const hostinfo = netloc.slice(netloc.lastIndexOf('@') + 1), bracketed = netloc.includes('[');
+  // _check_bracketed_host: an IPv6 address (or IPvFuture) between the brackets, never IPv4 or a name
+  const bracketOk = (h) => (h.startsWith('v') ? /^v[a-fA-F0-9]+\..+$/s.test(h) : !!wsIPv6(h));
+  let hostname, port;
+  const ob = hostinfo.indexOf('[');
+  if (ob >= 0) {
+    const inner = hostinfo.slice(ob + 1), cb = inner.indexOf(']');
+    hostname = cb >= 0 ? inner.slice(0, cb) : inner;
+    const after = cb >= 0 ? inner.slice(cb + 1) : '';
+    if (hostinfo.slice(0, ob) || (after && after[0] !== ':') || !bracketOk(hostname)) return { error: 'Invalid IPv6 URL' };
+    const c = after.indexOf(':'); port = c >= 0 ? after.slice(c + 1) : '';
+  } else {
+    const c = hostinfo.indexOf(':');
+    hostname = c >= 0 ? hostinfo.slice(0, c) : hostinfo; port = c >= 0 ? hostinfo.slice(c + 1) : '';
+    if (bracketed && !bracketOk(hostname)) return { error: 'Invalid IPv6 URL' };   // brackets only before the '@'
+  }
+  let pn = null;
+  if (port) pn = /^[0-9]+$/.test(port) && +port <= 65535 ? +port : NaN;
+  if (hostname) { const pc = hostname.indexOf('%'); hostname = pc >= 0 ? hostname.slice(0, pc).toLowerCase() + hostname.slice(pc) : hostname.toLowerCase(); }
+  return { hostname: hostname || null, port: pn };
+}
+// is_local_url: this computer or your own network ('here': loopback/unspecified or localhost names; 'where': books.url_location's
+// 'computer', 'lan' (a private or link-local address) or 'own' (your tailnet, LAN names, a bare name), else null).
+function wsLocalUrl(url) {
+  const s = String(url || ''), sp = wsUrlSplit(s.includes('//') ? s : '//' + s);
+  if (sp.error) return { local: false, here: false, where: null };
+  const host = String(sp.hostname || '').replace(/^[[\]]+|[[\]]+$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (!host) return { local: false, here: false, where: null };
+  if (host === 'localhost' || host.endsWith('.localhost')) return { local: true, here: true, where: 'computer' };
+  if (WS_LAN_SUFFIXES.some((x) => host.endsWith(x))) return { local: true, here: false, where: 'own' };
+  const ip = wsIP(host);
+  if (!ip) { const own = !host.includes('.'); return { local: own, here: false, where: own ? 'own' : null }; }   // a single-label name only resolves on your own network
+  return wsIPLocal(ip);
+}
+const wsIsLocalUrl = (url) => wsLocalUrl(url).local;
+// reader_privacy: {local, warning, host, url, model} like the engine's, plus vision (Vision's API server port) and
+// here (this computer rather than another machine on your network), used only for wording.
+function wsReaderPrivacy(rd) {
+  if (!rd) return { local: true, warning: null, host: null, url: null, model: null, vision: false, here: true };
+  const url = String(rd.base_url || ''), model = String(rd.model || ''), sp = wsUrlSplit(url);
+  const bad = sp.error || Number.isNaN(sp.port), host = bad ? url : sp.hostname || url, port = bad ? null : sp.port;
+  const where = wsLocalUrl(url);
+  const out = { local: true, warning: null, host, url, model, vision: false, here: where.here };
+  if (!where.local) {
+    out.local = false;
+    out.warning = `Book pages would be sent to ${host} (${url}), which is not on this computer or your local network.`;
+    return out;
+  }
+  out.vision = port === WS_VISION_PORT;
+  const via = out.vision ? 'Vision’s local API server' : `the server at ${url}`;
+  if (model && WS_HOSTED_MODEL.test(model)) {
+    out.local = false;
+    out.warning = `${url} is ${WS_WHERE[where.where] || 'on your local network'}, but the model '${model}' looks like a hosted model: ${via} would forward book pages to its provider. Use a model that runs on your own hardware (your Spark, Ollama…).`;
+    return out;
+  }
+  if (out.vision) out.warning = `${url} is Vision’s local API server: book pages go wherever the route '${model || '(Vision main model)'}' sends them. Make sure that route runs on your own hardware, not a hosted provider.`;
+  return out;
+}
+const wsHost = (url) => { const sp = wsUrlSplit(url); if (sp.error || !sp.hostname) return String(url || ''); const h = sp.hostname.includes(':') ? `[${sp.hostname}]` : sp.hostname; return sp.port != null && !Number.isNaN(sp.port) ? `${h}:${sp.port}` : h; };
+async function copyText(s) {
+  try { await navigator.clipboard.writeText(s); }
+  catch (_) { const t = document.createElement('textarea'); t.value = s; t.style.cssText = 'position:fixed;opacity:0'; document.body.appendChild(t); t.select(); try { document.execCommand('copy'); } catch (_e) { /* nothing more to try */ } t.remove(); }
+  toast('Copied');
+}
+// Just enough Markdown for the teacher's explanation: paragraphs, lists, headings, `code`, **bold** and ``` blocks.
+function mdLite(s) {
+  const inline = (x) => esc(x).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  const out = []; let list = null, code = null;
+  for (const raw of String(s || '').split(/\r?\n/)) {
+    if (/^\s*```/.test(raw)) { if (code) { out.push(`<pre class="ws-pre">${esc(code.join('\n'))}</pre>`); code = null; } else { if (list) { out.push(`</${list}>`); list = null; } code = []; } continue; }
+    if (code) { code.push(raw); continue; }
+    const line = raw.trimEnd();
+    const m = /^\s*(?:[-*•]|(\d+)[.)])\s+(.*)$/.exec(line);
+    if (m) { const t = m[1] ? 'ol' : 'ul'; if (list !== t) { if (list) out.push(`</${list}>`); out.push(`<${t}>`); list = t; } out.push(`<li>${inline(m[2])}</li>`); continue; }
+    if (list) { out.push(`</${list}>`); list = null; }
+    if (!line.trim()) continue;
+    const h = /^#{1,6}\s+(.*)$/.exec(line);
+    out.push(h ? `<p><b>${inline(h[1])}</b></p>` : `<p>${inline(line)}</p>`);
+  }
+  if (code) out.push(`<pre class="ws-pre">${esc(code.join('\n'))}</pre>`);
+  if (list) out.push(`</${list}>`);
+  return out.join('');
+}
+
+/* ---- loading */
+function wsStore(k, r) {
+  const W = S.ws;
+  if (k === 'packs') { W.packs = Array.isArray(r.packs) ? r.packs.filter((p) => p && typeof p === 'object' && wsKey(p)) : []; W.roots = Array.isArray(r.roots) ? r.roots : []; }
+  else if (k === 'models') W.models = Array.isArray(r) ? r : Array.isArray(r.models) ? r.models : [];
+  else if (k === 'variants') W.variants = Array.isArray(r.variants) ? r.variants : [];
+  else if (k === 'tasks') W.tasks = Array.isArray(r.tasks) ? r.tasks : [];
+  else if (k === 'teacher') {
+    // a consent to send book pages was for the reader shown at the time: a fresh read of the teacher asks again
+    W.teacher = r && typeof r === 'object' ? r : null; W.book.consentFor = null; W.book.refused = null;
+  } else W[k] = r;
+}
+// GET /packs/{key} for each pack: its pack.json (licence, personal copies, its own reader and teacher), which the
+// list's summaries don't carry. A pack whose details can't be read is shown as such, not guessed.
+async function wsFetchMeta() {
+  const W = S.ws, ps = W.packs || [], meta = {};
+  await Promise.all(ps.map(async (p) => {
+    const k = wsKey(p);
+    try { const d = await wsApi(`/packs/${wsEnc(k)}`); meta[k] = d && typeof d.meta === 'object' && d.meta ? d.meta : {}; }
+    catch (e) { meta[k] = { _error: e.message }; }
+  }));
+  W.meta = meta;
+}
+async function wsFetch(k) {
+  try { wsStore(k, await wsApi(WS_SRC[k])); delete S.ws.errs[k]; }
+  catch (e) { S.ws.errs[k] = e.message; return false; }
+  if (k === 'packs') await wsFetchMeta();
+  return true;
+}
+async function wsLoad() {
+  const W = S.ws; if (W.loading) return;
+  W.loading = true; W.lora._loaded = false;
+  wsFetchExtra('reports').then(() => wsPart('bench'));
+  await Promise.all(Object.keys(WS_SRC).map(wsFetch));
+  W.loading = false; W.loaded = true; W._open = S.struct ? S.struct.name : null;
+  if (W.packs) { for (const k of [...W.picked]) if (!W.packs.some((p) => wsKey(p) === k)) W.picked.delete(k); wsSavePick(); }
+  const bad = Object.keys(W.errs);
+  if (bad.length) toast(`Workshop: couldn’t load ${bad.map((k) => WS_SRC[k]).join(', ')}. ${W.errs[bad[0]]}`, true);
+  if (W.model) { W.planBusy = true; wsSchedulePlan(); }
+  if (S.view === 'workshop') go('workshop');
+}
+async function wsReload(...ks) { await Promise.all(ks.map(wsFetch)); wsRefresh(); }
+function wsPart(name) {
+  const el = $('#ws-' + name); if (!el || S.view !== 'workshop') return;
+  const a = document.activeElement, id = a && el.contains(a) ? a.id : '';
+  const sel = id && typeof a.selectionStart === 'number' ? [a.selectionStart, a.selectionEnd] : null;
+  el.innerHTML = WS_HTML[name]();
+  if (id) { const b = document.getElementById(id); if (b) { b.focus(); if (sel && b.setSelectionRange) { try { b.setSelectionRange(sel[0], sel[1]); } catch (_) { /* not a text field */ } } } }
+}
+function wsRefresh() { if (S.view !== 'workshop') return; WS_PARTS.forEach(wsPart); const b = $('#jobBanner'); if (b) b.innerHTML = jobHtml(); }
+// Called from runJob's poll: live progress on the buttons that started a job.
+function wsTick() {
+  for (const el of document.querySelectorAll('#main [data-wsjob]')) {
+    const id = S.ws.running[el.dataset.wsjob], j = id && S.jobs[id];
+    if (j) { el.disabled = true; el.innerHTML = `<span class="spin"></span> ${esc(el.dataset.busy || 'Working')} ${Math.round((j.progress || 0) * 100)}%`; }
+  }
+}
+const wsBusy = (kind) => { const id = S.ws.running[kind]; return id === 'starting' || !!(id && S.jobs[id]); };
+const wsBusyAny = (prefix) => Object.keys(S.ws.running).some((k) => k.startsWith(prefix) && wsBusy(k));
+// Start a job, show its progress in the status bar (runJob) and on the button tagged data-wsjob=kind. A failure (the
+// job couldn't start, couldn't be followed, or ended with an error such as a DRM refusal) is toasted by runJob and
+// also kept on screen: onFail(err) may say where (it returns true when it has shown it), else it goes in the
+// result box of step 2. Callers check wsBusy(kind) before starting anything, so a double click starts one job.
+function wsJob(start, label, kind, onDone, onFail) {
+  const W = S.ws;
+  W.running[kind] = 'starting';
+  const p = Promise.resolve(start).then((j) => { if (j && j.id != null) W.running[kind] = j.id; return j; });   // runJob registers it in S.jobs right after
+  runJob(p, label, async (j) => { delete W.running[kind]; try { if (onDone) await onDone(j); } finally { wsRefresh(); } },
+    async (e) => {
+      delete W.running[kind];
+      let shown = false;
+      try { if (onFail) shown = await onFail(e); } catch (er) { console.error(er); }
+      if (!shown) W.last = { title: `${label} failed`, error: e.message };
+      wsRefresh();
+    });
+  wsRefresh();
+}
+
+/* ---- the plan */
+function wsSchedulePlan() { clearTimeout(S.ws._planT); S.ws._planT = setTimeout(wsPlan, 250); }
+async function wsPlan() {
+  const W = S.ws; if (!W.model) return;
+  const body = { model_path: W.model.path, packs: [...W.picked] }, sig = JSON.stringify(body);
+  W.planFor = sig; W.planBusy = true; W.planErr = null; W.explain = null; W.explainBusy = false; W.explainTok = null;   // an answer for the old plan is dropped
+  ['model', 'plan', 'build'].forEach(wsPart);
+  try { const p = await wsApi('/variants/plan', body); if (W.planFor !== sig) return; W.plan = p; W._planErrShown = null; }
+  catch (e) {
+    if (W.planFor !== sig) return;
+    W.plan = null; W.planErr = e.message;
+    // shown in the plan panel too; no second toast when the load toast already said the engine lacks these routes
+    const said = /doesn’t offer/.test(e.message) && Object.values(W.errs).some((m) => /doesn’t offer/.test(m));
+    if (W._planErrShown !== e.message && !said) toast(`Couldn’t make a plan: ${e.message}`, true);
+    W._planErrShown = e.message;
+  }
+  W.planBusy = false;
+  ['model', 'plan', 'build'].forEach(wsPart);
+}
+function wsSetModel(path, name) {
+  path = String(path || '').trim(); if (!path) return;
+  const W = S.ws;
+  W.model = { path, name: name || wsBase(path) };
+  localStorage.setItem('periscope.ws.model', JSON.stringify(W.model));
+  W.plan = null; W.explain = null; W.explainBusy = false; W.explainTok = null; W.planErr = null; W.planBusy = true;   // the plan is asked for right away
+  if (!W.nameTouched) W.name = '';
+  // what was typed for the last model's LoRA recipe belongs to that model
+  Object.assign(W.lora, { model: 'auto', baseGguf: '', baseHf: '', route: 'auto', made: null });
+  wsRefresh(); wsSchedulePlan();
+}
+// A name Ollama accepts: letters, digits, '.', '_' and '-', starting with a letter or digit. A model file whose name
+// has none of those (e.g. Cyrillic) starts from "my-model".
+function wsDefaultName() {
+  const W = S.ws, m = (W.model && wsSlug(W.model.name)) || 'my-model', k = [...W.picked][0];
+  const pk = k ? wsSlug(wsPackName(k)).replace(/-?\(?official-docs\)?$/, '').replace(/-+$/, '') : '';
+  return ((m + (pk ? '-' + pk : '')).replace(/^[-._]+/, '').slice(0, 64).replace(/[-._]+$/, '')) || 'my-model';
+}
+const wsName = () => (S.ws.nameTouched && S.ws.name.trim()) || wsDefaultName();
+const wsMissing = () => (S.ws.plan && Array.isArray(S.ws.plan.missing) ? S.ws.plan.missing : []);
+function wsMissingText(x) { if (x == null) return ''; if (typeof x !== 'object') return String(x); return [x.what || x.name || x.id || '', x.fix || x.how || x.why || x.reason || ''].filter(Boolean).join(' — ') || JSON.stringify(x); }
+
+/* ---- generic job results (verify, loop, book import, seed). Counts become figures; an error, the warnings and the
+   privacy notes (where book pages went) are shown first and in full; every list item is there (the first few open,
+   the rest behind "Show the other N"). The one cut, for very long lists, says how many items weren't drawn. */
+const WS_SHOW = 8, WS_DRAW = 300;
+function wsNum(k, v) { if (typeof v === 'boolean') return v ? 'yes' : 'no'; if (/acc|rate|share|frac|ratio/.test(k) && v >= 0 && v <= 1) return wsPct(v); return Number.isInteger(v) ? fmt(v) : (+v).toFixed(3); }
+// A long machine value (JSON) shortened for the eye, saying how much is hidden; the whole value is in the tooltip.
+function wsLong(s, n = 300) {
+  s = String(s);
+  return s.length <= n ? esc(s) : `<span title="${esc(s)}">${esc(s.slice(0, n))}<span class="dim"> … (+${fmt(s.length - n)} more characters: hover to read them)</span></span>`;
+}
+function wsItemHtml(x) {
+  if (x == null) return '';
+  if (typeof x !== 'object') return esc(x);
+  const head = x.title || x.name || x.demo || x.task || x.id || x.path || x.file || x.text || x.what || (x.page != null ? `page ${x.page}` : ''), why = x.error || x.reason || x.why || x.message || x.msg || '';
+  return [head, why].filter(Boolean).map(esc).join(': ') || wsLong(JSON.stringify(x));
+}
+function wsObjHtml(v) {
+  return Object.entries(v).filter(([, x]) => x != null && x !== '').map(([a, x]) => `${esc(a.replace(/_/g, ' '))}: ${typeof x === 'object' ? wsLong(JSON.stringify(x)) : typeof x === 'number' || typeof x === 'boolean' ? esc(wsNum(a, x)) : esc(x)}`).join(' · ');
+}
+// import_book's "privacy": {reader: reader_privacy(...), teacher: ...} -> one line per role.
+function wsPrivacyLines(pv) {
+  return Object.entries(pv).filter(([, x]) => x && typeof x === 'object').map(([role, x]) => `${esc(role)}: ${x.model ? `<span class="mono">${esc(x.model)}</span> at ` : ''}${esc(x.host || x.url || '?')} · ${x.local ? 'on your own machines' : '<b>hosted</b> (you allowed it)'}`).join('<br>');
+}
+// Every warning in a result: its "warnings" list plus the privacy notes not already among them.
+function wsWarnings(r) {
+  const out = [], add = (x) => { const t = typeof x === 'string' ? x : x && typeof x === 'object' ? x.warning || x.message || x.text : null; if (t && !out.some((o) => o.includes(String(t)))) out.push(String(t)); };
+  [].concat(r.warnings || [], r.warning || []).forEach(add);
+  if (r.privacy && typeof r.privacy === 'object') Object.values(r.privacy).forEach((x) => x && typeof x === 'object' && x.warning && add(x.warning));
+  return out;
+}
+function wsListHtml(label, v) {
+  const drawn = v.slice(0, WS_DRAW).map((x) => `<li>${wsItemHtml(x)}</li>`), more = drawn.length - WS_SHOW;
+  return `<div class="sub-h">${esc(label)} · ${fmt(v.length)}</div>${v.length ? `<ul class="ws-list">${drawn.slice(0, WS_SHOW).join('')}</ul>${more > 0 ? `<details class="ws-more"><summary>Show the other ${fmt(more)}</summary><ul class="ws-list">${drawn.slice(WS_SHOW).join('')}</ul></details>` : ''}${v.length > WS_DRAW ? `<div class="dim ws-note">${fmt(v.length - WS_DRAW)} more not drawn here (the screen shows the first ${fmt(WS_DRAW)}); the engine kept all ${fmt(v.length)}.</div>` : ''}` : ''}`;
+}
+function wsResultHtml(r) {
+  if (r == null) return '<div class="dim">Done.</div>';
+  if (Array.isArray(r)) return wsListHtml('items', r);
+  if (typeof r !== 'object') return `<div class="ws-text">${esc(r)}</div>`;
+  const nums = [], strs = [], lists = [], lab = (k) => k.replace(/_/g, ' '), warns = wsWarnings(r);
+  for (const [k, v] of Object.entries(r)) {
+    if (k === 'warnings' || k === 'warning' || k === 'error' || v == null || v === '') continue;
+    if (typeof v === 'number' || typeof v === 'boolean') nums.push([k, wsNum(k, v)]);
+    else if (typeof v === 'string') strs.push([k, esc(v)]);
+    else if (Array.isArray(v)) lists.push([k, v]);
+    else if (typeof v === 'object') {
+      const e = Object.entries(v);
+      if (k === 'privacy') { const t = wsPrivacyLines(v); if (t) strs.push([k, t]); }
+      else if (e.length && e.every(([, x]) => typeof x === 'number')) nums.push([k, e.map(([a, b]) => `${a} ${wsNum(a, b)}`).join(' · ')]);
+      else if (e.length) strs.push([k, wsObjHtml(v)]);
+    }
+  }
+  const line = typeof r.summary_line === 'string' ? r.summary_line : '';
+  if (line) strs.splice(strs.findIndex(([k]) => k === 'summary_line'), 1);
+  return `${typeof r.error === 'string' && r.error ? `<div class="ws-err">${esc(r.error)}</div>` : ''}
+    ${line ? `<p class="ws-summary">${esc(line)}</p>` : ''}
+    ${warns.length ? `<div class="ws-warn"><b>${warns.length === 1 ? 'Warning' : `${warns.length} warnings`}</b><ul>${warns.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
+    ${nums.length ? `<div class="kpis ws-kpis">${nums.map(([k, v]) => `<div class="kpi"><b>${esc(v)}</b><span>${esc(lab(k))}</span></div>`).join('')}</div>` : ''}
+    ${strs.length ? `<dl class="kv ws-kv">${strs.map(([k, h]) => `<dt>${esc(lab(k))}</dt><dd>${h}</dd>`).join('')}</dl>` : ''}
+    ${lists.map(([k, v]) => wsListHtml(lab(k), v)).join('')}`;
+}
+
+/* ---- 1. the model file */
+function wsModelInfo() { const W = S.ws; return W.model ? (W.models || []).find((m) => m.path === W.model.path) || null : null; }
+function wsTrainHtml() {
+  const W = S.ws, pm = W.plan && W.plan.model, m = wsModelInfo();
+  if (pm && pm.supported) {
+    const can = !!pm.supported.compile, why = pm.supported.reason || '';
+    return `<div class="ws-can ${can ? 'yes' : 'no'}"><div><span class="badge ${can ? 'ok' : 'warn'}">${can ? PT('Can be trained here', 'compile: supported') : PT('Retrieval only', 'compile: unsupported · retrieval')}</span></div>
+      <div>${can ? PT('Periscope can write your packs into a copy of its weights, test it before and after, and keep the copy only if it scores better.', 'LoRA on the packs → merge → GGUF export; scored closed-book / retrieval / compiled before it is kept.')
+        : PT('Periscope can’t train this one here. Your variant will be this model plus your packs: the facts that match each question are put in front of it while it answers (Vision does this in every chat).', 'No compile backend for this architecture here: the variant is a retrieval recipe (matching pack facts injected per request).')}</div>
+      ${why ? `<div class="why">${PT('Why', 'Reason')}: ${esc(why)}</div>` : ''}</div>`;
+  }
+  if (W.planBusy) return '<div class="ws-can"><div class="dim"><span class="spin"></span> Checking what Periscope can do with it…</div></div>';
+  if (m) {
+    return `<div class="ws-can ${m.supported ? 'yes' : 'no'}"><div><span class="badge ${m.supported ? 'ok' : 'warn'}">${m.supported ? PT('Periscope can open it', 'loadable') : PT('Periscope can’t open it', 'not loadable')}</span> <span class="dim">${PT('from the file’s header; the plan has the final word', 'from the GGUF header; see the plan')}</span></div>
+      ${m.why ? `<div class="why">${esc(m.why)}</div>` : ''}</div>`;
+  }
+  return '';
+}
+function wsModelHtml() {
+  const W = S.ws, native = wsNative('pickModelFile'), ms = (W.models || []).filter((x) => x.path);
+  const m = wsModelInfo(), pm = (W.plan && W.plan.model) || {}, open = ms.find((x) => x.loaded);
+  const groupOf = (x) => (x.source === 'file' ? x.where || 'Files' : 'Ollama');
+  const groups = [...new Set(ms.map(groupOf))];
+  const facts = W.model ? [pm.arch || (m && m.arch), pm.size_label || (m && m.parameter_size), m && m.quantization, m && m.layers ? `${m.layers} layers` : '', m && m.size ? wsGB(m.size) + ' file' : '', m && m.family ? m.family.name : ''].filter(Boolean) : [];
+  return `<div class="panel-h"><span><b class="stepn">1</b> ${PT('Your model file', 'Base model')}</span><span class="r">${PT('the original file is never changed', 'read-only input')}</span></div><div class="pb">
+    <div class="ws-row">${native ? '<button class="btn primary" data-ws="pickModel">Choose a model file…</button>'
+      : `<input class="inp" id="wsPath" placeholder="Full path to a .gguf file" value="${esc(W.pathIn)}" spellcheck="false"><button class="btn primary" data-ws="usePath">Use this file</button>`}
+      ${open && (!W.model || W.model.path !== open.path) ? `<button class="btn" data-ws="useOpen">Use the open model (${esc(open.name)})</button>` : ''}</div>
+    ${ms.length ? `<div class="ws-row" style="margin-top:8px"><select id="wsModelSel" style="flex:1"><option value="">…or pick one Periscope found on this computer (${ms.length})</option>${groups.map((g) => `<optgroup label="${esc(g)}">${ms.filter((x) => groupOf(x) === g).map((x) => `<option value="${esc(x.path)}" data-name="${esc(x.name)}" ${W.model && W.model.path === x.path ? 'selected' : ''}>${esc(x.name)}${x.parameter_size ? ' · ' + esc(x.parameter_size) : ''}${x.size ? ' · ' + wsGB(x.size) : ''}</option>`).join('')}</optgroup>`).join('')}</select></div>`
+      : W.errs.models ? `<div class="dim" style="margin-top:8px">Couldn’t list the models on this computer: ${esc(W.errs.models)}</div>` : ''}
+    ${W.model ? `<div class="ws-chosen"><b>${esc(pm.name || W.model.name)}</b><span class="path" title="${esc(W.model.path)}">${esc(wsTail(W.model.path))}${wsNative('revealPath') ? ` · <a href="#" data-reveal="${esc(W.model.path)}">show in folder</a>` : ''}</span>
+      ${facts.length ? `<div class="ws-facts">${facts.map((f) => `<span class="badge">${esc(f)}</span>`).join('')}</div>` : ''}
+      ${wsTrainHtml()}${wsLoraOfferHtml()}</div>`
+      : `<div class="muted" style="margin-top:12px">${PT('Start from a .gguf file on your disk: a Qwen 3.5 or Gemma 3 file Periscope can train, or a big one like Qwen4 35B-A3B or GLM-5.3-Flash that gets your packs by lookup, or from a private LoRA.', 'Pick a GGUF. compile: qwen35, gemma3, granitemoe; anything else (qwen4exp, glm5-next…) builds a retrieval recipe.')}</div>`}
+  </div>`;
+}
+
+/* ---- 2. what it should know */
+// resolve_teacher's layering: a layer naming another server starts afresh, else it overrides field by field.
+function wsLayer(base, layer) {
+  const L = layer && typeof layer === 'object' ? Object.fromEntries(Object.entries(layer).filter(([k, v]) => ['base_url', 'model'].includes(k) && v != null && v !== '')) : {};
+  if (!Object.keys(L).length) return base;
+  if (L.base_url && String(L.base_url).replace(/\/+$/, '') !== String((base && base.base_url) || '').replace(/\/+$/, '')) return { ...L };
+  return { ...(base || {}), ...L };
+}
+// The servers that may read the pages of a book added to pack `key` ('__new': a pack made for it): the pack's own
+// "reader", the teacher the engine resolves for that pack (Periscope's setting under the pack's "teacher"), and a
+// separate reader the engine's /teacher names. Each with reader_privacy; de-duplicated.
+function wsBookReaders(key) {
+  const W = S.ws, m = (key && key !== '__new' && W.meta[key]) || {}, t = W.teacher;
+  const out = [], seen = new Set();
+  const add = (rd, from) => {
+    if (!rd || !rd.base_url) return;
+    const sig = `${rd.base_url}|${rd.model || ''}`;
+    if (seen.has(sig)) return; seen.add(sig);
+    out.push({ base_url: String(rd.base_url), model: String(rd.model || ''), from, sig, pv: wsReaderPrivacy(rd) });
+  };
+  if (m.reader && typeof m.reader === 'object') add(m.reader, 'this pack’s reader');
+  if (t) add(wsLayer({ base_url: t.base_url, model: t.model }, m.teacher), m.teacher && (m.teacher.base_url || m.teacher.model) ? 'this pack’s teacher' : 'your teacher');
+  if (t && t.reader && t.reader.base_url) add(t.reader, 'your reader');
+  return out;
+}
+// One answer for the note, the checkbox and the Import button: which hosted servers would get the pages, and the
+// signature a consent is tied to (target pack + those servers). A refusal from the engine for this same signature
+// adds the host it named.
+function wsBookPrivacy(key) {
+  const W = S.ws, readers = wsBookReaders(key), hosted = readers.filter((r) => !r.pv.local);
+  const base = `${key}#${hosted.map((r) => r.sig).join(',')}`, R = W.book.refused;
+  const refused = R && R.sig === base ? R : null;
+  // who would get the pages, as the consent names them: the model too when a local gateway forwards to a provider
+  const who = (r) => (r.model && wsIsLocalUrl(r.base_url) ? `${r.model} via ${wsHost(r.base_url)}` : r.pv.host || r.base_url);
+  const hosts = [...new Set([...hosted.map(who), ...(refused && refused.host ? [refused.host] : [])])];
+  return { readers, hosted, refused, hosts, needs: hosted.length > 0 || !!refused, sig: base + (refused ? `+${refused.host || '?'}` : '') };
+}
+// Books go into their own pack by default (an existing personal-copy pack, else a new one), so a shareable pack such as
+// the official docs never picks up the personal-copy licence by accident. The licence lives in pack.json (W.meta);
+// a summary that carries it (a newer engine) is read too.
+function wsLicence(p) {
+  const m = S.ws.meta[wsKey(p)] || {};
+  return String(p.license || p.licence || (p.meta && (p.meta.license || p.meta.licence)) || m.license || m.licence || '').trim();
+}
+const wsPersonal = (p) => wsLicence(p).toLowerCase() === 'personal-copy' || !!(p.contains_personal_copies || (S.ws.meta[wsKey(p)] || {}).contains_personal_copies);
+function wsBookTarget() {
+  const W = S.ws, ps = W.packs || [], ks = ps.map(wsKey);
+  if (W.book.target && (W.book.target === '__new' || ks.includes(W.book.target))) return W.book.target;
+  const own = ps.find(wsPersonal);
+  return own ? wsKey(own) : '__new';
+}
+function wsTeachTarget() { const W = S.ws, ks = (W.packs || []).map(wsKey); return (W.teach.target && ks.includes(W.teach.target)) ? W.teach.target : [...W.picked][0] || ks[0] || ''; }
+function wsPrivacyHtml(key) {
+  const W = S.ws, P_ = wsBookPrivacy(key);
+  if (!P_.readers.length && !P_.refused) return `<div class="ws-priv vision">Periscope couldn’t read which model reads the pages${W.errs.teacher ? ` (${esc(W.errs.teacher)})` : ''}. The engine refuses to send book pages to a hosted service unless you allow it.</div>`;
+  const line = (r) => `<b>${esc(r.model || 'the default model')}</b> at ${esc(wsHost(r.base_url))} <span class="dim">(${esc(r.from)})</span>`;
+  if (P_.needs) {
+    const why = [...P_.hosted.map((r) => `${line(r)}: ${esc(r.pv.warning || '')}`), ...(P_.refused ? [`The engine refused: ${esc(P_.refused.text)}`] : [])];
+    const hosts = P_.hosts.map((h) => `<b>${esc(h)}</b>`).join(', ') || 'that server';
+    return `<div class="ws-priv hosted">These pages would leave your machines. ${why.map((x) => `<div>${x}</div>`).join('')}
+      Periscope won’t send book pages there unless you allow it here. Better: point the reader at a model on this computer or your network.
+      <label style="display:block;margin-top:6px"><input type="checkbox" id="wsAllowHosted" data-sig="${esc(P_.sig)}" ${W.book.consentFor === P_.sig ? 'checked' : ''}> I understand: send the pages of these books to ${hosts}</label></div>`;
+  }
+  const vis = P_.readers.filter((r) => r.pv.warning);
+  if (vis.length) return `<div class="ws-priv vision">${vis.map((r) => `Pages are read by ${line(r)}. ${esc(r.pv.warning)}`).join('<br>')} If that route is a hosted model in Vision, its provider sees the pages: pick a local model for books.</div>`;
+  const unread = key !== '__new' && (W.meta[key] || {})._error;
+  return `<div class="ws-priv">${P_.readers.map((r) => `Pages are read by ${line(r)}, ${r.pv.here ? 'on this computer' : 'on your own network'}.`).join('<br>')} They don’t leave your machines.${unread ? ` <span class="dim">(This pack’s own reader settings couldn’t be read: ${esc(unread)}. If it names a hosted one, the engine refuses it and asks you here.)</span>` : ''}</div>`;
+}
+// What adding a book does to the chosen pack's licence (books.mark_personal_copy): say it before it happens.
+function wsLicenceNoteHtml(key) {
+  if (key === '__new') return '<div class="ws-rules">The new pack is marked <b>personal copy</b>: it won’t export or share unless you force it.</div>';
+  const p = (S.ws.packs || []).find((x) => wsKey(x) === key); if (!p) return '';
+  const m = S.ws.meta[key] || {}, lic = wsLicence(p), name = esc(p.name || key);
+  if (m._error && !lic) return `<div class="ws-priv vision">Couldn’t read “${name}”’s licence (${esc(m._error)}). Adding a book marks it as holding a personal copy, so it won’t export or share unless you force it.</div>`;
+  if (wsPersonal(p)) return `<div class="ws-rules">“${name}” is already a <b>personal copy</b> pack: it won’t export or share unless you force it.</div>`;
+  if (!lic || lic.toLowerCase() === 'private') return `<div class="ws-priv vision">Adding a book marks “${name}” as a <b>personal copy</b>: from then on it won’t export or share unless you force it.</div>`;
+  return `<div class="ws-priv hosted">“${name}” is shareable now (licence <span class="mono">${esc(lic)}</span>). Adding a book you own marks it as holding a personal copy, so it won’t export or share any more unless you force it. Keep books in their own pack: choose “+ A new pack…”.</div>`;
+}
+function wsBookFormHtml() {
+  const W = S.ws, B = W.book, tgt = wsBookTarget(), native = wsNative('pickBooks'), busy = wsBusy('book');
+  const idle = native ? 'Choose books…' : 'Read these files';
+  return `<div class="ws-form"><h4>Add a book you own</h4>
+    <div class="grid"><span class="muted">Into pack</span><span class="ws-row"><select id="wsBookTarget" ${busy ? 'disabled' : ''}>${(W.packs || []).map((p) => `<option value="${esc(wsKey(p))}" ${wsKey(p) === tgt ? 'selected' : ''}>${esc(p.name || wsKey(p))}${wsPersonal(p) ? ' (personal copy)' : ''}</option>`).join('')}<option value="__new" ${tgt === '__new' ? 'selected' : ''}>+ A new pack…</option></select>
+      ${tgt === '__new' ? `<input class="inp" id="wsBookNew" placeholder="Name, e.g. “Godot 4 Game Dev book”" value="${esc(B.newName)}">` : ''}</span></div>
+    ${wsLicenceNoteHtml(tgt)}
+    ${wsPrivacyHtml(tgt)}
+    <div class="ws-rules">EPUB, PDF, or photos and scans of pages (JPG, PNG). Each page is read with vision; facts are kept only with the passage they came from, and you confirm them before they’re used. <b>DRM-protected ebooks are refused</b>: Periscope never removes DRM. A pack made from your own copy is marked <b>personal copy</b>, and exporting or sharing it is refused unless you force it.</div>
+    ${native ? '' : '<textarea class="inp" id="wsBookPaths" rows="2" placeholder="One file path per line (.epub, .pdf, .jpg, .png)" spellcheck="false">' + esc(B.paths) + '</textarea>'}
+    <div class="ws-row"><button class="btn primary" data-ws="importBooks" data-wsjob="book" data-busy="Reading" ${busy ? 'disabled' : ''}>${busy ? `<span class="spin"></span> ${W.running.book === 'starting' ? 'Starting…' : 'Reading…'}` : idle}</button><button class="btn" data-ws="closeForm">Cancel</button></div>
+  </div>`;
+}
+function wsTeachFormHtml() {
+  const W = S.ws, T = W.teach, t = W.teacher || {}, tasks = W.tasks || [], tgt = wsTeachTarget(), busy = wsBusy('loop');
+  const cats = wsCats(), opt = (x) => `<option value="${esc(x.id)}" ${x.id === (T.task || tasks[0].id) ? 'selected' : ''}>${esc(x.title || x.id)}</option>`;
+  const grouped = cats.length > 1 || (cats[0] && cats[0].name !== 'other');
+  return `<div class="ws-form"><h4>Teach Godot</h4>
+    <div class="muted">${PT('A writer model drafts Godot 4 scripts for the task. Godot runs each one headless and checks what it actually does: W moves where the camera looks, forward is −Z in 3D, +Y is down in 2D, a jump still works a few frames after leaving a ledge. Only scripts that pass become good answers in the pack.', 'Generate n candidates per task with the generator, judge each in headless Godot (behaviour assertions), keep passing ones as confirmed behaviours.')}</div>
+    <div class="grid">
+      <span class="muted">Task</span>${tasks.length ? `<select id="wsTask">${grouped ? cats.map((c) => `<optgroup label="${esc(c.name)}">${c.tasks.map(opt).join('')}</optgroup>`).join('') : tasks.map(opt).join('')}</select>` : `<span class="dim">${W.errs.tasks ? esc(W.errs.tasks) : 'No tasks listed by the engine.'}</span>`}
+      <span class="muted">${PT('Drafts per round', 'n')}</span><input class="inp" id="wsTaskN" type="number" min="1" max="${WS_COUNTS.loop[2]}" value="${esc(T.n)}" style="width:70px">
+      <span class="muted">${PT('Writer server', 'generator base_url')}</span><input class="inp mono" id="wsGenUrl" value="${esc(T.base_url || t.base_url || '')}" placeholder="http://127.0.0.1:8337/v1">
+      <span class="muted">${PT('Writer model', 'generator model')}</span><input class="inp mono" id="wsGenModel" value="${esc(T.model || t.model || '')}" placeholder="the model that writes the scripts">
+      <span class="muted">Into pack</span>${(W.packs || []).length ? `<select id="wsTeachTarget">${W.packs.map((p) => `<option value="${esc(wsKey(p))}" ${wsKey(p) === tgt ? 'selected' : ''}>${esc(p.name || wsKey(p))}</option>`).join('')}</select>` : '<span class="dim">Make a pack first (add the Godot docs or a book).</span>'}
+    </div>
+    <div class="ws-row"><button class="btn primary" data-ws="runLoop" data-wsjob="loop" data-busy="Teaching" ${busy || !tasks.length || !tgt ? 'disabled' : ''}>${busy ? '<span class="spin"></span> Teaching…' : 'Start'}</button><button class="btn" data-ws="closeForm">Cancel</button><span class="dim">The writer defaults to your teacher; any OpenAI-style server works (your DGX Spark, Ollama, Vision).</span></div>
+  </div>`;
+}
+function wsGodotHtml() {
+  const W = S.ws, g = W.godot;
+  if (!g) return W.errs.godot ? `<div class="dim ws-godot">Godot check unavailable: ${esc(W.errs.godot)}</div>` : '';
+  if (g.available) return `<div class="ws-godot"><span class="badge ok">Godot ${esc(g.version || '')}</span> <span class="dim mono" title="${esc(g.binary || '')}">${esc(wsTail(g.binary || ''))}</span> <span class="dim">· used to check code; runs headless</span></div>`;
+  const busy = wsBusy('godot');
+  return `<div class="ws-godot"><span class="badge warn">${PT('Godot isn’t installed here', 'Godot: not found')}</span> <button class="btn sm" data-ws="installGodot" data-wsjob="godot" data-busy="Installing" ${busy ? 'disabled' : ''}>${busy ? '<span class="spin"></span> Installing…' : 'Install Godot 4.8'}</button> <span class="dim">${PT('Downloads the official Godot 4.8 release for this computer. It is only used to check code.', 'official 4.8-stable build, headless use only')}</span></div>`;
+}
+function wsPacksHtml() {
+  const W = S.ws, ps = W.packs || [];
+  const rows = ps.map((p) => {
+    const k = wsKey(p), on = W.picked.has(k), f = p.facts || {}, b = p.behaviours || {}, comp = Array.isArray(p.compiled) ? p.compiled.length : 0;
+    const lc = p.last_scorecard && p.last_scorecard.conditions;
+    const counts = S.plain
+      ? `${fmt(f.confirmed || 0)} facts${f.proposed ? ` (+${fmt(f.proposed)} waiting for your OK)` : ''} · ${fmt(b.confirmed || 0)} good answers · ${fmt(p.probes || 0)} test questions`
+      : `${fmt(f.confirmed || 0)} confirmed facts · ${fmt(f.proposed || 0)} proposed · ${fmt(b.confirmed || 0)} behaviours · ${fmt(p.probes || 0)} probes · ${fmt(p.scorecards || 0)} scorecards`;
+    const badges = [wsPersonal(p) ? `<span class="badge warn" title="Built from your own copy of a book: it won’t export or share unless you force it">personal copy</span>` : '',
+      comp ? `<span class="badge acc">${PT(`trained into ${comp} model${comp === 1 ? '' : 's'}`, `${comp} compiled`)}</span>` : '',
+      lc && lc.closed ? `<span class="badge" title="Last test of this pack">${PT('last test', 'last card')}: ${wsPct(lc.closed.accuracy)}${lc.retrieval ? ` → ${wsPct(lc.retrieval.accuracy)} ${PT('with facts', 'retrieval')}` : ''}</span>` : ''].filter(Boolean).join(' ');
+    return `<label class="ws-pack ${on ? 'on' : ''}"><input type="checkbox" data-wspack="${esc(k)}" ${on ? 'checked' : ''}><div class="grow"><b>${esc(p.name || k)}</b> <span class="dim mono">v${esc(p.version ?? '?')}</span> ${badges}<span class="c">${counts}</span></div></label>`;
+  }).join('');
+  const verifying = wsBusyAny('verify:'), linting = wsBusyAny('lint:');
+  const acts = [
+    ['seed', 'Add Godot 4.8 docs', PT('A pack from the official Godot 4.8 class reference and manual, so it stops writing Godot 3 code.', 'POST /packs/seed/godot-docs (4.8-stable class XML + manual).'), 'Adding'],
+    ['moreForm', 'More Godot knowledge…', PT('The manual’s best practices, Godot’s demo projects, game-feel notes and the suite’s reference answers.', 'seed-godot-manual, import-godot-demos, seed-game-feel, godot seed-references.'), ''],
+    ['bookForm', 'Add a book…', PT('An EPUB, a PDF or photos of a book you own, read privately by your local reader.', 'EPUB / PDF / page images → facts with verbatim spans; local reader by default.'), ''],
+    ['verify', 'Check code with Godot', PT('Runs every code sample and good answer in the ticked packs through real Godot 4.8, and flags the ones that fail.', 'Parse-check (and run) each code sample/behaviour in headless Godot.'), 'Checking'],
+    ['lint', 'Lint packs', PT('A quick scan of the ticked packs’ code for Godot 4 mistakes that load fine (direction, delta, Godot 3 names), recorded on each answer.', 'POST /packs/{key}/lint: godot_lint on every behaviour, findings recorded.'), 'Linting'],
+    ['checkForm', 'Check a script…', PT('Paste or open one .gd file: Godot checks it, typed if you like, and the quick scan says what to fix, line by line.', 'godot check --strict + godot lint on one script.'), ''],
+    ['teachForm', 'Teach Godot', PT('Drafts scripts for the Godot tasks (camera, WASD, jumps, saving, signals…); Godot keeps only the ones that work.', 'Generate → Godot judges → passing candidates become behaviours.'), ''],
+  ];
+  return `<div class="panel-h"><span><b class="stepn">2</b> ${PT('What it should know', 'Knowledge packs')}</span><span class="r">${ps.length} pack${ps.length === 1 ? '' : 's'} · ${W.picked.size} ticked</span></div><div class="pb">
+    ${W.errs.packs ? `<div class="banner sm err">${esc(W.errs.packs)}</div>` : ''}
+    ${rows || (W.packs ? `<div class="muted">${PT('No packs yet. Start with the official Godot 4.8 docs, or add a book you own.', 'No packs under the pack roots yet.')}</div>` : '<div class="dim"><span class="spin"></span> Reading your packs…</div>')}
+    <div class="ws-acts">${acts.map(([a, title, dsc, busyLabel]) => {
+      const busy = a === 'seed' ? wsBusy('seed') : a === 'verify' ? verifying : a === 'lint' ? linting : false;
+      return `<div class="ws-act"><button class="btn ${a === 'seed' && !ps.length ? 'primary' : ''}" data-ws="${a}" ${a === 'seed' ? 'data-wsjob="seed"' : ''} data-busy="${busyLabel}" ${busy ? 'disabled' : ''}>${busy ? `<span class="spin"></span> ${busyLabel}…` : esc(title)}</button><span>${dsc}</span></div>`;
+    }).join('')}</div>
+    ${wsGodotHtml()}
+    ${W.form === 'book' ? wsBookFormHtml() : W.form === 'teach' ? wsTeachFormHtml() : W.form === 'more' ? wsMoreFormHtml() : W.form === 'check' ? wsCheckFormHtml() : ''}
+    ${W.last ? `<div class="ws-last ${W.last.error ? 'failed' : ''}"><div class="exp-h"><b>${esc(W.last.title)}</b><button class="ibtn" data-ws="clearLast" title="Dismiss">✕</button></div>${W.last.error ? `<div class="ws-err">${esc(W.last.error)}</div>${W.last.note ? `<div class="ws-note">${esc(W.last.note)}</div>` : ''}` : wsResultHtml(W.last.result)}</div>` : ''}
+    ${W.roots && W.roots.length ? `<div class="dim" style="margin-top:8px;font-size:10.8px">Packs live in ${W.roots.map((r) => `<span class="mono" title="${esc(r)}">${esc(wsTail(r))}</span>`).join(', ')}</div>` : ''}
+  </div>`;
+}
+
+/* ---- 3. the plan */
+const WS_METHOD = { compile: ['trained into the weights', 'compile'], retrieval: ['looked up while it answers', 'retrieval'], 'compile+retrieval': ['trained in, and looked up', 'compile+retrieval'], 'external-lora': ['looked up, and a LoRA you train outside Periscope', 'external-lora'], skip: ['left out', 'skip'] };
+function wsPlanHtml() {
+  const W = S.ws, P_ = W.plan, t = W.teacher || {};
+  const head = `<div class="panel-h"><span><b class="stepn">3</b> ${PT('The plan', 'Plan')}</span><span class="r">${P_ ? `<button class="btn sm" data-ws="copyAll">Copy all commands</button> <button class="btn sm primary" data-ws="explain" ${W.explainBusy ? 'disabled' : ''}>${W.explainBusy ? '<span class="spin"></span> Asking…' : '✦ Explain with AI'}</button>` : ''}</span></div>`;
+  if (!W.model) return head + `<div class="pb muted">${PT('Pick a model file first: the plan depends on what it is.', 'Needs a base model.')}</div>`;
+  if (W.planBusy && !P_) return head + '<div class="pb dim"><span class="spin"></span> Working out the steps…</div>';
+  if (W.planErr && !P_) return head + `<div class="pb"><div class="banner sm err"><div class="grow">Couldn’t make a plan: ${esc(W.planErr)}</div><button class="btn sm" data-ws="replan">Try again</button></div></div>`;
+  if (!P_) return head + '<div class="pb dim">No plan yet.</div>';
+  const steps = Array.isArray(P_.steps) ? P_.steps : [], packs = Array.isArray(P_.packs) ? P_.packs : [], missing = wsMissing();
+  return head + `<div class="pb">
+    ${W.planBusy ? '<div class="dim" style="margin-bottom:6px"><span class="spin"></span> Updating…</div>' : ''}
+    ${P_.summary ? `<p class="ws-summary">${esc(P_.summary)}</p>` : ''}
+    ${packs.length ? `<div class="ws-ppacks">${packs.map((p) => { const meth = p.method || P_.method || ''; const m = WS_METHOD[meth] || [meth || '?', meth || '?']; const why = p.why || p.reason || ''; return `<div class="ws-ppack"><b>${esc(p.name || wsPackName(p.key))}</b> <span class="badge ${/compile/.test(meth) ? 'acc' : ''}">${esc(PT(m[0], m[1]))}</span>${why ? `<span>${esc(why)}</span>` : ''}</div>`; }).join('')}</div>` : ''}
+    ${missing.length ? `<div class="ws-missing"><b>${PT('Before this can fully work', 'Missing prerequisites')}</b><ul>${missing.map((x) => `<li>${esc(wsMissingText(x))}</li>`).join('')}</ul></div>` : ''}
+    ${steps.length ? `<ol class="ws-steps">${steps.map((s) => `<li class="${s.can_run_now ? 'ready' : ''}"><div class="ws-step-h"><b>${esc(s.what || s.id || '')}</b><span class="badge ${s.can_run_now ? 'ok' : ''}" ${s.blocked_by || s.needs ? `title="${esc([].concat(s.blocked_by || s.needs).join(', '))}"` : ''}>${s.can_run_now ? PT('can run now', 'can_run_now') : PT('not yet', 'blocked')}</span></div>
+      ${s.why ? `<div class="muted">${esc(s.why)}</div>` : ''}
+      ${s.command ? `<div class="ws-cmd"><code>${esc(s.command)}</code><button class="btn sm" data-copy="${esc(s.command)}">Copy</button></div>` : ''}</li>`).join('')}</ol>` : '<div class="dim">The plan has no steps.</div>'}
+    ${W.explain != null ? `<div class="ws-explain">${mdLite(W.explain) || '<span class="dim">The teacher sent an empty answer.</span>'}</div>` : `<div class="dim" style="margin-top:8px;font-size:11px">${PT('“Explain with AI” asks your teacher', 'explain → teacher')}${t.model ? ` (<span class="mono">${esc(t.model)}</span> at ${esc(wsHost(t.base_url))})` : ''} ${PT('to turn this plan into friendly step-by-step instructions.', '')}</div>`}
+  </div>`;
+}
+
+/* ---- 4. build */
+const WS_CONDS = [['closed', 'On its own (closed book)', 'closed'], ['retrieval', 'With the pack’s facts in front of it', 'retrieval'], ['compiled', 'Trained, on its own', 'compiled'], ['compiled+retrieval', 'Trained, with the facts too', 'compiled+retrieval']];
+function wsScoreHtml(card) {
+  const C = (card && card.conditions) || {};
+  const rows = WS_CONDS.filter(([k]) => C[k]).map(([k, plain, tech]) => { const c = C[k], a = c.accuracy; return `<div class="ws-score"><span>${PT(plain, tech)}</span><span class="bar"><i style="width:${a == null ? 0 : clamp(a) * 100}%"></i></span><b class="mono">${wsPct(a)}</b><span class="dim mono">${c.correct ?? '?'}/${c.n ?? '?'}</span></div>`; });
+  if (!rows.length) return '';
+  return `<div class="sub-h">${PT('Test scores', 'Scorecard')} ${card.id ? `<span class="dim mono" style="text-transform:none">${esc(card.id)}</span>` : ''}</div>${rows.join('')}`;
+}
+function wsOutputsHtml(out) {
+  const e = Object.entries(out || {}).filter(([, v]) => v != null && v !== '' && typeof v !== 'object');
+  if (!e.length) return '';
+  const looksPath = (v) => typeof v === 'string' && /[\\/]/.test(v) && !/^https?:/.test(v);
+  return `<div class="sub-h">${PT('What it made', 'Outputs')}</div><dl class="ws-out">${e.map(([k, v]) => `<dt>${esc(k.replace(/_/g, ' '))}</dt><dd title="${esc(v)}">${esc(looksPath(v) ? wsTail(v) : v)}</dd><span>${looksPath(v) && wsNative('revealPath') ? `<a href="#" data-reveal="${esc(v)}">show</a>` : k === 'ollama' ? `<button class="btn sm" data-copy="ollama run ${esc(v)}">Copy “ollama run”</button>` : `<button class="ibtn" data-copy="${esc(v)}" title="Copy">⧉</button>`}</span>`).join('')}</dl>`;
+}
+function wsBuildResultHtml(B) {
+  if (B.error) return `<div class="ws-result failed"><div class="exp-h"><b>${esc(B.name || 'Your variant')}: not built</b><span class="dim">${wsWhen(B.at)}</span></div><div class="ws-err">${esc(B.error)}</div></div>`;
+  const r = B.result || {}, v = r.verdict, rec = r.recipe || {};
+  const verdict = v ? `<div class="ws-verdict ${v.promote ? 'ok' : 'no'}"><b>${v.promote ? PT('Kept: your variant beats the original on your tests', 'promoted') : PT('Not kept as new weights: it didn’t beat the original on your tests', 'not promoted')}</b>${v.gain != null ? ` <span class="dim">(${PT('closed-book change', 'gain')} ${v.gain >= 0 ? '+' : ''}${Math.round(v.gain * 100)} points)</span>` : ''}${(v.reasons || []).length ? `<ul>${v.reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}</div>`
+    : `<div class="ws-verdict"><b>${PT('Built as a lookup (retrieval) variant: no training step', 'retrieval recipe (no compile, no verdict)')}</b></div>`;
+  return `<div class="ws-result"><div class="exp-h"><b>${esc(rec.name || B.name || 'Your variant')}</b><span class="dim">${rec.method ? esc(rec.method) + ' · ' : ''}${wsWhen(B.at)}</span></div>
+    ${verdict}${B.scorecard ? wsScoreHtml(B.scorecard) : r.scorecard_id ? `<div class="dim" style="margin-top:8px">Scorecard <span class="mono">${esc(r.scorecard_id)}</span>${B.cardErr ? ` (couldn’t open it: ${esc(B.cardErr)})` : ''}</div>` : ''}
+    ${wsOutputsHtml(r.outputs)}</div>`;
+}
+function wsBuildHtml() {
+  const W = S.ws, busy = wsBusy('build'), missing = wsMissing(), can = W.model && W.picked.size && !busy;
+  return `<div class="panel-h"><span><b class="stepn">4</b> ${PT('Build my variant', 'Build')}</span><span class="r">${W.model ? esc(W.model.name) : 'no model file'} + ${W.picked.size} pack${W.picked.size === 1 ? '' : 's'}</span></div><div class="pb">
+    <div class="ws-buildrow">
+      <label class="muted">Name <input class="inp" id="wsName" value="${esc(wsName())}" spellcheck="false"></label>
+      <label class="muted"><input type="checkbox" id="wsReg" ${W.register ? 'checked' : ''}> ${PT('Add it to Ollama so I can chat with it', 'register with Ollama')}</label>
+      <label class="muted" title="Go ahead even where a check would normally stop the build (for example, a variant with this name already exists)."><input type="checkbox" id="wsForce" ${W.force ? 'checked' : ''}> ${PT('Force', 'force')}</label>
+      <button class="btn primary big" id="wsBuildBtn" data-ws="build" data-wsjob="build" data-busy="Building" ${can ? '' : 'disabled'}>${busy ? '<span class="spin"></span> Building…' : 'Build'}</button>
+    </div>
+    ${!W.model ? `<div class="dim" style="margin-top:8px">${PT('Pick a model file in step 1.', 'Needs a base model.')}</div>` : !W.picked.size ? `<div class="dim" style="margin-top:8px">${PT('Tick at least one pack in step 2.', 'Needs at least one pack.')}</div>`
+      : missing.length ? `<div class="dim" style="margin-top:8px">${PT(`The plan lists ${missing.length} thing${missing.length === 1 ? '' : 's'} missing (see step 3).`, `${missing.length} missing prerequisite(s), see the plan.`)}</div>` : ''}
+    ${W.build ? wsBuildResultHtml(W.build) : ''}
+  </div>`;
+}
+
+/* ---- 5. my variants */
+function wsVariantRow(v) {
+  const slug = v.slug || v.id || v.name || '', model = v.model || {};
+  const mname = typeof model === 'string' ? model : model.name || wsBase(model.path || v.model_path || '');
+  const packs = (v.packs || []).map((p) => (typeof p === 'string' ? wsPackName(p) : p.name || wsPackName(p.key || p.slug || ''))).filter(Boolean);
+  const vd = v.verdict, out = v.outputs || {}, when = v.updated || v.built || v.created, busy = wsBusy('rebuild:' + slug);
+  return `<div class="ws-var"><div class="grow"><b>${esc(v.name || slug)}</b> ${v.method ? `<span class="badge">${esc(v.method)}</span>` : ''} ${vd ? `<span class="badge ${vd.promote ? 'ok' : 'warn'}">${vd.promote ? PT('kept', 'promoted') : PT('not kept', 'not promoted')}</span>` : ''}
+    <span class="c">${esc(mname || '?')}${packs.length ? ' + ' + packs.map(esc).join(', ') : ''}${when ? ' · ' + wsWhen(when) : ''}${out.ollama ? ` · <span class="mono">ollama run ${esc(out.ollama)}</span>` : ''}</span></div>
+    <button class="btn sm" data-ws="loadVariant" data-slug="${esc(slug)}" title="Put this variant’s model file, packs and name back into the steps above">Use these settings</button>
+    <button class="btn sm primary" data-ws="rebuild" data-slug="${esc(slug)}" data-wsjob="rebuild:${esc(slug)}" data-busy="Rebuilding" ${busy ? 'disabled' : ''}>${busy ? '<span class="spin"></span> Rebuilding…' : 'Rebuild on a new model file…'}</button></div>`;
+}
+function wsVariantsHtml() {
+  const W = S.ws, vs = W.variants || [];
+  return `<div class="panel-h"><span><b class="stepn">5</b> ${PT('My variants', 'Variants')}</span><span class="r">${vs.length}</span></div><div class="pb">
+    ${W.errs.variants ? `<div class="dim" style="margin-bottom:6px">${esc(W.errs.variants)}</div>` : ''}
+    ${vs.length ? vs.map(wsVariantRow).join('') : `<div class="muted">${PT('None yet. Each variant you build is listed here with its recipe (model file, packs, settings), so when a newer model comes out you can rebuild it on that file in one click.', 'No recipes yet.')}</div>`}
+  </div>`;
+}
+/* ---- lists only newer engines have (bench reports, LoRA recipes, cloud providers and jobs). They load on their own;
+   an engine without the route is said where the list is shown, never as a toast on every visit. */
+const WS_EXTRA = { reports: '/godot/bench', recipes: '/lora/recipes', providers: '/lora/cloud/providers', cjobs: '/lora/cloud/jobs' };
+const wsArr = (r, k) => (Array.isArray(r) ? r : r && Array.isArray(r[k]) ? r[k] : []);
+async function wsFetchExtra(k) {
+  const W = S.ws;
+  try {
+    const r = await wsApi(WS_EXTRA[k]);
+    if (k === 'reports') W.bench.reports = wsArr(r, 'reports');
+    else if (k === 'recipes') W.lora.recipes = wsArr(r, 'recipes');
+    else if (k === 'providers') W.lora.providers = wsArr(r, 'providers');
+    else if (k === 'cjobs') W.lora.jobs = wsArr(r, 'jobs');
+    delete W.extra[k];
+  } catch (e) { W.extra[k] = e.message; }
+}
+async function wsLoraLoad(force) {
+  const L = S.ws.lora;
+  if (L._loading || (L._loaded && !force)) return;
+  L._loading = true;
+  await Promise.all(['recipes', 'providers', 'cjobs'].map(wsFetchExtra));
+  L._loading = false; L._loaded = true;
+  if (!L.recipe && (L.recipes || []).length) L.recipe = L.recipes[0].slug || '';
+  wsPart('lora');
+}
+const wsFile = (p) => String(p || '').split(/[\\/]/).pop();
+const wsSize = (b) => (b == null || !isFinite(b) ? '?' : b < 1000 ? `${b} bytes` : b < 1e6 ? `${Math.round(b / 1e3)} KB` : wsGB(b));
+const wsCopyRow = (cmd, label) => `<div class="ws-cmd">${label ? `<span class="ws-cmd-l">${esc(label)}</span>` : ''}<code>${esc(cmd)}</code><button class="btn sm" data-copy="${esc(cmd)}">Copy</button></div>`;
+// to one decimal, as the verdict's reasons say it (9.5%, not 10%)
+const wsPct1 = (a) => (a == null || !isFinite(a) ? '—' : `${Math.round(a * 1000) / 10}%`);
+const wsPts = (d) => (d == null || !isFinite(d) ? '—' : `${d > 0 ? '+' : ''}${Math.round(d * 1000) / 10} pts`);
+function wsPathRow(label, p) {
+  if (!p) return '';
+  return `<div class="ws-pathrow"><span class="dim">${esc(label)}</span> <span class="mono" title="${esc(p)}">${esc(wsTail(p))}</span>${wsNative('revealPath') ? ` · <a href="#" data-reveal="${esc(p)}">show in folder</a>` : ''} <button class="ibtn" data-copy="${esc(p)}" title="Copy the path">⧉</button></div>`;
+}
+
+/* ---- More Godot knowledge (the official manual, demo projects, game feel, the suite's reference answers) */
+// game_feel.TOPICS, until the engine's checklist sends its own list
+const WS_FEEL_TOPICS = [['character', 'Character'], ['camera', 'Camera'], ['controls', 'Controls'], ['feedback', 'Feedback and juice'], ['readability', 'Readability'], ['physics', 'Physics setup'], ['performance', 'Performance feel'], ['level', 'Level and difficulty'], ['accessibility', 'Accessibility']];
+function wsRefTarget() {
+  const W = S.ws, ks = (W.packs || []).map(wsKey);
+  if (W.more.refPack && ks.includes(W.more.refPack)) return W.more.refPack;
+  const docs = (W.packs || []).find((p) => /godot 4\.\d+ \(official docs\)/i.test(p.name || ''));
+  return [...W.picked][0] || (docs && wsKey(docs)) || ks[0] || '';
+}
+function wsMoreFormHtml() {
+  const W = S.ws, M = W.more, ps = W.packs || [], noGodot = !!(W.godot && W.godot.available === false), ref = wsRefTarget();
+  const btn = (a, kind, label, busyLabel, off) => { const busy = wsBusy(kind); return `<button class="btn" data-ws="${a}" data-wsjob="${kind}" data-busy="${busyLabel}" ${busy || off ? 'disabled' : ''}>${busy ? `<span class="spin"></span> ${busyLabel}…` : label}</button>`; };
+  const row = (title, dsc, ctl, b) => `<div class="ws-more-row"><div class="grow"><b>${title}</b><span>${dsc}</span>${ctl ? `<div class="ws-row">${ctl}</div>` : ''}</div>${b}</div>`;
+  const checklist = M.checklistOpen ? `<div class="ws-checklist"><div class="ws-row"><span class="muted">Topic</span><select id="wsFeelTopic"><option value="">All topics</option>${(M.topics || WS_FEEL_TOPICS).map(([k, t]) => `<option value="${k}" ${M.topic === k ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>${M.checklist ? `<button class="btn sm" data-copy="${esc(M.checklist)}">Copy the checklist</button>` : ''}</div>
+    ${M.checklistBusy ? '<div class="dim"><span class="spin"></span> Reading the checklist…</div>' : M.checklistErr ? `<div class="ws-err">${esc(M.checklistErr)}</div>` : M.checklist != null ? `<pre class="ws-pre">${esc(M.checklist)}</pre>` : ''}</div>` : '';
+  return `<div class="ws-form"><h4>More Godot knowledge</h4>
+    <div class="muted">${PT('Each of these comes from Godot itself or is written for Periscope. No model reads anything here, so nothing leaves this computer (the demos are downloaded from Godot’s GitHub).', 'Seeders: no teacher, no model; demos are cloned from godotengine/godot-demo-projects.')}</div>
+    ${row('Best practices (official manual)', PT('The manual’s best-practice pages (scene organisation, when to use what, the GDScript style guide…) as facts, test questions and code samples, added to “Godot 4.8 (official docs)”.', 'POST /packs/seed/godot-manual: admonitions, naming-table rows and rule sentences → facts + probes; samples checked by Godot when it is installed.'), '', btn('seedManual', 'manual', 'Add best practices', 'Adding'))}
+    ${row('Official demo projects', PT('Godot’s own demo projects: every script becomes a sample that Godot checks inside its project, and the good ones become good answers. Demos made for Godot 3 are refused and listed.', 'POST /packs/seed/godot-demos: scripts → samples (Godot-checked per project) → behaviours; other major versions refused.'),
+      `<select id="wsDemos"><option value="curated" ${M.demos === 'curated' ? 'selected' : ''}>${PT('The curated gameplay demos', 'curated')}</option><option value="all" ${M.demos === 'all' ? 'selected' : ''}>${PT('Every demo (slower)', 'all')}</option></select><label class="muted"><input type="checkbox" id="wsDemosRefresh" ${M.refresh ? 'checked' : ''}> ${PT('Download them again', 'refresh')}</label>`,
+      btn('seedDemos', 'demos', 'Add official demos', 'Importing'))}
+    ${row('Game feel & 3Cs', PT('Notes on how a game feels to play (coyote time, jump buffering, camera smoothing, screen shake…), each with a Godot 4 way to do it, in their own pack “Game feel & 3Cs”. You review them before they’re used, unless you confirm them all now.', 'POST /packs/seed/game-feel: curated catalog → facts (proposed unless confirm), probes, feel-task references.'),
+      `<label class="muted"><input type="checkbox" id="wsFeelConfirm" ${M.confirm ? 'checked' : ''}> ${PT('Confirm them all now', 'confirm')}</label><a href="#" data-ws="checklist">${M.checklistOpen ? 'Hide the review checklist' : 'Read the review checklist'}</a>`,
+      btn('seedFeel', 'feel', 'Add game feel', 'Adding'))}
+    ${checklist}
+    ${row('Reference answers', PT('The Godot suite’s own good scripts, each paired with the mistake it fixes, as good answers in the pack you choose. Godot confirms each one first.', 'POST /packs/{key}/godot/seed-references: suite references → preference pairs, verified by Godot.'),
+      ps.length ? `<span class="muted">Into</span><select id="wsRefPack">${ps.map((p) => `<option value="${esc(wsKey(p))}" ${wsKey(p) === ref ? 'selected' : ''}>${esc(p.name || wsKey(p))}</option>`).join('')}</select><label class="muted"><input type="checkbox" id="wsRefVerify" ${M.verify ? 'checked' : ''}> ${PT('Godot confirms each one', 'verify')}</label>` : '<span class="dim">Make a pack first (the Godot docs, for example).</span>',
+      btn('seedRefs', 'refs', 'Add reference answers', 'Adding', !ps.length))}
+    ${noGodot ? `<div class="ws-rules">${PT('Godot isn’t installed yet. The demos and the reference answers need it to check scripts (click “Install Godot 4.8” above first); the best practices and game-feel notes are added without it, their code left unchecked.', 'Godot not found: demos and references need it; manual/game-feel run unchecked.')}</div>` : ''}
+    <div class="ws-row"><button class="btn" data-ws="closeForm">Close</button></div></div>`;
+}
+
+/* ---- Check a script: Godot's own check (types enforced, if you like) + the quick static scan */
+const WS_STRICT = [['typed', 'Typed', 'typed', 'Untyped declarations and unsafe access fail the check'], ['all', 'All warnings', 'all', 'Typed, plus unused, shadowed and unreachable code, integer division…'], ['off', 'Plain', 'off', 'Only what Godot refuses by default; its editor warnings are listed']];
+const WS_SEV = { error: 'bad', warning: 'warn', info: '' };
+function wsFindHtml(f, kind) {
+  const line = f.line == null ? null : +f.line, sev = f.severity || (kind === 'error' ? 'error' : kind === 'warning' ? 'warning' : 'info');
+  return `<li class="ws-find" ${line ? `data-wsline="${line}"` : ''}><span class="ws-find-l mono">${line ? `line ${line}` : f.in_added_code ? 'added code' : '—'}</span><span class="badge ${WS_SEV[sev] ?? ''}">${esc(f.rule || f.code || f.kind || sev)}</span><span class="grow">${esc(f.message || f.found || '')}${f.hint ? `<span class="ws-hint">${esc(f.hint)}</span>` : ''}</span></li>`;
+}
+function wsCodeViewHtml(code, marks) {
+  const lines = String(code).split('\n'), MAX = 3000;
+  const rows = lines.slice(0, MAX).map((t, i) => { const m = marks[i + 1]; return `<div class="ws-cl ${m ? 'm-' + m.sev : ''}" id="wsL${i + 1}" ${m ? `title="${esc(m.text)}"` : ''}><span>${i + 1}</span><code>${esc(t) || ' '}</code></div>`; });
+  return `<div class="ws-code">${rows.join('')}</div>${lines.length > MAX ? `<div class="dim ws-note">Lines after ${fmt(MAX)} aren’t drawn here (${fmt(lines.length - MAX)} more); the findings above cover the whole script.</div>` : ''}`;
+}
+function wsCheckResultHtml() {
+  const W = S.ws, C = W.check;
+  if (C.for == null) return '';
+  const G = C.godot, Lr = C.lint, marks = {}, rank = { error: 3, warning: 2, info: 1 };
+  const mark = (line, sev, text) => { if (!line) return; const m = marks[line]; if (!m || rank[sev] > rank[m.sev]) marks[line] = { sev, text: m ? `${text}\n${m.text}` : text }; else m.text += `\n${text}`; };
+  let gh = '';
+  if (C.godotErr) gh = `<div class="ws-err">${PT('Godot couldn’t check it', 'Godot check failed')}: ${esc(C.godotErr)}</div>`;
+  else if (G === 'skipped') gh = `<div class="dim">${PT('Godot didn’t check it: it isn’t installed here.', 'Godot check skipped (not installed).')}</div>`;
+  else if (G && typeof G === 'object') {
+    const errs = Array.isArray(G.errors) ? G.errors : [], warns = (Array.isArray(G.warnings) ? G.warnings : []).filter((w) => w.level !== 'error'), g3 = Array.isArray(G.godot3) ? G.godot3 : [];
+    const lvl = (G.strict && G.strict.level) || C.forStrict;
+    errs.forEach((e) => mark(e.line, 'error', `${e.code || e.kind || 'error'}: ${e.message}`));
+    warns.forEach((w) => mark(w.line, 'warning', `${w.code || 'warning'}: ${w.message}`));
+    const summary = G.summary || (G.ok ? `${lvl || 'plain'}: passed` : `${lvl || 'plain'}: ${errs.length} error${errs.length === 1 ? '' : 's'}`);
+    gh = `<div class="ws-chk-h"><span class="badge ${G.ok ? 'ok' : 'bad'}">${G.ok ? PT('Godot accepts it', 'ok') : PT('Godot refuses it', 'not ok')}</span><span class="dim mono">${esc(summary)}</span>${G.timed_out ? '<span class="badge warn">timed out</span>' : ''}</div>
+      ${errs.length ? `<ul class="ws-finds">${errs.map((e) => wsFindHtml(e, 'error')).join('')}</ul>` : ''}
+      ${warns.length ? `<div class="sub-h">${PT('Warnings Godot listed (they don’t fail it at this level)', 'warnings (listed)')} · ${warns.length}</div><ul class="ws-finds">${warns.map((w) => wsFindHtml({ ...w, severity: 'warning' }, 'warning')).join('')}</ul>` : ''}
+      ${g3.length ? `<div class="sub-h">${PT('Godot 3 habits', 'godot3')} · ${g3.length}</div><ul class="ws-finds">${g3.map((x) => wsFindHtml({ line: x.line, rule: 'godot 3', message: x.found, hint: x.hint, severity: x.strong ? 'error' : 'info' })).join('')}</ul>` : ''}
+      ${G.extends_added ? `<div class="dim ws-note">${PT('It had no “extends” line, so Periscope checked it as', 'extends added:')} <span class="mono">${esc(G.extends_added === true ? 'guessed' : G.extends_added)}</span>.</div>` : ''}`;
+  }
+  let lh = '';
+  if (C.lintErr) lh = `<div class="ws-err">${PT('The quick scan failed', 'lint failed')}: ${esc(C.lintErr)}</div>`;
+  else if (Lr) {
+    const fs = Array.isArray(Lr.findings) ? Lr.findings : Array.isArray(Lr) ? Lr : [];
+    const cn = Lr.counts || fs.reduce((a, f) => { a[f.severity] = (a[f.severity] || 0) + 1; return a; }, {});
+    fs.forEach((f) => mark(f.line, f.severity || 'info', `${f.rule}: ${f.message}`));
+    lh = `<div class="ws-chk-h"><span class="badge ${fs.some((f) => f.severity === 'error') ? 'bad' : fs.length ? 'warn' : 'ok'}">${fs.length ? PT(`${fs.length} thing${fs.length === 1 ? '' : 's'} to look at`, `${fs.length} finding(s)`) : PT('Nothing found', 'clean')}</span><span class="dim">${['error', 'warning', 'info'].map((s) => `${cn[s] || 0} ${s}${(cn[s] || 0) === 1 ? '' : 's'}`).join(' · ')}</span></div>
+      ${fs.length ? `<ul class="ws-finds">${fs.map((f) => wsFindHtml(f)).join('')}</ul>` : ''}`;
+  }
+  const n = Object.keys(marks).length;
+  return `<div class="ws-result ws-chk">${C.for !== C.code ? `<div class="dim ws-note">${PT('You changed the script since this check: check it again to update these.', 'stale: code changed')}</div>` : ''}
+    <div class="sub-h">${PT('Godot', 'godot --check-only')}${C.forStrict ? ` · ${esc(C.forStrict)}` : ''}</div>${gh || '<div class="dim"><span class="spin"></span> Godot is checking…</div>'}
+    <div class="sub-h">${PT('Quick scan (Godot 4 mistakes that load fine)', 'godot_lint')}</div>${lh || '<div class="dim"><span class="spin"></span> Scanning…</div>'}
+    <details class="ws-more" ${n ? 'open' : ''}><summary>${PT('The script', 'source')}${n ? `, ${n} line${n === 1 ? '' : 's'} marked` : ''}</summary>${wsCodeViewHtml(C.for, marks)}</details></div>`;
+}
+function wsCheckFormHtml() {
+  const W = S.ws, C = W.check, g = W.godot;
+  return `<div class="ws-form"><h4>Check a script</h4>
+    <div class="muted">${PT('Paste GDScript or open a .gd file. Godot checks that it loads (with types enforced, if you like), and a quick scan flags Godot 4 mistakes that load fine but make games wrong: direction, delta, Godot 3 names, node paths. Each finding has its line, the rule and how to fix it.', 'POST /godot/check {code, strict, extends: auto, fragment: auto} + POST /godot/lint {code}.')}</div>
+    <textarea class="inp" id="wsCheckCode" rows="9" placeholder="extends CharacterBody3D&#10;&#10;func _physics_process(delta: float) -> void:&#10;    …" spellcheck="false">${esc(C.code)}</textarea>
+    <div class="ws-row"><label class="btn sm ws-file" title="Open a GDScript file from your disk">Open a .gd file…<input type="file" id="wsCheckFile" accept=".gd,.gdscript,.txt" hidden></label>${C.file ? `<span class="dim mono">${esc(C.file)}</span>` : ''}
+      <span class="muted">${PT('How strict', 'strict')}</span><select id="wsCheckStrict" title="${esc((WS_STRICT.find(([k]) => k === C.strict) || [])[3] || '')}">${WS_STRICT.map(([k, plain, tech, why]) => `<option value="${k}" title="${esc(why)}" ${C.strict === k ? 'selected' : ''}>${esc(PT(plain, tech))}</option>`).join('')}</select>
+      <button class="btn primary" data-ws="checkScript" ${C.busy ? 'disabled' : ''}>${C.busy ? '<span class="spin"></span> Checking…' : 'Check'}</button><button class="btn" data-ws="closeForm">Close</button></div>
+    ${g && g.available === false ? `<div class="ws-rules">${PT('Godot isn’t installed here, so only the quick scan runs. Click “Install Godot 4.8” above to have Godot check it too.', 'Godot not found: lint only.')}</div>` : ''}
+    <div class="ws-rules">${esc((WS_STRICT.find(([k]) => k === C.strict) || [])[3] || '')}.${C.strict === 'typed' || C.strict === 'all' ? ` ${PT('“Typed” is stricter than “correct”: plenty of working Godot 4 code reads Variants. Use it to see how typed a script is, not as proof it is wrong.', 'typed ⊋ correct: record it, don’t reject on it.')}` : ''}</div>
+    ${wsCheckResultHtml()}
+  </div>`;
+}
+
+/* ---- packs built from books you own, asked of a model outside your machines: the engine refuses (403) unless
+   "allow_hosted", judged like a book reader (books.reader_privacy: the URL and model name). One shared note + box.
+   The job then asks Vision about its routes too (books._privacy): a Vision route counts as yours only when Vision
+   says it is private. When the engine refuses a target this screen took for local, the refusal is kept (signature +
+   the host it named) and brings up the same box for that host, as the book form does. */
+function wsHosted(targets, packKeys, unknownPacks, refused) {
+  const W = S.ws, personal = packKeys.filter((k) => { const p = (W.packs || []).find((x) => wsKey(x) === k); return p && wsPersonal(p); });
+  const all = targets.filter((t) => t.base_url).map((t) => ({ ...t, pv: wsReaderPrivacy(t) }));
+  // what a refusal and a consent are tied to: these packs, these servers and models
+  const base = `${[...packKeys].sort().join(',')}#${all.map((t) => `${t.role}|${t.base_url}|${t.model || ''}`).join(',')}`;
+  const R = refused && refused.sig === base ? refused : null;
+  const books = personal.length > 0 || !!unknownPacks;
+  const hosted = books ? all.filter((t) => !t.pv.local) : [], vision = books ? all.filter((t) => t.pv.local && t.pv.warning) : [];
+  const needs = hosted.length > 0 || !!R;
+  const hosts = [...new Set([...hosted.map((t) => t.pv.host || t.base_url), ...(R && R.host ? [R.host] : [])])];
+  return { personal, unknownPacks: !!unknownPacks, hosted, vision, refused: R, base, needs, hosts, sig: needs ? `${base}${hosted.length ? '#hosted' : ''}${R ? `+${R.host || '?'}` : ''}` : '' };
+}
+// The engine's refusal to send text from books you own to a model outside your machines (jobs.require_private_targets:
+// "… and the <role> at <host> is outside your machines: … allow a hosted model (… "allow_hosted": true)"), or null.
+function wsHostedRefusal(msg) {
+  msg = String(msg || '');
+  if (!/allow_hosted/.test(msg) || !/outside your machines|hosted/i.test(msg)) return null;
+  const m = /\band the (.+?) at (\S+?) is outside your machines/.exec(msg);
+  return { role: m ? m[1] : '', host: m ? m[2] : '', text: msg };
+}
+// books' warning speaks of "book pages": said of `what` instead, as jobs._reworded does
+const wsReworded = (s, what) => String(s || '').replace(/Book pages/g, what[0].toUpperCase() + what.slice(1)).replace(/book pages/g, what);
+function wsHostedHtml(H, what, id, okFor) {
+  const who = H.personal.length ? `${H.personal.map((k) => `“${esc(wsPackName(k))}”`).join(', ')} ${H.personal.length === 1 ? 'holds' : 'hold'} text from books you own`
+    : H.unknownPacks ? 'The saved report’s packs may hold text from books you own' : 'The engine says a ticked pack holds text from books you own';
+  if (H.needs) {
+    const lines = [
+      ...(H.hosted.length ? [`${who}, and ${H.hosted.map((t) => `the ${esc(t.role)} at <b>${esc(t.pv.host || t.base_url)}</b>`).join(' and ')} ${H.hosted.length === 1 ? 'is' : 'are'} outside your machines. ${esc(wsReworded(H.hosted[0].pv.warning, what))}`] : []),
+      ...(H.refused ? [`${H.hosted.length ? '' : `${who}. `}The engine refused: ${esc(H.refused.text)}`] : []),
+    ];
+    const hosts = H.hosts.map((h) => `<b>${esc(h)}</b>`).join(', ') || 'that server';
+    return `<div class="ws-priv hosted">${lines.map((x) => `<div>${x}</div>`).join('')}
+    Periscope won’t send ${what} there unless you allow it. Better: use a model on your own machines, or untick those packs.
+    <label style="display:block;margin-top:6px"><input type="checkbox" id="${id}" data-sig="${esc(H.sig)}" ${okFor === H.sig ? 'checked' : ''}> I understand: send ${what} from books I own to ${hosts}</label></div>`;
+  }
+  // a server on your machines that may forward elsewhere (Vision's API server): said before the run, as the book form does
+  if (H.vision.length) return `<div class="ws-priv vision">${who}. ${H.vision.map((t) => `The ${esc(t.role)}: ${esc(wsReworded(t.pv.warning, what))}`).join(' ')} Before anything is sent, the engine asks Vision whether that route is private; if Vision says it isn’t, or can’t say, nothing is sent and you are asked here.</div>`;
+  return '';
+}
+const wsBenchHosted = () => { const B = S.ws.bench; return B.conds.some((c) => c.includes('retrieval')) ? wsHosted([{ role: 'model being benchmarked', base_url: B.url.trim(), model: B.model.trim() }], [...S.ws.picked], false, B.refused) : wsHosted([], []); };
+function wsJudgeTargets() {
+  const J = S.ws.lora.judge, url = J.url.trim(), model = J.model.trim();
+  if (J.mode === 'two') return [{ role: 'base model', base_url: url, model }, { role: 'adapter model', base_url: J.aurl.trim() || url, model: J.amodel.trim() || model }];
+  return [{ role: J.mode === 'against' ? 'model being judged' : 'base model', base_url: url, model }];
+}
+const wsJudgeHosted = () => { const J = S.ws.lora.judge; return wsHosted(wsJudgeTargets(), J.mode === 'against' ? [] : [...S.ws.picked], J.mode === 'against', J.refused); };
+
+/* ---- Godot benchmark: how good is my model at Godot, and does context fix it? */
+const WS_BCONDS = [['closed', 'On its own', 'closed'], ['rules', 'With the Godot rules', 'rules'], ['retrieval', 'With your packs’ facts', 'retrieval'], ['rules+retrieval', 'Rules and facts', 'rules+retrieval']];
+const WS_KINDS = [['openai', 'OpenAI-style server'], ['llama-server', 'llama.cpp llama-server'], ['tensorfold', 'Tensorfold']];
+function wsCats() {
+  const out = new Map();
+  for (const t of S.ws.tasks || []) { const c = t.category || 'other'; if (!out.has(c)) out.set(c, []); out.get(c).push(t); }
+  return [...out].map(([name, tasks]) => ({ name, tasks }));
+}
+function wsBenchTasks() { const B = S.ws.bench, ts = S.ws.tasks || []; return B.category ? ts.filter((t) => (t.category || 'other') === B.category) : ts; }
+const wsReportName = (r) => r.id || r.name || wsFile(r.path || r.saved || '');
+function wsRateCell(rate, passed, answered, extra) {
+  if (rate === undefined && passed === undefined) return '<td class="dim">—</td>';
+  return `<td class="num" ${extra ? `title="${esc(extra)}"` : ''}><span class="ws-rate" style="--r:${rate == null ? 0 : clamp(rate)}">${wsPct(rate)}</span> <span class="dim">${passed ?? '?'}/${answered ?? '?'}</span></td>`;
+}
+function wsBenchReportHtml(r) {
+  const conds = Array.isArray(r.conditions) ? r.conditions : [], T = r.tasks || {}, info = r.task_info || {}, tot = r.totals || {}, ov = r.overall || {};
+  const label = (c) => { const x = WS_BCONDS.find(([k]) => k === c); return x ? PT(x[1], x[2]) : c; };
+  const head = `<tr><th></th>${conds.map((c) => `<th class="num">${esc(label(c))}</th>`).join('')}</tr>`;
+  const pains = Object.entries(r.by_pain_point || {});
+  const counts = [['ran', 'scripts Godot ran', 'ran'], ['no_code', 'replies with no code', 'no_code'], ['empty', 'empty once thinking was removed', 'empty'], ['cut_off', 'cut off at max tokens', 'cut_off'], ['didnt_load', 'code that didn’t load', 'didnt_load'], ['request_errors', 'requests that failed', 'request_errors'], ['godot_errors', 'Godot couldn’t judge', 'godot_errors'], ['environment_errors', 'the task’s own test fails here', 'environment_errors']];
+  const sk = r.skipped || {}, skipped = [...(sk.conditions || []).map((s) => `${s.condition}: ${s.why}`), ...(sk.tasks || []).map((s) => `task ${s.task}: ${s.why}`)];
+  const notes = Array.isArray(r.notes) ? r.notes : [];
+  const st = r.settings || {};
+  return `<div class="ws-result ws-bench-rep"><div class="exp-h"><b>${esc(r.model || 'model')}</b><span class="dim">${r.godot_version ? `Godot ${esc(r.godot_version)} · ` : ''}${st.n ? `${st.n} ${st.n === 1 ? 'try' : 'tries'} per task · ` : ''}${r.at ? wsWhen(r.at) : ''}</span></div>
+    ${r.summary ? `<pre class="ws-pre ws-sum">${esc(r.summary)}</pre>` : ''}
+    ${(r.privacy_warnings || []).length ? `<div class="ws-warn"><b>Privacy</b><ul>${r.privacy_warnings.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+    ${conds.map((c) => { const t = tot[c] || {}, a = ov[c]; return `<div class="ws-score"><span>${esc(label(c))}</span><span class="bar"><i style="width:${a == null ? 0 : clamp(a) * 100}%"></i></span><b class="mono">${wsPct(a)}</b><span class="dim mono">${t.passed ?? '?'}/${t.answered ?? '?'}</span></div>`; }).join('')}
+    ${pains.length ? `<div class="sub-h">${PT('By pain point', 'by_pain_point')}</div><table class="ws-tbl">${head}${pains.map(([cat, row]) => `<tr><td>${esc(cat)} <span class="dim">(${(row.tasks || []).length})</span></td>${conds.map((c) => wsRateCell((row.rate || {})[c], (row.passed || {})[c], (row.answered || {})[c])).join('')}</tr>`).join('')}</table>` : ''}
+    <details class="ws-more"><summary>${PT('By task', 'per task')} (${Object.keys(T).length})</summary><table class="ws-tbl">${head}${Object.entries(T).map(([tid, rows]) => `<tr><td>${esc((info[tid] || {}).title || tid)}</td>${conds.map((c) => { const x = rows[c]; if (!x) return '<td class="dim">—</td>'; const fc = Object.entries(x.failed_checks || {}).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ×${n}`).join(', '); return wsRateCell(x.rate, x.passed, x.answered, fc ? `failed checks: ${fc}` : ''); }).join('')}</tr>`).join('')}</table></details>
+    <details class="ws-more"><summary>${PT('What happened to every try', 'counts per condition')}</summary><table class="ws-tbl">${head}${counts.map(([k, plain, tech]) => `<tr><td>${esc(PT(plain, tech))}</td>${conds.map((c) => `<td class="num">${(tot[c] || {})[k] ?? '—'}</td>`).join('')}</tr>`).join('')}</table></details>
+    ${skipped.length ? `<div class="ws-warn"><b>Skipped</b><ul>${skipped.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+    ${notes.length ? `<div class="sub-h">Notes · ${notes.length}</div><ul class="ws-list">${notes.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+    ${wsPathRow('Saved as', r.saved)}</div>`;
+}
+function wsBenchPastHtml() {
+  const W = S.ws, B = W.bench, rs = B.reports;
+  const h = `<div class="sub-h">${PT('Saved reports', 'list_reports')}${rs ? ` · ${rs.length}` : ''}</div>`;
+  if (W.extra.reports) return h + `<div class="dim">${esc(W.extra.reports)}</div>`;
+  if (!rs) return h + '<div class="dim"><span class="spin"></span> Reading saved reports…</div>';
+  if (!rs.length) return h + `<div class="muted">${PT('None yet. Every run is saved, so you can compare before and after a variant or a LoRA.', 'No reports yet.')}</div>`;
+  const good = rs.filter((r) => !r.error), names = good.map(wsReportName);
+  const opt = (sel) => good.map((r) => { const n = wsReportName(r); return `<option value="${esc(n)}" ${sel === n ? 'selected' : ''}>${esc(r.model || '?')} · ${esc(String(r.at || r.created || '').replace('T', ' ').slice(0, 16))}</option>`; }).join('');
+  const a = names.includes(B.a) ? B.a : names[1] || names[0] || '', b = names.includes(B.b) ? B.b : names[0] || '';
+  return h + `<div class="ws-reports">${rs.map((r) => {
+    if (r.error) return `<div class="ws-var"><div class="grow"><b>${esc(wsFile(r.path))}</b><span class="c">${PT('can’t be read', 'unreadable')}: ${esc(r.error)}</span></div></div>`;
+    const n = wsReportName(r), ov = r.overall || {}, open = B.open === n;
+    return `<div class="ws-var ${open ? 'on' : ''}"><div class="grow"><b>${esc(r.model || '?')}</b> <span class="dim">${r.at || r.created ? wsWhen(r.at || r.created) : ''}${r.tasks ? ` · ${r.tasks} task${r.tasks === 1 ? '' : 's'}` : ''}</span>
+      <span class="c">${(r.conditions || Object.keys(ov)).map((c) => `${esc(c)} ${wsPct(ov[c])}`).join(' · ')}</span></div>
+      <button class="btn sm" data-ws="openReport" data-name="${esc(n)}" ${open || wsBusy('open:' + n) ? 'disabled' : ''}>${open ? 'Shown above' : 'Open'}</button></div>`;
+  }).join('')}</div>
+    ${good.length > 1 ? `<div class="ws-row ws-cmp"><span class="muted">${PT('Compare', 'compare')}</span><select id="wsCmpA">${opt(a)}</select><span class="muted">${PT('with', '→')}</span><select id="wsCmpB">${opt(b)}</select><button class="btn" data-ws="compareReports" ${B.cmpBusy ? 'disabled' : ''}>${B.cmpBusy ? '<span class="spin"></span> Comparing…' : 'Compare'}</button></div>` : ''}`;
+}
+function wsBenchCmpHtml(c) {
+  const conds = Array.isArray(c.conditions) ? c.conditions : [], ov = c.overall || {}, T = c.tasks || {};
+  const dcell = (x) => `<td class="num ${x && x.delta > 0 ? 'up' : x && x.delta < 0 ? 'down' : ''}">${x ? `${wsPct(x.a)} → ${wsPct(x.b)} <b>${wsPts(x.delta)}</b>` : '—'}</td>`;
+  const head = `<tr><th></th>${conds.map((k) => `<th class="num">${esc(k)}</th>`).join('')}</tr>`;
+  const title = (t) => ((S.ws.tasks || []).find((x) => x.id === t) || {}).title || t;
+  const mv = (x) => `<li>${esc(title(x.task))} · ${esc(x.condition)}: <b>${wsPts(x.delta)}</b> <span class="dim">(${esc(x.a_passed)} → ${esc(x.b_passed)})</span></li>`;
+  const moves = (xs, label) => xs.length ? `<div class="sub-h">${label} · ${xs.length}</div><ul class="ws-list">${xs.slice(0, WS_SHOW).map(mv).join('')}</ul>${xs.length > WS_SHOW ? `<details class="ws-more"><summary>Show the other ${xs.length - WS_SHOW}</summary><ul class="ws-list">${xs.slice(WS_SHOW).map(mv).join('')}</ul></details>` : ''}` : '';
+  const only = [['only_in_a', 'Only in the first'], ['only_in_b', 'Only in the second']].map(([k, t]) => { const o = c[k] || {}; const xs = [...(o.tasks || []).map((x) => `task ${x}`), ...(o.conditions || []).map((x) => `condition ${x}`)]; return xs.length ? `<div class="dim ws-note">${t}: ${xs.map(esc).join(', ')}</div>` : ''; }).join('');
+  return `<div class="ws-result"><div class="exp-h"><b>${esc((c.a || {}).model || 'A')} → ${esc((c.b || {}).model || 'B')}</b><span class="dim">${(c.a || {}).at ? wsWhen(c.a.at) : ''} → ${(c.b || {}).at ? wsWhen(c.b.at) : ''}</span><button class="ibtn" data-ws="closeCmp" title="Dismiss">✕</button></div>
+    <table class="ws-tbl">${head}<tr><td>${PT('All tasks', 'overall')}</td>${conds.map((k) => dcell(ov[k])).join('')}</tr></table>
+    ${moves(c.improved || [], PT('Better', 'improved'))}
+    ${moves(c.worse || [], PT('Worse', 'worse'))}
+    <details class="ws-more"><summary>${PT('Every task, with the checks that changed', 'per task: delta, fixed_checks, new_failures')}</summary><table class="ws-tbl">${head}${Object.entries(T).map(([tid, rows]) => `<tr><td>${esc(title(tid))}</td>${conds.map((k) => { const x = rows[k]; if (!x) return '<td class="dim">—</td>'; const ch = x.checks_compared === false ? `<span class="ws-hint">${esc(x.checks_note || 'checks not compared')}</span>` : `${(x.fixed_checks || []).length ? `<span class="ws-hint up">fixed: ${esc(x.fixed_checks.join(', '))}</span>` : ''}${(x.new_failures || []).length ? `<span class="ws-hint down">now failing: ${esc(x.new_failures.join(', '))}</span>` : ''}`; return `<td class="num ${x.delta > 0 ? 'up' : x.delta < 0 ? 'down' : ''}">${esc(x.a_passed)} → ${esc(x.b_passed)} <b>${wsPts(x.delta)}</b>${ch}</td>`; }).join('')}</tr>`).join('')}</table></details>
+    ${only}${(c.notes || []).length ? `<div class="ws-warn"><b>${PT('Not quite like for like', 'notes')}</b><ul>${c.notes.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}</div>`;
+}
+// How many scripts the run asks for, from the same wsCount the request uses (redrawn as the box is typed in).
+function wsBenchCountHtml() {
+  const W = S.ws, B = W.bench, tasks = wsBenchTasks(), N = wsCount('bench', B.n);
+  if (!tasks.length) return W.errs.tasks ? esc(W.errs.tasks) : 'No tasks listed by the engine.';
+  if (N.why) return `<span class="ws-bad">${esc(N.why)}</span>`;
+  const tries = tasks.length * B.conds.length * N.n;
+  return `${PT('up to', '≤')} ${fmt(tries)} script${tries === 1 ? '' : 's'} (${tasks.length} task${tasks.length === 1 ? '' : 's'} × ${B.conds.length} × ${N.n}${N.dflt ? PT(' tries, the default', ' (default)') : ''}), each judged by Godot`;
+}
+function wsBenchHtml() {
+  const W = S.ws, B = W.bench, busy = wsBusy('bench'), cats = wsCats(), packs = [...W.picked], tasks = wsBenchTasks();
+  const retr = B.conds.some((c) => c.includes('retrieval'));
+  return `<div class="panel-h"><span>${PT('Godot benchmark', 'Godot bench')}</span><span class="r">${PT('how good is my model at Godot, and does context fix it?', 'godot-bench/1 · Godot judges every script')}</span></div><div class="pb">
+    <div class="muted" style="margin-bottom:9px">${PT('Your model writes a script for each Godot task, a few times, on its own and with help (the Godot rules, your packs’ facts). Godot runs every script and its checks decide. Run it before and after a variant or a LoRA to see what changed.', 'tasks × conditions × n tries; godot.run_task judges each script; rates leave out request, Godot and environment errors.')}</div>
+    <div class="ws-bform">
+      <label><span>${PT('Server', 'target URL')}</span><input class="inp mono" id="wsBenchUrl" value="${esc(B.url)}" placeholder="http://spark.local:8080/v1" spellcheck="false"></label>
+      <label><span>${PT('Model', 'model')}</span><input class="inp mono" id="wsBenchModel" value="${esc(B.model)}" placeholder="qwen4-35b-a3b" spellcheck="false"></label>
+      <label><span>${PT('Kind of server', 'kind')}</span><select id="wsBenchKind">${WS_KINDS.map(([k, t]) => `<option value="${k}" ${B.kind === k ? 'selected' : ''}>${esc(PT(t, k))}</option>`).join('')}</select></label>
+      <label title="The name of the environment variable that holds the server's API key. The key itself is never written down."><span>${PT('API key variable', 'api_key_env')}</span><input class="inp mono" id="wsBenchKey" value="${esc(B.keyEnv)}" placeholder="optional, e.g. SPARK_API_KEY" spellcheck="false"></label>
+      <label><span>${PT('Tasks', 'tasks')}</span><select id="wsBenchCat"><option value="">${PT('All tasks', 'all')} (${(W.tasks || []).length})</option>${cats.map((c) => `<option value="${esc(c.name)}" ${B.category === c.name ? 'selected' : ''}>${esc(c.name)} (${c.tasks.length})</option>`).join('')}</select></label>
+      <label><span>${PT('Tries per task', 'n')}</span><input class="inp" id="wsBenchN" type="number" min="${WS_COUNTS.bench[1]}" max="${WS_COUNTS.bench[2]}" step="1" value="${esc(B.n)}" placeholder="${WS_COUNTS.bench[0]}"></label>
+    </div>
+    <div class="ws-row ws-conds"><span class="muted">${PT('Ask it', 'conditions')}</span>${WS_BCONDS.map(([k, plain, tech]) => `<label><input type="checkbox" data-wscond="${k}" ${B.conds.includes(k) ? 'checked' : ''}> ${esc(PT(plain, tech))}</label>`).join('')}<label title="Switches the model's thinking on. Thinking counts towards the token limit on most servers."><input type="checkbox" id="wsBenchThink" ${B.thinking ? 'checked' : ''}> ${PT('Thinking on', 'thinking')}</label></div>
+    ${retr ? `<div class="ws-rules">${packs.length ? `${PT('The facts come from the packs ticked in step 2', 'retrieval packs')}: ${packs.map((k) => `<b>${esc(wsPackName(k))}</b>`).join(', ')}, ${PT('put in front of each question the way Vision does it in a chat.', 'Vision-style knowledge_context.')}` : PT('No packs are ticked in step 2: tick the packs whose facts to put in front of it, or untick the ways of asking that use facts.', 'No packs ticked: retrieval conditions need packs (400 otherwise).')}</div>` : ''}
+    <div id="wsBenchPriv">${wsHostedHtml(wsBenchHosted(), 'their facts', 'wsBenchAllow', B.allowFor)}</div>
+    <div class="ws-row" style="margin-top:8px"><button class="btn primary" data-ws="runBench" data-wsjob="bench" data-busy="Benchmarking" ${busy || !tasks.length || !B.conds.length ? 'disabled' : ''}>${busy ? '<span class="spin"></span> Benchmarking…' : 'Run the benchmark'}</button>
+      <span class="dim" id="wsBenchCount">${wsBenchCountHtml()}</span></div>
+    ${W.godot && W.godot.available === false ? `<div class="ws-rules">${PT('Godot isn’t installed yet: click “Install Godot 4.8” in step 2 first. It judges every script.', 'Godot not found.')}</div>` : ''}
+    ${B.err ? `<div class="ws-result failed"><div class="exp-h"><b>${PT('The benchmark didn’t finish', 'bench failed')}</b><button class="ibtn" data-ws="closeBenchErr" title="Dismiss">✕</button></div><div class="ws-err">${esc(B.err)}</div></div>` : ''}
+    ${B.report ? wsBenchReportHtml(B.report) : ''}
+    ${B.cmp ? wsBenchCmpHtml(B.cmp) : ''}
+    ${wsBenchPastHtml()}
+  </div>`;
+}
+
+/* ---- Private LoRA: a recipe for your Spark (Qwen4 on the GGUF you serve) or rented GPUs (a 16-bit Qwen4 LoRA, GLM),
+   cloud training, and judging an adapter */
+function wsArch() { const W = S.ws, pm = (W.plan && W.plan.model) || {}, m = wsModelInfo() || {}; return String(pm.arch || m.arch || '').toLowerCase(); }
+// 'qwen4' | 'glm' | null: the two families whose LoRA path Periscope writes recipes for.
+function wsLoraModel() {
+  const W = S.ws; if (!W.model) return null;
+  const a = wsArch();
+  if (a === 'qwen4exp') return 'qwen4';
+  if (a === 'glm5-next') return 'glm';
+  if (!a) { const n = `${W.model.name} ${W.model.path}`; if (/qwen[-_ ]?4/i.test(n)) return 'qwen4'; if (/glm[-_ ]?5[._-]?3/i.test(n)) return 'glm'; }
+  return null;
+}
+// GLM-5.3-Flash's own figures: 320B parameters, held at 8-bit as a byte per weight plus a tenth (variant.py's
+// MEM_PER_WEIGHT): about 352 GB. The open file's memory_needed is used only when that file is GLM-5.3-Flash itself
+// (glm5-next, at least the 200B variant.py calls the flagship: NOT_TRAINABLE big_params), never another model's size.
+const WS_GLM_PARAMS = 320e9, WS_GLM_BIG = 200e9;
+function wsOpenGlm() { const pm = (S.ws.plan && S.ws.plan.model) || {}; return String(pm.arch || '').toLowerCase() === 'glm5-next' ? pm : null; }
+const wsGlmFlagship = () => { const g = wsOpenGlm(); return !g || !g.params || g.params >= WS_GLM_BIG; };   // a smaller glm5-next isn't GLM-5.3-Flash
+function wsGlmSize() {
+  const g = wsOpenGlm(), own = g && g.params >= WS_GLM_BIG;
+  const b = own ? g.memory_needed || g.params * 1.1 : WS_GLM_PARAMS * 1.1;
+  return `${Math.round(b / 1e9)} GB`;
+}
+// The engine's words for where a LoRA of the open model trains (plan.model.external_lora: variant.EXTERNAL_LORA),
+// when the family asked about is the open file's own.
+function wsExtLora(lm) {
+  const p = S.ws.plan || {}, e = (p.model && p.model.external_lora) || p.external_lora;
+  return e && e.model === lm && e.train_where ? e : null;
+}
+// The routes of lora_recipe.ROUTES, worded as lora_recipe.ROUTE_TITLES and choose_route put them: Qwen4 trains on the
+// Spark only on the GGUF route; a 16-bit Qwen4 LoRA needs ~130 GB (QWEN4_SIZE), more than one Spark's 128 GB.
+const WS_ROUTES = {
+  qwen4: [['gguf', 'trained by Unsloth on the GGUF you serve, on your Spark'], ['lora16', 'a 16-bit LoRA on the Hugging Face checkpoint, on a rented H200 or 2x H100 (about 130 GB)'], ['merge', 'that 16-bit LoRA merged into the weights and requantized (rented GPUs too)']],
+  glm: [['cloud', 'trained on rented GPUs, merged, served as EXL3 on one Spark']],
+};
+const WS_ROUTE_WHERE = {
+  gguf: ['Trains on <b>your DGX Spark</b>: Unsloth trains an attention-only LoRA directly on the GGUF you serve (the quantized base is what makes Qwen4 fit one Spark), then llama-server loads it with --lora.', 'gguf → your Spark: Unsloth on the served GGUF → llama-server --lora.'],
+  lora16: ['Trains on <b>rented GPUs</b>: a 16-bit attention-only LoRA on Qwen4’s Hugging Face checkpoint needs about 130 GB with everything on the GPU, more than one Spark’s 128 GB, so a rented H200 (or 2x H100). llama-server on your Spark then loads the adapter over the GGUF you serve.', 'lora16 → rented H200 / 2x H100 (~130 GB): PEFT on the HF checkpoint → convert_lora_to_gguf → llama-server --lora on the Spark.'],
+  merge: ['Trains on <b>rented GPUs</b> (an H200 or 2x H100: about 130 GB): a 16-bit LoRA, merged into the weights, converted to GGUF and quantized, so no adapter at run time.', 'merge → rented H200 / 2x H100 (~130 GB): 16-bit LoRA → merge → GGUF → quantize.'],
+  cloud: ['Trains on <b>rented GPUs</b>: a 16-bit LoRA (GLM-5.3-Flash’s bf16 weights alone are about 640 GB), merged into the weights and requantized to EXL3 to serve on one Spark.', 'cloud → rented GPUs: 16-bit LoRA → lora merge → EXL3 → one Spark.'],
+};
+// The route make_recipe's "auto" picks (choose_route): Qwen4 with the GGUF you serve → gguf, without one → lora16.
+function wsAutoRoute(lm, gguf) {
+  if (lm === 'glm') return 'cloud';
+  if (lm !== 'qwen4') return null;
+  const W = S.ws, a = wsArch(), openFile = W.model && gguf === W.model.path;
+  return gguf && !(openFile && a && a !== 'qwen4exp') ? 'gguf' : 'lora16';
+}
+const WS_CMD_ORDER = [['list_modules', 'See which modules it trains'], ['dry_run', 'Check the data and settings (dry run)'], ['train', 'Train'], ['train_fallback', 'Train, the fallback way'], ['convert', 'Convert and serve (a dry run first)'], ['eval', 'Judge it']];
+// Where a LoRA trains: for a route, that route's place; for a family, the engine's own words when it has them.
+function wsLoraWhere(model, route) {
+  if (route && WS_ROUTE_WHERE[route]) return PT(...WS_ROUTE_WHERE[route]);
+  const e = wsExtLora(model);
+  if (e) return PT(`Training runs ${esc(e.train_where)}.`, `external_lora.train_where: ${esc(e.train_where)}`);
+  if (model === 'qwen4') return PT('Trains on <b>your DGX Spark</b> on the GGUF route: Unsloth trains directly on the GGUF you serve. A 16-bit LoRA on the Hugging Face checkpoint needs about 130 GB, more than one Spark, so that route is for a rented H200 (or 2x H100).', 'qwen4 → gguf on the Spark (Unsloth on the served GGUF); lora16 / merge on a rented H200 or 2x H100 (~130 GB).');
+  if (model === 'glm') {
+    if (!wsGlmFlagship()) return PT('Trains on <b>rented GPUs</b> with room for a 16-bit LoRA of this GLM model (its bf16 weights plus working room). The adapter is then merged and the model requantized to EXL3.', 'glm5-next (not GLM-5.3-Flash) → rented GPUs: 16-bit LoRA → lora merge → exl3.');
+    return PT(`Trains on <b>rented GPUs</b>: GLM-5.3-Flash (about ${wsGlmSize()} at 8-bit) is far too big to train on one Spark. The adapter is then merged and the model requantized to EXL3 to serve on one Spark.`, `glm → rented GPUs (GLM-5.3-Flash: ${wsGlmSize()} at 8-bit): 16-bit LoRA → lora merge → exl3 → one Spark.`);
+  }
+  return PT('Periscope reads which model it is from the GGUF’s header (Qwen4 trains on your Spark with the GGUF you serve, GLM-5.3-Flash on rented GPUs).', 'model=auto reads general.architecture.');
+}
+const WS_HONEST = 'Checked so far: the recipe, its scripts and the cloud steps were tested on a tiny model on a CPU and against stand-in services. None of it has run on Qwen4, GLM-5.3-Flash, a DGX Spark or a real cloud service yet, so watch each step the first time.';
+function wsLoraOfferHtml() {
+  const lm = wsLoraModel(); if (!lm) return '';
+  const name = lm === 'qwen4' ? 'Qwen4' : wsGlmFlagship() ? 'GLM-5.3-Flash' : 'this GLM model', e = wsExtLora(lm);
+  const where = e ? esc(e.train_where) : lm === 'qwen4' ? 'on your DGX Spark with Unsloth on the GGUF you serve (a 16-bit LoRA instead needs about 130 GB: rented GPUs)'
+    : wsGlmFlagship() ? `on rented GPUs (it is about ${wsGlmSize()} at 8-bit), then served on one Spark` : 'on rented GPUs, then merged and served';
+  return `<div class="ws-offer"><div>${PT(`Two ways to give ${name} your packs: <b>retrieval in every chat today</b> (step 4 builds that: the matching facts go in front of each question), <b>or a private LoRA</b>, trained ${where}.`, `${name}: retrieval now, or a private LoRA (${lm === 'qwen4' ? 'gguf on the Spark: Unsloth on the served GGUF → llama-server --lora; lora16 on a rented H200, ~130 GB' : 'cloud: 16-bit LoRA → merge → EXL3'}).`)}</div>
+    <div class="ws-row"><button class="btn sm" data-ws="loraTab" data-tab="recipe">Make a LoRA recipe…</button><button class="btn sm" data-ws="loraTab" data-tab="cloud">Train in the cloud…</button><button class="btn sm" data-ws="loraTab" data-tab="judge">Judge an adapter…</button></div></div>`;
+}
+function wsLoraRecipe() { const L = S.ws.lora, rs = L.recipes || []; return rs.find((r) => r.slug === L.recipe) || null; }
+// The GGUF a recipe is made for: what was typed, else the open file when it is of the family asked for (a Qwen4 file
+// is no base for a GLM recipe).
+function wsLoraGguf(lm) {
+  const W = S.ws, L = W.lora;
+  if (L.baseGguf.trim()) return L.baseGguf.trim();
+  return W.model && /\.gguf$/i.test(W.model.path) && (!wsLoraModel() || wsLoraModel() === lm) ? W.model.path : '';
+}
+function wsRecipeTabHtml() {
+  const W = S.ws, L = W.lora, busy = wsBusy('recipe'), packs = [...W.picked], lm = L.model === 'auto' ? wsLoraModel() : L.model;
+  const personal = packs.filter((k) => { const p = (W.packs || []).find((x) => wsKey(x) === k); return p && wsPersonal(p); });
+  const gguf = wsLoraGguf(lm);
+  const routes = WS_ROUTES[lm] || [];
+  // the route this form would ask for, said with where it trains (auto: what choose_route will pick)
+  const auto = !routes.some(([k]) => k === L.route), route = auto ? wsAutoRoute(lm, gguf) : L.route;
+  const autoWhy = !auto || !route ? '' : route === 'gguf' ? PT(', because you give the GGUF you serve', ' (a GGUF is given)') : route === 'lora16' ? PT(', because no GGUF of Qwen4 is given', ' (no qwen4exp GGUF)') : '';
+  const rented = route && route !== 'gguf';
+  const R = L.made, rec = R && !R.error ? (R.recipe || R) : null;
+  const cmds = rec && rec.commands && typeof rec.commands === 'object' ? rec.commands : {};
+  const order = [...WS_CMD_ORDER.filter(([k]) => cmds[k]), ...Object.keys(cmds).filter((k) => !WS_CMD_ORDER.some(([x]) => x === k)).map((k) => [k, k.replace(/_/g, ' ')])];
+  const all = order.map(([k, t]) => `# ${t}\n${cmds[k]}`).join('\n\n');
+  return `<div class="ws-lwhere">${wsLoraWhere(lm)}</div>
+    ${route ? `<div class="ws-lroute">${PT(`With these settings: <b>${esc(route)}</b>${auto ? ` (the usual route${autoWhy})` : ''}. `, `route=${esc(L.route)}${auto ? ` → ${esc(route)}${autoWhy}` : ''}: `)}${PT(...WS_ROUTE_WHERE[route])}</div>` : ''}
+    <div class="ws-form" style="margin-top:8px">
+      <div class="grid">
+        <span class="muted">Packs</span><span>${packs.length ? packs.map((k) => `<span class="badge ${personal.includes(k) ? 'warn' : ''}">${esc(wsPackName(k))}</span>`).join(' ') : `<span class="dim">${PT('Tick the packs it should learn in step 2.', 'No packs ticked.')}</span>`}</span>
+        <span class="muted">${PT('Model', 'model')}</span><select id="wsLoraModel">${[['auto', `Read it from the GGUF${wsLoraModel() ? ` (${wsLoraModel() === 'qwen4' ? 'Qwen4' : wsGlmFlagship() ? 'GLM-5.3-Flash' : 'a GLM model'})` : ''}`], ['qwen4', 'Qwen4 35B-A3B (your Spark, on the GGUF route)'], ['glm', 'GLM-5.3-Flash (rented GPUs)']].map(([k, t]) => `<option value="${k}" ${L.model === k ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
+        <span class="muted">${PT('The GGUF you serve', 'base_gguf')}</span><input class="inp mono" id="wsLoraGguf" value="${esc(gguf)}" placeholder="/models/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf (may live on the Spark)" spellcheck="false">
+        <span class="muted">${PT('16-bit checkpoint', 'base_hf')}</span><input class="inp mono" id="wsLoraHf" value="${esc(L.baseHf)}" placeholder="${lm === 'glm' ? 'zai-org/GLM-5.3-Flash (the default), or its folder' : 'the Hugging Face id or folder of the 16-bit model'}" spellcheck="false">
+        <span class="muted">${PT('Route', 'route')}</span><select id="wsLoraRoute"><option value="auto" ${L.route === 'auto' ? 'selected' : ''}>${PT('The usual one for this model', 'auto')}</option>${routes.map(([k, t]) => `<option value="${k}" ${L.route === k ? 'selected' : ''}>${esc(k)}: ${esc(t)}</option>`).join('')}</select>
+      </div>
+      ${personal.length ? `<div class="ws-priv vision">${personal.map((k) => `“${esc(wsPackName(k))}”`).join(', ')} ${personal.length === 1 ? 'holds' : 'hold'} text from books you own. The recipe is for your private training: nothing in it uploads anything${rented ? `, but the ${esc(route)} route trains on a rented box, so copy data/ there yourself and delete it afterwards` : ''}.</div>` : ''}
+      <div class="ws-row"><button class="btn primary" data-ws="makeRecipe" data-wsjob="recipe" data-busy="Writing" ${busy || !packs.length ? 'disabled' : ''}>${busy ? '<span class="spin"></span> Writing…' : 'Make the recipe'}</button><span class="dim">${PT('Writes a folder with the training data, the scripts and a README; nothing runs or uploads.', 'POST /lora/recipe (job): export + templates + recipe.json.')}</span></div>
+    </div>
+    ${R && R.error ? `<div class="ws-result failed"><div class="ws-err">${esc(R.error)}</div></div>` : ''}
+    ${rec ? `<div class="ws-result"><div class="exp-h"><b>${esc(rec.name || rec.slug || 'Recipe')}</b><span class="dim">${esc(rec.model || '')}${rec.route ? ` · ${esc(rec.route)}` : ''}${rec.updated ? ` · ${wsWhen(rec.updated)}` : ''}</span></div>
+      <div class="ws-lwhere">${wsLoraWhere(rec.model, rec.route)}${rec.route_why ? ` <span class="dim">${esc(rec.route_why)}</span>` : ''}</div>
+      ${wsPathRow(PT('Recipe folder', 'path'), R.path || rec.path)}
+      ${rec.notice ? `<div class="ws-rules">${esc(rec.notice)}</div>` : ''}
+      ${wsWarnings(rec).length ? `<div class="ws-warn"><b>Warnings</b><ul>${wsWarnings(rec).map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+      ${order.length ? `<div class="sub-h">${PT('The commands (run them in the recipe folder on that machine)', 'commands')}${all ? ` <button class="btn sm" data-copy="${esc(all)}">Copy all</button>` : ''}</div>${order.map(([k, t]) => wsCopyRow(cmds[k], PT(t, k))).join('')}` : ''}
+      ${rec.steps_estimate ? `<div class="dim ws-note">${fmt(rec.steps_estimate)} optimizer steps with these settings.</div>` : ''}
+      ${(rec.notes || []).length ? `<details class="ws-more"><summary>Notes (${rec.notes.length})</summary><ul class="ws-list">${rec.notes.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}</div>` : ''}
+    ${wsRecipesHtml()}`;
+}
+function wsRecipesHtml() {
+  const W = S.ws, L = W.lora, rs = L.recipes;
+  const h = `<div class="sub-h">${PT('Your recipes', 'list_recipes')}${rs ? ` · ${rs.length}` : ''}</div>`;
+  if (W.extra.recipes) return h + `<div class="dim">${esc(W.extra.recipes)}</div>`;
+  if (!rs) return h + '<div class="dim"><span class="spin"></span> Reading your recipes…</div>';
+  if (!rs.length) return h + `<div class="muted">${PT('None yet.', 'No recipes.')}</div>`;
+  return h + rs.map((r) => `<label class="ws-pack ${r.slug === L.recipe ? 'on' : ''}"><input type="radio" name="wsRecipe" data-wsrecipe="${esc(r.slug)}" ${r.slug === L.recipe ? 'checked' : ''}><div class="grow"><b>${esc(r.name || r.slug)}</b> <span class="badge">${esc(r.model || '?')}</span> <span class="badge">${esc(r.route || '?')}</span>${(r.personal_copies || []).length ? ' <span class="badge warn" title="Holds text from books you own">book text</span>' : ''}${r.adapter ? ' <span class="badge ok">adapter here</span>' : ''}
+    <span class="c">${(r.packs || []).map((p) => esc(wsPackName(p))).join(', ')}${r.updated ? ` · ${wsWhen(r.updated)}` : ''} · <span class="mono" title="${esc(r.path)}">${esc(wsTail(r.path))}</span></span></div></label>`).join('');
+}
+// The options a provider's plan takes, from the form (only what is filled in).
+function wsCloudOptions() {
+  const L = S.ws.lora, o = L.opts, p = L.provider, out = {};
+  if (p === 'hf-jobs' && o.flavor.trim()) out.flavor = o.flavor.trim();
+  if (p === 'ssh') { for (const k of ['host', 'user']) if (o[k].trim()) out[k] = o[k].trim(); for (const k of ['port', 'gpus']) if (String(o[k]).trim()) out[k] = +o[k]; }
+  if ((p === 'together' || p === 'hf-jobs') && o.base_model_id.trim()) out.base_model_id = o.base_model_id.trim();
+  if (o.more.trim()) { let x; try { x = JSON.parse(o.more); } catch (e) { throw new Error(`“More options” isn’t valid JSON: ${e.message}`); } if (!x || typeof x !== 'object' || Array.isArray(x)) throw new Error('“More options” must be a JSON object, such as {"epochs": 1}'); Object.assign(out, x); }
+  return out;
+}
+function wsPlanSig() { const L = S.ws.lora, r = wsLoraRecipe(); let o; try { o = wsCloudOptions(); } catch (_) { o = { bad: L.opts.more }; } return JSON.stringify({ recipe: r && r.path, provider: L.provider, options: o }); }
+const wsCjobId = (j) => j.id || (j.provider && j.job_id ? `${j.provider}-${j.job_id}` : j.record || '');
+const WS_STATES = { queued: '', running: 'acc', succeeded: 'ok', failed: 'bad', cancelled: 'warn', uploading: '', submitted: '' };
+function wsProviderRow(p) {
+  const L = S.ws.lora, on = L.provider === p.name, keys = p.key_env || [];
+  const state = p.available === false ? ['bad', PT('can’t be used here', 'unavailable')] : !keys.length ? ['ok', PT('uses your SSH keys', 'ssh')] : p.configured ? ['ok', PT('key saved', 'configured')] : ['warn', PT('needs a key', 'no credentials')];
+  const src = p.sources || {};
+  return `<label class="ws-pack ${on ? 'on' : ''}"><input type="radio" name="wsProv" data-wsprov="${esc(p.name)}" ${on ? 'checked' : ''} ${p.available === false ? 'disabled' : ''}><div class="grow"><b>${esc(p.title || p.name)}</b> <span class="badge ${state[0]}">${esc(state[1])}</span>
+    <span class="c">${p.available === false ? esc(p.reason || 'Its module couldn’t load.') : keys.length ? keys.map((k) => `<span class="mono">${esc(k)}</span>${src[k] ? ` (${src[k] === 'env' ? 'from your environment' : 'saved'})` : ''}`).join(', ') : 'Any machine you can reach over SSH: a rented GPU box, or your own.'}${(p.docs || []).length && /^https?:\/\//i.test(p.docs[0]) ? ` · <a href="${esc(p.docs[0])}" target="_blank" rel="noopener" title="${esc(p.docs[0])}">docs</a>` : ''}</span></div>
+    ${keys.length && p.available !== false ? `<button class="btn sm" data-ws="cloudLogin" data-prov="${esc(p.name)}">${p.configured ? 'Change key…' : 'Add key…'}</button>` : ''}</label>`;
+}
+function wsCloudOptsHtml() {
+  const L = S.ws.lora, o = L.opts, p = L.provider, f = (id, k, label, ph, type) => `<span class="muted">${label}</span><input class="inp mono" id="${id}" data-wsopt="${k}" ${type ? `type="${type}"` : ''} value="${esc(o[k])}" placeholder="${esc(ph)}" spellcheck="false">`;
+  const rows = p === 'hf-jobs' ? f('wsOptFlavor', 'flavor', PT('Hardware', 'flavor'), 'empty: Periscope picks one big enough (e.g. h200x2)')
+      + f('wsOptBase', 'base_model_id', PT('Base model id', 'base_model_id'), 'owner/name on the Hub; empty: the recipe’s 16-bit checkpoint, when that is a Hub id')
+    : p === 'ssh' ? f('wsOptHost', 'host', 'Host', 'gpu-box.example.com or an IP') + f('wsOptUser', 'user', 'User', 'ubuntu') + f('wsOptPort', 'port', 'Port', '22', 'number') + f('wsOptGpus', 'gpus', 'GPUs', 'how many it has (empty: ask the box)', 'number')
+      : p === 'together' ? f('wsOptBase', 'base_model_id', PT('Base model id', 'base_model_id'), 'empty: picked from Together’s list (may be another model than your recipe’s)') : '';
+  return `<div class="grid">${rows}<span class="muted">${PT('More options', 'options (JSON)')}</span><input class="inp mono" id="wsOptMore" data-wsopt="more" value="${esc(o.more)}" placeholder='optional JSON, e.g. {"epochs": 1}' spellcheck="false"></div>`;
+}
+function wsConsentHtml(plan) {
+  const L = S.ws.lora, c = plan.consent || {}, prov = (L.providers || []).find((x) => x.name === plan.provider) || {};
+  const title = c.provider_title || prov.title || plan.provider, ups = Array.isArray(c.uploads) ? c.uploads : [];
+  const warns = [...(c.warnings || []), ...(plan.consent_warnings || []).filter((w) => !(c.warnings || []).includes(w))];
+  const notes = Array.isArray(plan.notes) ? plan.notes : [];
+  const stale = L.planFor !== wsPlanSig();
+  const needKey = (prov.key_env || []).length && !prov.configured;
+  const can = plan.supported && !stale && !needKey && L.okUploads && (!c.private_data || L.okBooks) && !L.submitBusy;
+  const est = plan.estimate && typeof plan.estimate === 'object' && Object.keys(plan.estimate).length ? wsObjHtml(plan.estimate) : '';
+  if (!plan.supported) {
+    return `<div class="ws-result failed"><div class="exp-h"><b>${esc(title)} can’t train this recipe as planned</b></div><div class="ws-err">${esc(plan.why || 'The provider said no, without a reason.')}</div>
+      ${needKey ? `<div class="ws-row" style="margin-top:8px"><span>${PT(`${esc(title)} also needs your key: submitting needs it, and some services need it to plan (to list their models).`, 'credentials needed (submit; some plans)')}</span><button class="btn sm primary" data-ws="cloudLogin" data-prov="${esc(plan.provider)}">Add key…</button></div>` : ''}
+      ${notes.length ? `<ul class="ws-list">${notes.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}</div>`;
+  }
+  return `<div class="ws-result ws-consent"><div class="exp-h"><b>${PT('What would leave this computer', 'consent')}</b><span class="dim">${esc(title)}${plan.base_model_id ? ` · trains <span class="mono">${esc(plan.base_model_id)}</span>` : ''}${plan.hardware ? ` · ${esc(typeof plan.hardware === 'string' ? plan.hardware : JSON.stringify(plan.hardware))}` : ''}</span></div>
+    ${stale ? `<div class="ws-warn">${PT('You changed the recipe, the provider or its settings since this plan. Plan again: the agreement is tied to exactly what was shown.', 'stale plan: re-plan')}</div>` : ''}
+    <blockquote class="ws-quote">${esc(c.text || '')}</blockquote>
+    ${ups.length ? `<table class="ws-tbl"><tr><th>File</th><th class="num">Size</th><th>What</th><th>Goes to</th></tr>${ups.map((u) => `<tr><td class="mono">${esc(u.path)}</td><td class="num">${wsSize(u.bytes)}</td><td>${esc(u.what || '')}</td><td class="mono">${esc(u.to || '')}</td></tr>`).join('')}</table>` : ''}
+    ${(c.kept_home || []).length ? `<div class="dim ws-note">${PT('Kept on this computer, not sent', 'kept home')}: <span class="mono">${c.kept_home.map(esc).join(', ')}</span></div>` : ''}
+    ${warns.length ? `<div class="ws-warn"><b>${warns.length === 1 ? 'Warning' : `${warns.length} warnings`}</b><ul>${warns.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
+    ${notes.length ? `<details class="ws-more" ${notes.some((x) => /not uploaded|different|not glm/i.test(x)) ? 'open' : ''}><summary>${PT('Notes from', 'notes:')} ${esc(title)} (${notes.length})</summary><ul class="ws-list">${notes.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}
+    ${est ? `<div class="dim ws-note">${PT('Estimate', 'estimate')}: ${est}</div>` : ''}
+    ${c.keeps_data_until ? `<div class="dim ws-note">${PT('It stays there', 'retention')}: ${esc(c.keeps_data_until)}</div>` : ''}
+    <label class="ws-agree"><input type="checkbox" id="wsOkUploads" ${L.okUploads ? 'checked' : ''} ${stale ? 'disabled' : ''}><span>${PT(`I agree: upload ${ups.length === 1 ? 'this file' : `these ${ups.length} files`} to <b>${esc(title)}</b> to train this recipe.`, `uploads_ok: send ${ups.length} file(s) to ${esc(title)}`)}</span></label>
+    ${c.private_data ? `<label class="ws-agree books"><input type="checkbox" id="wsOkBooks" ${L.okBooks ? 'checked' : ''} ${stale ? 'disabled' : ''}><span>${PT(`I also agree to send <b>text from books I own</b>${(c.private_books || []).length ? ` (${c.private_books.map(esc).join(', ')})` : ''} to <b>${esc(title)}</b>.`, `private_data_ok: book text to ${esc(title)}`)}${c.private_why ? ` <span class="dim">(${esc(c.private_why)})</span>` : ''}</span></label>` : ''}
+    ${needKey ? `<div class="ws-row"><span class="dim">${PT(`Add your ${esc(title)} key before you submit.`, 'credentials missing')}</span><button class="btn sm" data-ws="cloudLogin" data-prov="${esc(plan.provider)}">Add key…</button></div>` : ''}
+    <div class="ws-row" style="margin-top:6px"><button class="btn primary" id="wsSubmit" data-ws="cloudSubmit" ${can ? '' : 'disabled'}>${L.submitBusy ? '<span class="spin"></span> Uploading…' : `Upload and start training`}</button>
+      <span class="dim">${!L.okUploads ? PT('Tick the box above to allow the upload.', 'needs uploads_ok') : c.private_data && !L.okBooks ? PT('The recipe holds text from books you own: tick the second box too.', 'needs private_data_ok') : ''}</span></div></div>`;
+}
+function wsCjobHtml(j) {
+  const L = S.ws.lora, id = wsCjobId(j), st = L.jst[id] || {}, state = st.state || j.state || '?', on = L.job === id;
+  const prov = (L.providers || []).find((x) => x.name === j.provider) || {};
+  return `<div class="ws-var ${on ? 'on' : ''}" data-ws="pickJob" data-id="${esc(id)}"><div class="grow"><b>${esc(prov.title || j.provider || '?')}</b> <span class="mono dim">${esc(j.job_id || '')}</span> <span class="badge ${WS_STATES[state] ?? ''}">${esc(state)}</span>${j.fetched ? ' <span class="badge ok">fetched</span>' : ''}${j.forgotten ? ' <span class="badge">forgotten</span>' : ''}${j.foreign ? ` <span class="badge bad" title="${esc(j.warning || '')}">${PT('not from this computer', 'foreign')}</span>` : ''}
+    <span class="c">${j.created ? wsWhen(j.created) : ''}${j.base_model_id ? ` · ${esc(j.base_model_id)}` : ''}${j.recipe_dir ? ` · <span class="mono" title="${esc(j.recipe_dir)}">${esc(wsTail(j.recipe_dir))}</span>` : ''}</span></div></div>`;
+}
+function wsNextStepsHtml(steps) {
+  steps = Array.isArray(steps) ? steps : [];
+  if (!steps.length) return '';
+  if (steps.length === 1 && !steps[0].command) return `<div class="ws-warn">${esc(steps[0].what)}</div>`;
+  const all = steps.filter((s) => s.command).map((s) => `# ${s.what}\n${s.command}`).join('\n\n');
+  return `<div class="sub-h">${PT('Next steps', 'next_steps')}${all ? ` <button class="btn sm" data-copy="${esc(all)}">Copy all</button>` : ''}</div><ol class="ws-steps">${steps.map((s) => `<li class="${s.command ? 'ready' : ''}"><div class="ws-step-h"><b>${esc(s.what)}</b></div>${s.command ? `<div class="ws-cmd"><code>${esc(s.command)}</code><button class="btn sm" data-copy="${esc(s.command)}">Copy</button></div>` : ''}</li>`).join('')}</ol>`;
+}
+// What forget can also delete, per provider (the forget route's switches)
+const WS_FORGET = { 'hf-jobs': [['delete_adapter', 'also the adapter repository']], fireworks: [['forget_model', 'also the trained model'], ['forget_job', 'also the job']] };
+function wsCjobDetailHtml() {
+  const L = S.ws.lora, j = (L.jobs || []).find((x) => wsCjobId(x) === L.job); if (!j) return '';
+  const id = wsCjobId(j), st = L.jst[id] || {}, logs = L.logs[id], F = L.fetched[id], G = L.forgot[id], busy = L.actBusy;
+  const state = st.state || j.state, live = !state || ['queued', 'running', 'uploading', 'submitted'].includes(state);
+  const off = j.foreign || !!busy;
+  return `<div class="ws-result" id="wsCjobDetail"><div class="exp-h"><b>${esc(j.job_id || id)}</b><span class="dim">${st.at ? `${PT('checked', 'status')} ${wsWhen(st.at)}` : ''}${live ? ` · ${PT('checking every 5 s', 'polling 5 s')}` : ''}</span></div>
+    ${j.foreign ? `<div class="ws-err">${esc(j.warning || 'This job record wasn’t written by this computer.')} ${PT('Periscope won’t send your keys for it.', 'actions refused')}</div>` : ''}
+    ${st.error ? `<div class="ws-err">${esc(st.error)}</div>` : ''}
+    ${state ? `<div class="ws-score"><span>${esc(state)}</span><span class="bar"><i style="width:${st.progress != null ? clamp(st.progress) * 100 : state === 'succeeded' ? 100 : 0}%"></i></span><b class="mono">${st.progress != null ? wsPct(st.progress) : ''}</b><span></span></div>` : ''}
+    ${st.message ? `<div class="muted">${esc(st.message)}</div>` : ''}
+    <div class="ws-row" style="margin-top:8px">
+      <button class="btn sm" data-ws="jobStatus" ${off ? 'disabled' : ''}>Check now</button>
+      <button class="btn sm" data-ws="jobLogs" ${off ? 'disabled' : ''}>${logs != null && L.logsOpen ? 'Hide logs' : 'Logs'}</button>
+      <button class="btn sm primary" data-ws="jobFetch" data-wsjob="fetch:${esc(id)}" data-busy="Fetching" ${off || wsBusy('fetch:' + id) ? 'disabled' : ''}>${wsBusy('fetch:' + id) ? '<span class="spin"></span> Fetching…' : PT('Bring the adapter home', 'fetch')}</button>
+      ${live ? `<button class="btn sm" data-ws="jobCancel" ${off ? 'disabled' : ''}>Cancel the job</button>` : ''}
+      <button class="btn sm danger" data-ws="jobForget" ${off ? 'disabled' : ''} title="Delete the uploaded data and results at the provider, where its API allows it">${PT('Forget: delete it there', 'forget')}</button>
+      ${(WS_FORGET[j.provider] || []).map(([k, t]) => `<label class="muted"><input type="checkbox" data-wsforget="${k}" ${L.forgetOpts[k] ? 'checked' : ''} ${off ? 'disabled' : ''}> ${esc(t)}</label>`).join('')}
+      ${busy ? `<span class="dim"><span class="spin"></span> ${esc(busy)}…</span>` : ''}</div>
+    ${L.logsOpen && logs != null ? `<div class="dim ws-note">${PT(`The last ${WS_LOG_LINES} lines, as the provider sent them`, `tail ${WS_LOG_LINES}`)}</div><pre class="ws-pre ws-logs">${esc(logs || '(no log lines yet)')}</pre>` : ''}
+    ${F ? (F.error ? `<div class="ws-err">${esc(F.error)}</div>` : `<div class="sub-h">${PT('Brought home', 'fetched')}</div>${wsPathRow('Into', F.dest)}${F.adapter_dir ? wsPathRow('Adapter', F.adapter_dir) : ''}${F.merged_dir ? wsPathRow('Merged model', F.merged_dir) : ''}${(F.target_modules || []).length ? `<div class="dim ws-note">Trained modules: <span class="mono">${F.target_modules.map(esc).join(', ')}</span>${F.parts && F.parts.touches_experts ? ' · <b>touches the routed experts</b>: llama.cpp can’t load that as an adapter, so the steps below merge it' : ''}</div>` : ''}${F.note ? `<div class="ws-note">${esc(F.note)}</div>` : ''}${wsNextStepsHtml(F.next_steps)}`) : ''}
+    ${G ? (G.error ? `<div class="ws-err">${esc(G.error)}</div>` : `<div class="sub-h">${PT('Forgotten', 'forget')}</div>${(G.deleted || []).length ? `<div class="muted">Deleted there: ${G.deleted.map((x) => esc(typeof x === 'string' ? x : JSON.stringify(x))).join(', ')}</div>` : ''}${(G.kept || []).length ? `<div class="ws-warn">Kept there: ${G.kept.map((x) => esc(typeof x === 'string' ? x : JSON.stringify(x))).join(', ')}</div>` : ''}${G.note ? `<div class="ws-note">${esc(G.note)}</div>` : ''}`) : ''}
+  </div>`;
+}
+function wsCloudTabHtml() {
+  const W = S.ws, L = W.lora, rs = L.recipes || [], rec = wsLoraRecipe(), ps = L.providers, js = L.jobs;
+  const recSel = W.extra.recipes ? `<span class="dim">${esc(W.extra.recipes)}</span>` : !L.recipes ? '<span class="dim"><span class="spin"></span> Reading your recipes…</span>'
+    : rs.length ? `<select id="wsCloudRecipe">${rs.map((r) => `<option value="${esc(r.slug)}" ${r.slug === L.recipe ? 'selected' : ''}>${esc(r.name || r.slug)} (${esc(r.model || '?')})</option>`).join('')}</select>` : `<span class="dim">${PT('Make a recipe first (the Recipe tab).', 'No recipes.')}</span> <button class="btn sm" data-ws="loraTab" data-tab="recipe">Make a LoRA recipe…</button>`;
+  const books = rec && (rec.personal_copies || []).length;
+  return `<div class="ws-lwhere">${PT('Train a recipe on rented GPUs or a hosted fine-tuning service, then bring the adapter home. Nothing is uploaded until you have read exactly what would go, where, and for how long, and agreed to it for that provider. Text from books you own needs a second, separate yes.', 'cloud_train: plan → consent (provider-bound, files+sha256, options, endpoint) → submit → status/logs → fetch → next_steps → forget.')}</div>
+    <div class="ws-form" style="margin-top:8px"><div class="grid"><span class="muted">Recipe</span><span class="ws-row">${recSel}${books ? '<span class="badge warn">holds book text</span>' : ''}</span></div>
+      <div class="sub-h" style="margin-top:4px">${PT('Where to train', 'providers')}</div>
+      ${W.extra.providers ? `<div class="dim">${esc(W.extra.providers)}</div>` : !ps ? '<div class="dim"><span class="spin"></span> Reading the providers…</div>' : ps.map(wsProviderRow).join('')}
+      ${L.provider ? wsCloudOptsHtml() : ''}
+      <div class="ws-row"><button class="btn" data-ws="cloudPlan" ${!rec || !L.provider || L.planBusy ? 'disabled' : ''}>${L.planBusy ? '<span class="spin"></span> Planning…' : PT('Show me what would be uploaded', 'plan')}</button><span class="dim">${!rec ? 'Pick a recipe.' : !L.provider ? 'Pick where to train.' : PT('Planning sends nothing.', 'no upload')}</span></div>
+    </div>
+    ${L.planErr ? `<div class="ws-result failed"><div class="ws-err">${esc(L.planErr)}</div></div>` : ''}
+    ${L.plan ? wsConsentHtml(L.plan) : ''}
+    <div id="wsCjobs">${wsCjobsHtml()}</div>`;
+}
+// The jobs list and the chosen job: re-drawn on their own by the status poll, so the plan above keeps its state.
+function wsCjobsHtml() {
+  const W = S.ws, js = W.lora.jobs;
+  return `<div class="sub-h">${PT('Cloud jobs', 'list_jobs')}${js ? ` · ${js.length}` : ''} <button class="btn sm" data-ws="cloudJobs">Refresh</button></div>
+    ${W.extra.cjobs ? `<div class="dim">${esc(W.extra.cjobs)}</div>` : !js ? '<div class="dim"><span class="spin"></span> Reading your cloud jobs…</div>' : js.length ? js.map(wsCjobHtml).join('') + wsCjobDetailHtml() : `<div class="muted">${PT('None yet.', 'No jobs.')}</div>`}`;
+}
+function wsCjobsPart() {
+  if (S.view !== 'workshop' || S.ws.lora.tab !== 'cloud') return;
+  const el = $('#wsCjobs');
+  if (!el) { wsPart('lora'); return; }
+  const lg = el.querySelector('.ws-logs'), atEnd = lg && lg.scrollTop + lg.clientHeight >= lg.scrollHeight - 4, top = lg ? lg.scrollTop : 0;
+  el.innerHTML = wsCjobsHtml();
+  const lg2 = el.querySelector('.ws-logs'); if (lg2) lg2.scrollTop = atEnd ? lg2.scrollHeight : top;   // a log you scrolled stays where it was
+}
+const WS_JUDGE_MODES = [['toggle', 'One llama-server with the adapter', 'toggle_lora'], ['two', 'Two servers', 'two endpoints'], ['base', 'Save the stock model’s answers', 'save_base_report'], ['against', 'Judge against saved stock answers', 'against_report']];
+const WS_CHECKS = { closed: ['On the packs’ tests, on its own', 'closed'], godot_closed: ['Godot tasks, on its own', 'godot closed'], controls: ['What it wasn’t trained on (controls)', 'controls'], regression: ['General questions (regression)', 'regression'], retrieval: ['With the facts in front of it', 'retrieval'], godot_rules: ['Godot tasks, with the rules', 'godot rules'] };
+function wsJudgeResultHtml(res) {
+  const v = res.verdict || {}, reasons = (v.reasons || []).slice(1), checks = v.checks || {};
+  const rows = Object.entries(checks).map(([k, c]) => {
+    const name = WS_CHECKS[k] ? PT(WS_CHECKS[k][0], WS_CHECKS[k][1]) : k.replace(/_/g, ' ');
+    const okb = c.ok === true ? '<span class="badge ok">held</span>' : c.ok === false ? '<span class="badge bad">failed</span>' : `<span class="badge" title="${esc(c.blind || c.cannot_carry || '')}">not measured</span>`;
+    const nums = c.base !== undefined || c.adapter !== undefined;
+    return `<tr><td>${esc(name)}</td><td>${okb}</td><td class="num">${nums ? `${wsPct1(c.base)} → ${wsPct1(c.adapter)}` : '—'}</td><td class="num ${c.delta > 0 ? 'up' : c.delta < 0 ? 'down' : ''}">${nums ? wsPts(c.delta) : ''}</td><td class="num dim">${c.n ?? ''}${c.base_passed ? ` (${esc(c.base_passed)} → ${esc(c.adapter_passed)})` : ''}</td></tr>`;
+  }).join('');
+  const notes = Array.isArray(res.notes) ? res.notes : [];
+  return `<div class="ws-verdict ${v.keep ? 'ok' : 'no'}"><b>${v.keep ? PT('Keep it: the adapter helps and broke nothing the tests can see', 'KEEP') : PT('Don’t keep it', 'DON’T KEEP')}</b>${reasons.length ? `<ul>${reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}</div>
+    ${rows ? `<table class="ws-tbl" style="margin-top:8px"><tr><th>${PT('Check', 'check')}</th><th></th><th class="num">${PT('base → adapter', 'rate')}</th><th class="num">${PT('change', 'delta')}</th><th class="num">n</th></tr>${rows}</table>` : ''}
+    ${notes.length ? `<details class="ws-more" ${notes.some((x) => /^WARNING/.test(x)) ? 'open' : ''}><summary>Notes (${notes.length})</summary><ul class="ws-list">${notes.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}
+    ${wsPathRow('Saved as', res.saved)}${res.base_report_saved ? wsPathRow(PT('Stock report saved as', 'base report'), res.base_report_saved) : ''}`;
+}
+function wsBaseReportHtml(r) {
+  const b = r.base || {}, packs = Object.entries(r.packs || {}), reg = r.regression || {}, g = r.godot || {};
+  const cond = (sec) => Object.entries(sec.conditions || {}).map(([c, x]) => `${esc(c)} ${wsPct(x.accuracy)} <span class="dim">(n=${x.n ?? '?'})</span>`).join(' · ');
+  return `<div class="ws-verdict ok"><b>${PT(`Saved the stock model’s answers${r.id ? ` as “${esc(r.id)}”` : ''}`, `base report ${esc(r.id || '(not saved)')}`)}</b>
+    <div class="muted" style="margin-top:4px">${PT(`Next: serve your model on that server, then choose “Judge against saved stock answers” with <b>${esc(r.id || 'latest')}</b> (or “latest”). Both sides are then asked exactly the same questions.`, `next: against_report=${esc(r.id || 'latest')}`)}</div></div>
+    <table class="ws-tbl" style="margin-top:8px"><tr><th>${esc(b.model || 'stock model')}</th><th>${PT('how it did', 'scores')}</th></tr>
+      ${packs.map(([k, sec]) => `<tr><td>${esc(sec.name || wsPackName(k))}${sec.version != null ? ` <span class="dim">v${esc(sec.version)}</span>` : ''}</td><td>${sec.skipped ? `<span class="dim">not scored: ${esc(sec.skipped)}</span>` : cond(sec)}</td></tr>`).join('')}
+      <tr><td>${PT('General questions', 'regression')}</td><td>${reg.skipped ? `<span class="dim">not scored: ${esc(reg.skipped)}</span>` : `${wsPct(reg.accuracy)} <span class="dim">(n=${reg.n ?? '?'})</span>`}</td></tr>
+      <tr><td>${PT('Godot tasks', 'godot')}</td><td>${g.skipped ? `<span class="dim">not run: ${esc(g.skipped)}</span>` : Object.entries(g.overall || {}).map(([c, x]) => `${esc(c)} ${wsPct(x)}`).join(' · ')}</td></tr></table>
+    ${r.private ? `<div class="ws-rules">${PT('It holds answers about books you own: keep it to yourself.', 'private: personal-copy material')}</div>` : ''}
+    ${(r.notes || []).length ? `<details class="ws-more"><summary>Notes (${r.notes.length})</summary><ul class="ws-list">${r.notes.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}
+    ${wsPathRow('Saved as', r.saved)}`;
+}
+// The recipe the judge uses: only one chosen in the Judge tab (none by default), so an adapter is never judged and
+// recorded under a recipe nobody picked for it. Recipes made from exactly the ticked packs are marked in the list.
+function wsJudgeRecipe() { const J = S.ws.lora.judge, rs = S.ws.lora.recipes || []; return J.recipe ? rs.find((r) => r.slug === J.recipe) || null : null; }
+const wsSamePacks = (r) => { const a = [...S.ws.picked].sort().join(','), b = [...(r.packs || [])].map((p) => (typeof p === 'string' ? p : p.slug)).sort().join(','); return !!a && a === b; };
+function wsJudgeTabHtml() {
+  const W = S.ws, L = W.lora, J = L.judge, busy = wsBusy('judge'), packs = [...W.picked], rec = wsJudgeRecipe(), m = J.mode, rs = L.recipes || [];
+  const f = (id, label, v, ph, title) => `<span class="muted" ${title ? `title="${esc(title)}"` : ''}>${label}</span><input class="inp mono" id="${id}" value="${esc(v)}" placeholder="${esc(ph)}" spellcheck="false" ${title ? `title="${esc(title)}"` : ''}>`;
+  const kind = `<span class="muted">${PT('Kind of server', 'kind')}</span><select id="wsJudgeKind">${WS_KINDS.map(([k, t]) => `<option value="${k}" ${J.kind === k ? 'selected' : ''}>${esc(PT(t, k))}</option>`).join('')}</select>`;
+  const keyTip = 'The name of the environment variable that holds the server’s API key (a llama-server started with --api-key needs one). The key itself is never written down or sent from this window.';
+  const key = f('wsJudgeKey', PT('API key variable', 'api_key_env'), J.keyEnv, 'optional, e.g. SPARK_API_KEY', keyTip);
+  const akey = f('wsJudgeAKey', PT('Its API key variable', 'adapter_api_key_env'), J.akeyEnv, 'empty: the same as the base server’s', keyTip);
+  const rows = m === 'toggle' ? f('wsJudgeUrl', PT('Server (started with --lora)', 'url'), J.url, 'http://spark.local:8080/v1') + f('wsJudgeModel', 'Model', J.model, 'qwen4-35b-a3b') + key
+    : m === 'two' ? f('wsJudgeUrl', PT('Base server', 'url'), J.url, 'http://spark.local:8080/v1') + f('wsJudgeModel', PT('Base model', 'model'), J.model, 'qwen4-35b-a3b') + key + f('wsJudgeAUrl', PT('Server with the adapter', 'adapter_url'), J.aurl, 'http://spark.local:8081/v1') + f('wsJudgeAModel', PT('Its model name', 'adapter_model'), J.amodel, 'qwen4-godot') + akey + kind
+      : m === 'base' ? f('wsJudgeUrl', PT('Server (stock model on it now)', 'url'), J.url, 'http://spark.local:8888/v1') + f('wsJudgeModel', 'Model', J.model, 'GLM-5.3-Flash') + key + kind
+        : f('wsJudgeUrl', PT('Server (your model on it now)', 'url'), J.url, 'http://spark.local:8888/v1') + f('wsJudgeModel', 'Model', J.model, 'GLM-5.3-Flash-godot') + key + kind + f('wsJudgeAgainst', PT('Saved stock answers', 'against_report'), J.against, 'latest, an id such as base-20261221T100000Z, or a path');
+  const why = {
+    toggle: PT('The adapter is switched off for the base answers and on for the adapter’s, on the same llama-server, then put back as it was.', 'POST /lora-adapters: scale 0, then 1, then restored.'),
+    two: PT('The base model on one server, the model with the adapter (or merged into it) on another.', 'two endpoints.'),
+    base: PT('For a model only one copy of fits in memory (GLM-5.3-Flash on one Spark). Step 1, now: the stock model answers alone, and its answers are saved. Step 2, later: serve your model and judge it against them.', 'save_base_report: score url/model alone → adapter-eval-base/1.'),
+    against: PT('Step 2: your model answers now, and is compared with the stock model’s saved answers. The questions, packs and Godot settings come from that saved report, so both sides are asked exactly the same (a run that would ask anything differently is refused).', 'against_report: url/model = your model; settings from the report.'),
+  }[m];
+  const usesPacks = m !== 'against';
+  const recUse = m === 'base' ? PT('the stock answers are saved beside it, and the run is added to its history', 'saved beside recipe.json') : m === 'against' ? PT('its saved stock answers are looked for first, and the report is saved beside it', 'base reports looked up here first') : PT('its record of the held-out questions decides what counts as unseen, and the report is saved beside it and added to its history', 'data/heldout.json decides held-out; report saved there');
+  const match = !rec && rs.find(wsSamePacks);
+  const recSel = W.extra.recipes ? `<span class="dim">${esc(W.extra.recipes)}</span>` : !L.recipes ? '<span class="dim"><span class="spin"></span> Reading your recipes…</span>'
+    : `<select id="wsJudgeRecipe"><option value="" ${rec ? '' : 'selected'}>${PT('None: use the packs’ tests as they are', 'none')}</option>${rs.map((r) => `<option value="${esc(r.slug)}" ${rec && rec.slug === r.slug ? 'selected' : ''}>${esc(r.name || r.slug)} (${esc(r.model || '?')}${r.route ? ` · ${esc(r.route)}` : ''})${wsSamePacks(r) ? PT(' · made from the ticked packs', ' · same packs') : ''}</option>`).join('')}</select>`;
+  const N = wsCount('judge', J.n);
+  return `<div class="ws-lwhere">${PT('Is the adapter worth keeping? Periscope asks the base model and the model with the adapter the same held-out questions (and, if you like, the Godot tasks) and keeps it only if it helps and breaks nothing else.', 'adapter_eval: packs’ held-out probes (closed/retrieval), controls, regression, godot_bench; compile_lora thresholds.')}</div>
+    <div class="ws-form" style="margin-top:8px"><div class="ws-row"><div class="seg small" id="wsJudgeMode">${WS_JUDGE_MODES.map(([k, plain, tech]) => `<button data-ws="judgeMode" data-mode="${k}" class="${m === k ? 'on' : ''}">${esc(PT(plain, tech))}</button>`).join('')}</div></div>
+      <div class="ws-rules">${why}</div>
+      <div class="grid">${rows}
+        ${usesPacks ? `<span class="muted">Packs</span><span>${packs.length ? packs.map((k) => `<span class="badge">${esc(wsPackName(k))}</span>`).join(' ') : `<span class="dim">${PT('Tick the packs it was trained on in step 2.', 'No packs ticked.')}</span>`}</span>` : ''}
+        <span class="muted">${PT('Recipe', 'recipe_dir')}</span><span class="ws-row">${recSel}</span>
+      </div>
+      <div class="dim ws-note" id="wsJudgeRecipeNote">${rec ? `${esc(rec.name || rec.slug)}: ${recUse}.` : match ? PT(`“${esc(match.name || match.slug)}” was made from the ticked packs: choose it above to use its record of the held-out questions. Until you do, no recipe is used.`, `suggested: ${esc(match.slug)} (same packs); none sent`) : PT('No recipe: the packs’ current tests are used as they are, and the report goes to Periscope’s own folder.', 'no recipe_dir')}</div>
+      ${usesPacks ? `<div class="ws-row"><label class="muted"><input type="checkbox" id="wsJudgeGodot" ${J.godot ? 'checked' : ''}> ${PT('Godot tasks too', 'godot')}</label><label class="muted">${PT('tries per Godot task', 'godot n')} <input class="inp ws-num" id="wsJudgeN" type="number" min="${WS_COUNTS.judge[1]}" max="${WS_COUNTS.judge[2]}" step="1" value="${esc(J.n)}" placeholder="${WS_COUNTS.judge[0]}" ${J.godot ? '' : 'disabled'}></label><span class="dim" id="wsJudgeCount">${J.godot && N.why ? `<span class="ws-bad">${esc(N.why)}</span>` : ''}</span></div>` : ''}
+      <div id="wsJudgePriv">${wsHostedHtml(wsJudgeHosted(), 'their test questions and facts', 'wsJudgeAllow', J.allowFor)}</div>
+      <div class="ws-row"><button class="btn primary" data-ws="runJudge" data-wsjob="judge" data-busy="${m === 'base' ? 'Asking' : 'Judging'}" ${busy || (usesPacks && !packs.length) ? 'disabled' : ''}>${busy ? `<span class="spin"></span> ${m === 'base' ? 'Asking…' : 'Judging…'}` : m === 'base' ? PT('Save the stock model’s answers', 'save base report') : 'Judge the adapter'}</button></div>
+    </div>
+    ${J.result ? (J.result.error ? `<div class="ws-result failed"><div class="ws-err">${esc(J.result.error)}</div></div>` : `<div class="ws-result">${J.result.format === 'adapter-eval-base/1' || J.result.mode === 'base_report' ? wsBaseReportHtml(J.result) : wsJudgeResultHtml(J.result)}</div>`) : ''}`;
+}
+function wsLoraHtml() {
+  const W = S.ws, L = W.lora, lm = wsLoraModel();
+  if (!L.open && !lm) return '';
+  if (!L._loaded && !L._loading) wsLoraLoad();
+  if (L.tab === 'cloud' && L.job && !L._pollT) setTimeout(wsCjobPoll);   // the selected job's status, while it runs
+  const tabs = [['recipe', 'Recipe', 'lora recipe'], ['cloud', 'Train in the cloud', 'lora cloud'], ['judge', 'Judge an adapter', 'lora eval']];
+  return `<div class="panel-h"><span>${PT('Private LoRA', 'LoRA path')}</span><span class="r"><span class="seg small" id="wsLoraTabs">${tabs.map(([k, plain, tech]) => `<button data-ws="loraTab" data-tab="${k}" class="${L.tab === k ? 'on' : ''}">${esc(PT(plain, tech))}</button>`).join('')}</span>${!lm ? ' <button class="ibtn" data-ws="loraClose" title="Close">✕</button>' : ''}</span></div><div class="pb">
+    ${L.tab === 'cloud' ? wsCloudTabHtml() : L.tab === 'judge' ? wsJudgeTabHtml() : wsRecipeTabHtml()}
+    <div class="dim ws-note ws-honest">${WS_HONEST}</div></div>`;
+}
+
+/* ---- the credentials dialog: a masked field per credential, POST /lora/cloud/login, the value never shown again */
+function wsLoginClose() { const m = document.getElementById('wsModal'); if (m) { m.querySelectorAll('input').forEach((i) => { i.value = ''; }); m.remove(); } S.ws.lora.login = null; }
+function wsLoginOpen(name) {
+  const L = S.ws.lora, p = (L.providers || []).find((x) => x.name === name); if (!p) return;
+  const keys = p.key_env || [], src = p.sources || {}, inFile = keys.filter((k) => src[k] === 'file'), inEnv = keys.filter((k) => src[k] === 'env');
+  wsLoginClose(); L.login = name;
+  const m = document.createElement('div'); m.id = 'wsModal';
+  m.innerHTML = `<div class="ws-modal-bg"><div class="ws-modal" role="dialog" aria-modal="true" aria-labelledby="wsLoginH">
+    <h3 id="wsLoginH">Your ${esc(p.title || name)} ${keys.length === 1 ? 'key' : 'keys'}</h3>
+    <p class="muted">Saved on this computer in Periscope’s credentials file, readable only by your account. Periscope sends ${keys.length === 1 ? 'it' : 'them'} to ${esc(p.title || name)} and nowhere else, never shows ${keys.length === 1 ? 'it' : 'them'} again, and keeps ${keys.length === 1 ? 'it' : 'them'} out of logs, plans and job records.</p>
+    ${inEnv.length ? `<p class="ws-rules">${inEnv.map((k) => `<span class="mono">${esc(k)}</span>`).join(', ')} ${inEnv.length === 1 ? 'is' : 'are'} set in your environment, which wins over a saved key.</p>` : ''}
+    ${keys.map((k) => `<label class="ws-login-row"><span class="mono">${esc(k)}</span><input class="inp mono" type="password" autocomplete="off" spellcheck="false" data-key="${esc(k)}" placeholder="${src[k] === 'file' ? 'saved: type a new one to replace it' : 'paste it here'}"></label>`).join('')}
+    <div class="ws-login-msg"></div>
+    <div class="ws-row"><button class="btn primary" data-login="save">Save</button>${inFile.length ? '<button class="btn danger" data-login="remove">Remove the saved key</button>' : ''}<button class="btn" data-login="cancel">Cancel</button></div>
+  </div></div>`;
+  document.body.appendChild(m);
+  const first = m.querySelector('input'); if (first) first.focus();
+  const send = async (values, what) => {
+    const msg = m.querySelector('.ws-login-msg'); msg.textContent = '';
+    m.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+    try {
+      const r = await wsApi('/lora/cloud/login', { provider: name, values });
+      wsLoginClose();
+      const saved = (r && r.saved) || [], removed = (r && r.removed) || [];
+      toast(what === 'remove' ? `Removed the saved ${removed.join(', ') || 'key'} for ${p.title || name}` : `Saved ${saved.join(', ') || 'the key'} for ${p.title || name}${r && r.path ? ` in ${wsTail(r.path)}` : ''}`);
+      await wsFetchExtra('providers'); wsPart('lora');
+    } catch (e) {
+      msg.textContent = e.message;
+      m.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+    }
+  };
+  m.onclick = (e) => {
+    if (e.target.classList.contains('ws-modal-bg')) return wsLoginClose();
+    const b = e.target.closest('[data-login]'); if (!b || b.disabled) return;
+    if (b.dataset.login === 'cancel') return wsLoginClose();
+    if (b.dataset.login === 'remove') return send(Object.fromEntries(inFile.map((k) => [k, ''])), 'remove');
+    const values = {};
+    m.querySelectorAll('input[data-key]').forEach((i) => { if (i.value.trim()) values[i.dataset.key] = i.value; });
+    if (!Object.keys(values).length) { m.querySelector('.ws-login-msg').textContent = 'Paste the key first.'; return; }
+    send(values, 'save');
+  };
+  m.onkeydown = (e) => { if (e.key === 'Escape') wsLoginClose(); else if (e.key === 'Enter' && e.target.matches('input[data-key]')) m.querySelector('[data-login="save"]').click(); };
+}
+
+/* ---- cloud job status: polled every 5 s while the selected job is queued or running and the Cloud tab is open */
+function wsStatusOf(r) {
+  const st = r && typeof r.status === 'object' && r.status ? r.status : {}, rec = (r && r.job) || {};
+  return { state: st.state || rec.state || (r && r.state) || null, progress: typeof st.progress === 'number' ? st.progress : null, message: st.message || '', error: (r && r.status_error) || null, at: Date.now() };
+}
+const WS_LOG_LINES = 200;
+async function wsCjobStatus(id, quiet) {
+  const L = S.ws.lora;
+  try {
+    const r = await wsApi(`/lora/cloud/jobs/${wsEnc(id)}${L.logsOpen ? `?logs=${WS_LOG_LINES}` : ''}`);
+    L.jst[id] = wsStatusOf(r);
+    if (L.logsOpen) L.logs[id] = typeof r.logs === 'string' ? r.logs : r.logs_error ? `(Couldn’t read the logs: ${r.logs_error})` : '';
+  } catch (e) { L.jst[id] = { ...(L.jst[id] || {}), error: e.message, at: Date.now() }; if (!quiet) toast(e.message, true); }
+  wsCjobsPart();
+}
+function wsCjobPoll() {
+  const L = S.ws.lora;
+  if (L._pollT || !L.job) return;   // one timer at a time
+  L._pollT = setTimeout(async () => {
+    L._pollT = null;
+    const st = L.jst[L.job] || {}, j = (L.jobs || []).find((x) => wsCjobId(x) === L.job);
+    const live = !st.state || ['queued', 'running', 'uploading', 'submitted'].includes(st.state);
+    // stops when the job is finished, failed to answer, or the Cloud tab isn't on screen; showing the tab starts it again
+    if (!(S.view === 'workshop' && L.tab === 'cloud' && $('#ws-lora .pb') && j && !j.foreign && live && !st.error)) return;
+    await wsCjobStatus(L.job, true);
+    wsCjobPoll();
+  }, 5000);
+}
+
+const WS_HTML = { model: wsModelHtml, packs: wsPacksHtml, plan: wsPlanHtml, lora: wsLoraHtml, build: wsBuildHtml, variants: wsVariantsHtml, bench: wsBenchHtml };
+
+function wsAsideHtml() {
+  return `<div class="in-sec"><h4>${PT('How a variant is made', 'Pipeline')}</h4><div class="plainsum">${PT(
+    'Your model file is the starting point and is never changed. Packs hold what it should learn: facts (each with the passage it came from), good answers, and test questions it never trains on. Periscope tests the model before and after, keeps a trained copy only if it scores better, and saves the recipe so you can rebuild it on a newer model file.',
+    'base GGUF (read-only) + packs (facts with spans, behaviours, held-out probes) → plan → compile (LoRA → merge → GGUF) or retrieval recipe → scorecard (closed / retrieval / compiled / compiled+retrieval) → verdict → recipe saved for rebuilds.')}</div></div>
+    <div class="in-sec"><h4>${PT('Trained, or looked up?', 'compile vs retrieval')}</h4><div class="muted">${PT(
+      'Periscope trains the models it can open: Qwen 3.5, Gemma 3 and Granite MoE. The knowledge becomes a small change to the weights, merged into a new .gguf. Models it can’t train here (Qwen4 35B-A3B; GLM-5.3-Flash, about 352 GB at 8-bit, far too big for one machine) become lookup variants: the matching facts from your packs are put in front of the model with each question. For those two there is also a private LoRA: Periscope writes the recipe, you train it (Qwen4 on your DGX Spark, on the GGUF you serve; a 16-bit Qwen4 LoRA and GLM on rented GPUs), then judge whether to keep it.',
+      'compile archs: qwen35, gemma3, granitemoe. qwen4exp: retrieval, or a LoRA recipe: gguf on the Spark (Unsloth on the served GGUF → llama-server --lora), lora16 / merge on a rented H200 or 2x H100 (~130 GB). glm5-next (GLM-5.3-Flash, ~352 GB at 8-bit): retrieval, or a cloud LoRA → lora merge → EXL3 on one Spark.')}</div></div>
+    <div class="in-sec"><h4>${PT('Training in the cloud', 'cloud_train')}</h4><div class="muted">${PT(
+      'Nothing is uploaded until you have seen exactly which files would go, where, and how long they stay, and ticked the box naming that provider. Text from books you own needs a second, separate tick. Your keys are saved on this computer only (readable by your account alone), sent only to that provider and never shown again. “Forget” deletes the uploads there where the provider allows it.',
+      'Consent bound to provider + files (sha256) + options + endpoint; private_data_ok for book text; manifest/heldout kept home; credentials.json 0600, scrubbed from every record; forget_job.')}</div></div>
+    <div class="in-sec"><h4>${PT('Is it any good at Godot?', 'Godot bench')}</h4><div class="muted">${PT(
+      'The Godot benchmark asks any model on any OpenAI-style server to write scripts for the Godot tasks, on its own and with help, and Godot judges every one. Run it before and after a variant or a LoRA, then compare the two reports.',
+      'godot_bench.run: tasks × {closed, rules, retrieval, rules+retrieval} × n; compare(a, b) per task and condition.')}</div></div>
+    <div class="in-sec"><h4>${PT('Your books stay private', 'Privacy')}</h4><div class="muted">${PT(
+      'Book pages go to your reader model. Point it at a model on this computer or your own network and nothing leaves your machines; a hosted reader needs your explicit OK. DRM-protected ebooks are refused (Periscope never removes DRM), and packs made from your own copies are marked “personal copy” and won’t export or share unless you force it.',
+      'Reader defaults to a local/LAN teacher; hosted needs allow_hosted. Encrypted EPUBs refused. licence=personal-copy packs refuse export without force.')}</div></div>
+    <div class="in-sec"><h4>${PT('Prefer a terminal?', 'CLI')}</h4><div class="muted">${PT('Every plan step shows its command, with a Copy button. The same work runs from Python in Periscope’s engine folder:', 'Same operations:')} <code>python -m periscope.packs …</code></div></div>`;
+}
+
+/* ---- actions */
+async function wsPickPaths(native, promptText) {
+  if (wsNative(native)) { const r = await window.periscope[native](); return r == null ? null : [].concat(r).filter(Boolean); }
+  const r = prompt(promptText); return r ? r.split(/[;\n]/).map((x) => x.trim()).filter(Boolean) : null;
+}
+async function wsFetchCard(B) {
+  const r = B.result || {};
+  if (r.scorecard && typeof r.scorecard === 'object') { B.scorecard = r.scorecard; return; }
+  if (!r.scorecard_id) return;
+  const rp = (r.recipe && r.recipe.packs) || [];
+  const keys = [...new Set([...rp.map((p) => (typeof p === 'string' ? p : p.key || p.slug || p.id)), ...S.ws.picked].filter(Boolean))];
+  for (const k of keys) {
+    try { B.scorecard = await wsApi(`/packs/${wsEnc(k)}/scorecards/${wsEnc(r.scorecard_id)}`); B.cardErr = null; return; }
+    catch (e) { B.cardErr = e.message; }
+  }
+}
+function wsAfterBuild(name) {
+  return async (j) => {
+    const B = { result: j.result || {}, at: Date.now(), name };
+    await wsFetchCard(B);
+    S.ws.build = B;
+    await wsReload('variants', 'packs');
+  };
+}
+// A pack made for a book that was then refused (DRM, a hosted reader…) is removed again while it is still empty, so a
+// refusal leaves your packs as they were. If the engine can't delete it, it is kept and used for the next book.
+async function wsDropNewPack(made) {
+  const W = S.ws, B = W.book, sum = (x) => Object.values(x && typeof x === 'object' ? x : {}).reduce((a, v) => a + (+v || 0), 0);
+  try {
+    const d = await wsApi(`/packs/${wsEnc(made.key)}`);
+    if (sum(d.facts) || sum(d.behaviours) || d.sources || d.probes) { B.target = made.key; return `The new pack “${made.name}” already holds what was read before the error, so it was kept.`; }
+    await wsApi(`/packs/${wsEnc(made.key)}/delete`, {});
+    B.target = '__new'; B.newName = made.name;
+    return `The empty pack “${made.name}” made for it was removed again.`;
+  } catch (e) {
+    B.target = made.key;
+    return `The pack “${made.name}” made for it is still there, empty (${e.message}). The next book you add goes into it.`;
+  } finally {
+    await wsFetch('packs');
+  }
+}
+// A book import that failed: the message stays in step 2 (a DRM refusal says so in full). If the engine refused a
+// reader as hosted that this screen took for local, the checkbox appears for the host it named, for this target.
+async function wsBookFailed(e, label, made) {
+  const W = S.ws, B = W.book, msg = e.message;
+  B.consentFor = null; B.refused = null;
+  const note = made ? await wsDropNewPack(made) : '';
+  const m = /Refusing to send book pages to the (?:reader|teacher) at (.+?): /.exec(msg);
+  if (m || /allow_hosted|\bhosted\b/i.test(msg)) B.refused = { sig: wsBookPrivacy(wsBookTarget()).sig, host: m ? m[1] : '', text: msg };
+  W.last = { title: `${label} failed`, error: msg, note };
+  return true;
+}
+// Scroll the checked script to a line and flash it (the view opens if it was folded).
+function wsShowLine(n) {
+  const row = document.getElementById('wsL' + n); if (!row) return;
+  const d = row.closest('details'); if (d) d.open = true;
+  row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  row.classList.remove('flash'); void row.offsetWidth; row.classList.add('flash');
+}
+/* ---- the newer actions (Godot knowledge, script check, benchmark, LoRA), one handler each */
+// Tick the pack a seeding job made or filled: the one its result names, else the first whose name matches `re`.
+function wsTickResultPack(r, re) {
+  const W = S.ws; r = r || {};
+  const k = r.slug || r.key || (r.pack && (r.pack.slug || r.pack.id || r.pack.key)) || r.id;
+  const hit = (W.packs || []).find((p) => (k && (wsKey(p) === k || p.id === k))) || (re && (W.packs || []).find((p) => re.test(p.name || '')));
+  if (hit) { W.picked.add(wsKey(hit)); wsSavePick(); wsSchedulePlan(); }
+}
+const wsNoGodot = () => !!(S.ws.godot && S.ws.godot.available === false);
+const wsNeedGodot = () => { if (!wsNoGodot()) return false; toast('Godot isn’t installed yet: click “Install Godot 4.8” first', true); return true; };
+// A route that may answer with a job (followed like any other) or, from a quicker engine, with the result itself.
+const wsIsJob = (r) => r && typeof r === 'object' && r.id != null && ('done' in r || 'progress' in r) && !('job_id' in r);
+async function wsMaybeJob(start, label, kind, onResult, onFail) {
+  const W = S.ws;
+  W.running[kind] = 'starting'; wsRefresh();
+  let r;
+  try { r = await start; } catch (e) { delete W.running[kind]; toast(e.message, true); let shown = false; try { shown = onFail ? await onFail(e) : false; } catch (_) { /* shown below */ } if (!shown) W.last = { title: `${label} failed`, error: e.message }; wsRefresh(); return; }
+  delete W.running[kind];
+  if (wsIsJob(r)) return wsJob(Promise.resolve(r), label, kind, (j) => onResult(j.result), onFail);
+  try { await onResult(r); } finally { wsRefresh(); }
+}
+async function wsLoadChecklist() {
+  const M = S.ws.more;
+  M.checklistBusy = true; M.checklistErr = null; wsPart('packs');
+  try {
+    const r = await wsApi('/packs/game-feel/checklist' + (M.topic ? `?topic=${wsEnc(M.topic)}` : ''));
+    M.checklist = String(r.text || '');
+    if (Array.isArray(r.topics) && r.topics.length) M.topics = r.topics.filter((t) => t && t.id).map((t) => [String(t.id), String(t.title || t.id)]);
+  } catch (e) { M.checklist = null; M.checklistErr = e.message; }
+  M.checklistBusy = false; wsPart('packs');
+}
+// A script picked with "Open a .gd file…": read here, in the window (no upload); a file this big isn't a script.
+const WS_GD_MAX = 1024 * 1024;
+async function wsReadGd(input) {
+  const f = input.files && input.files[0]; if (!f) return;
+  const C = S.ws.check;
+  if (f.size > WS_GD_MAX) { toast(`${f.name} is ${wsSize(f.size)}: that is far bigger than a script. Paste the part to check instead.`, true); input.value = ''; return; }
+  try { C.code = await f.text(); C.file = f.name; } catch (e) { toast(`Couldn’t read ${f.name}: ${e.message}`, true); }
+  input.value = '';
+  wsPart('packs');
+}
+// the judge's servers are remembered like the benchmark's: the key variables' NAMES, never a key
+function wsJudgeSave() { const J = S.ws.lora.judge; localStorage.setItem('periscope.ws.judge', JSON.stringify({ url: J.url.trim(), model: J.model.trim(), aurl: J.aurl.trim(), amodel: J.amodel.trim(), kind: J.kind, keyEnv: J.keyEnv.trim(), akeyEnv: J.akeyEnv.trim() })); }
+async function wsCloudSubmitted(rec) {
+  const L = S.ws.lora, P = L.plan || {};
+  const title = ((P.consent || {}).provider_title) || P.provider || (rec && rec.provider) || 'the provider';
+  L.plan = null; L.planFor = ''; L.okUploads = false; L.okBooks = false;
+  await wsFetchExtra('cjobs');
+  const js = L.jobs || [], hit = rec && js.find((j) => (rec.job_id && j.job_id === rec.job_id && j.provider === rec.provider) || (rec.record && j.record === rec.record));
+  L.job = hit ? wsCjobId(hit) : rec ? wsCjobId(rec) : L.job;
+  toast(`Training started at ${title}${rec && rec.job_id ? ` (job ${rec.job_id})` : ''}`);
+  wsPart('lora');
+  if (L.job) { await wsCjobStatus(L.job, true); wsCjobPoll(); }
+}
+const WS_ACTIONS = {
+  /* More Godot knowledge */
+  seedManual() {
+    const W = S.ws; if (wsBusy('manual')) return;
+    return wsJob(wsApi('/packs/seed/godot-manual', { version: '4.8-stable' }), 'Adding Godot best practices', 'manual', async (j) => {
+      W.last = { title: 'Godot best practices (official manual)', result: j.result };
+      await wsFetch('packs'); wsTickResultPack(j.result, /godot 4\.8 \(official docs\)/i);
+    });
+  },
+  seedDemos() {
+    const W = S.ws, M = W.more; if (wsBusy('demos') || wsNeedGodot()) return;
+    return wsJob(wsApi('/packs/seed/godot-demos', { version: '4.8-stable', demos: M.demos, refresh: !!M.refresh }), `Importing Godot’s demo projects (${M.demos === 'all' ? 'every demo' : 'curated'})`, 'demos', async (j) => {
+      W.last = { title: 'Godot 4.8 (official demos)', result: j.result };
+      await wsFetch('packs'); wsTickResultPack(j.result, /official demos/i);
+    });
+  },
+  seedFeel() {
+    const W = S.ws, M = W.more; if (wsBusy('feel')) return;
+    return wsJob(wsApi('/packs/seed/game-feel', { confirm: !!M.confirm, with_references: true }), 'Adding game-feel notes', 'feel', async (j) => {
+      W.last = { title: 'Game feel & 3Cs', result: j.result };
+      await wsFetch('packs'); wsTickResultPack(j.result, /game feel/i);
+    });
+  },
+  seedRefs() {
+    const W = S.ws, M = W.more, key = wsRefTarget(); if (wsBusy('refs')) return;
+    if (!key) { toast('Make a pack first (add the Godot docs, for example)', true); return; }
+    if (M.verify && wsNeedGodot()) return;
+    return wsJob(wsApi(`/packs/${wsEnc(key)}/godot/seed-references`, { verify: !!M.verify }), `Adding reference answers to ${wsPackName(key)}`, 'refs', async (j) => {
+      W.last = { title: `Reference answers: ${wsPackName(key)}`, result: j.result };
+      W.picked.add(key); wsSavePick(); await wsFetch('packs'); wsSchedulePlan();
+    });
+  },
+  async checklist() {
+    const M = S.ws.more; M.checklistOpen = !M.checklistOpen; wsPart('packs');
+    if (M.checklistOpen && M.checklist == null) await wsLoadChecklist();
+  },
+  lint() {
+    const W = S.ws, keys = [...W.picked];
+    if (!keys.length) { toast('Tick the packs to lint first', true); return; }
+    for (const k of keys.filter((x) => !wsBusy('lint:' + x))) wsJob(wsApi(`/packs/${wsEnc(k)}/lint`, { write: true }), `Linting ${wsPackName(k)}`, 'lint:' + k, async (j) => { W.last = { title: `Lint: ${wsPackName(k)}`, result: j.result }; await wsFetch('packs'); });
+  },
+  /* Check a script */
+  async checkScript() {
+    const W = S.ws, C = W.check, el = $('#wsCheckCode');
+    if (el) C.code = el.value;
+    const code = C.code;
+    if (C.busy) return;
+    if (!code.trim()) { toast('Paste a script or open a .gd file first', true); return; }
+    C.busy = true; C.for = code; C.forStrict = C.strict; C.godot = null; C.godotErr = null; C.lint = null; C.lintErr = null; wsPart('packs');
+    await Promise.all([
+      wsApi('/godot/lint', { code }).then((r) => { C.lint = r; }, (e) => { C.lintErr = e.message; }),
+      wsNoGodot() ? (C.godot = 'skipped')
+        : wsApi('/godot/check', { code, strict: C.strict, extends: 'auto', fragment: 'auto' }).then((r) => { C.godot = r; }, (e) => { C.godotErr = e.message; }),
+    ]);
+    C.busy = false; wsPart('packs');
+  },
+  /* Godot benchmark */
+  runBench() {
+    const W = S.ws, B = W.bench; if (wsBusy('bench')) return;
+    const url = B.url.trim(), model = B.model.trim(), keyEnv = B.keyEnv.trim(), N = wsCount('bench', B.n);
+    if (!url) { toast('Give the model’s server URL (it usually ends in /v1)', true); return; }
+    if (!B.conds.length) { toast('Tick at least one way to ask it', true); return; }
+    if (N.why) { toast(N.why, true); return; }
+    if (wsBadKeyEnv(keyEnv)) { toast(WS_KEY_ENV_WHY, true); return; }
+    if (!/^https?:\/\//i.test(url)) { toast('The server URL starts with http:// or https://', true); return; }
+    if (B.conds.some((c) => c.includes('retrieval')) && !W.picked.size) { toast('The ways of asking with facts need packs: tick them in step 2, or untick those ways', true); return; }
+    // the same predicate that shows the box, so when this refuses the box is on screen to tick
+    const H = wsBenchHosted();
+    if (H.needs && B.allowFor !== H.sig) { toast(`Facts from books you own would go to ${H.hosts.join(', ') || 'a server outside your machines'}. Tick the box under the note to allow that, or use a model on your own machines.`, true); return; }
+    if (wsNeedGodot()) return;
+    localStorage.setItem('periscope.ws.bench', JSON.stringify({ url, model, kind: B.kind, keyEnv }));
+    const body = { target: { base_url: url, model, kind: B.kind, ...(keyEnv ? { api_key_env: keyEnv } : {}) }, n: N.n, conditions: [...B.conds], packs: [...W.picked], thinking: !!B.thinking };
+    if (B.category) body.category = B.category;   // the engine picks the category's tasks ("tasks" or "category", not both)
+    if (H.needs) body.allow_hosted = true;
+    B.allowFor = null;   // one agreement, one run
+    B.err = null;
+    return wsJob(wsApi('/godot/bench', body), `Godot benchmark: ${model || url}`, 'bench', async (j) => {
+      const r = j.result || {};
+      B.report = r; B.open = r.id || (r.saved ? wsFile(r.saved) : ''); B.cmp = null; B.refused = null;
+      await wsFetchExtra('reports');
+    }, (e) => {
+      // a refusal of a target this screen took for local (a Vision route Vision doesn't vouch for): the box comes up
+      B.err = e.message; const R = wsHostedRefusal(e.message); B.refused = R ? { ...R, sig: H.base } : null; return true;
+    });
+  },
+  async openReport(b) {
+    const B = S.ws.bench, n = b.dataset.name; if (wsBusy('open:' + n)) return;
+    S.ws.running['open:' + n] = 'starting'; wsPart('bench');
+    try { B.report = await wsApi(`/godot/bench/${wsEnc(n)}`); B.open = n; B.err = null; } catch (e) { toast(e.message, true); }
+    delete S.ws.running['open:' + n]; wsPart('bench');
+    const el = $('#ws-bench .ws-bench-rep'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  },
+  async compareReports() {
+    const B = S.ws.bench, a = ($('#wsCmpA') || {}).value, b = ($('#wsCmpB') || {}).value;
+    if (!a || !b) return;
+    if (a === b) { toast('Pick two different reports to compare', true); return; }
+    B.a = a; B.b = b; B.cmpBusy = true; wsPart('bench');
+    try { B.cmp = await wsApi(`/godot/bench/compare?a=${wsEnc(a)}&b=${wsEnc(b)}`); } catch (e) { toast(e.message, true); }
+    B.cmpBusy = false; wsPart('bench');
+  },
+  closeCmp() { S.ws.bench.cmp = null; wsPart('bench'); },
+  closeBenchErr() { S.ws.bench.err = null; wsPart('bench'); },
+  /* Private LoRA */
+  loraTab(b) {
+    const L = S.ws.lora; L.open = true; L.tab = b.dataset.tab || 'recipe';
+    wsPart('lora'); wsLoraLoad();
+    const el = $('#ws-lora'); if (el && !b.closest('#ws-lora')) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  },
+  loraClose() { S.ws.lora.open = false; wsPart('lora'); },
+  makeRecipe() {
+    const W = S.ws, L = W.lora, packs = [...W.picked]; if (wsBusy('recipe')) return;
+    if (!packs.length) { toast('Tick the packs it should learn in step 2', true); return; }
+    const gguf = wsLoraGguf(L.model === 'auto' ? wsLoraModel() : L.model);
+    const body = { model: L.model, packs, route: L.route, ...(gguf ? { base_gguf: gguf } : {}), ...(L.baseHf.trim() ? { base_hf: L.baseHf.trim() } : {}) };
+    L.made = null;
+    return wsMaybeJob(wsApi('/lora/recipe', body), 'Writing a LoRA recipe', 'recipe', async (r) => {
+      L.made = r || {}; const rec = L.made.recipe || L.made; if (rec.slug) L.recipe = rec.slug;
+      L.plan = null; await wsFetchExtra('recipes');
+    }, (e) => { L.made = { error: e.message }; return true; });
+  },
+  cloudLogin(b) { wsLoginOpen(b.dataset.prov); },
+  async cloudJobs() { await wsFetchExtra('cjobs'); wsCjobsPart(); },
+  async cloudPlan() {
+    const L = S.ws.lora, rec = wsLoraRecipe(); if (!rec || !L.provider || L.planBusy) return;
+    let options; try { options = wsCloudOptions(); } catch (e) { toast(e.message, true); return; }
+    const sig = wsPlanSig();
+    L.planBusy = true; L.planErr = null; L.plan = null; L.okUploads = false; L.okBooks = false; wsPart('lora');
+    try { const p = await wsApi('/lora/cloud/plan', { recipe: rec.path, provider: L.provider, options }); L.plan = p; L.planFor = sig; L.planOpts = options; L.planRecipe = rec.path; }
+    catch (e) { L.planErr = e.message; }
+    L.planBusy = false; wsPart('lora');
+  },
+  async cloudSubmit() {
+    const L = S.ws.lora, P = L.plan; if (!P || L.submitBusy) return;
+    const c = P.consent || {}, title = c.provider_title || P.provider;
+    // the same conditions that enable the button, checked again here
+    if (!P.supported) return;
+    if (L.planFor !== wsPlanSig()) { toast('The settings changed since this plan: plan again, then agree to what it shows', true); return; }
+    if (!L.okUploads) { toast(`Tick the box to allow the upload to ${title}`, true); return; }
+    if (c.private_data && !L.okBooks) { toast('This recipe holds text from books you own: tick the second box to allow that too', true); return; }
+    const consent = { ...c, uploads_ok: true, private_data_ok: !!(c.private_data && L.okBooks), given: new Date().toISOString() };
+    L.submitBusy = true; wsPart('lora');
+    let r;
+    try { r = await wsApi('/lora/cloud/submit', { recipe: L.planRecipe, provider: P.provider, options: L.planOpts || {}, consent }); }
+    catch (e) { L.submitBusy = false; L.okUploads = false; L.okBooks = false; L.planErr = `Nothing was started: ${e.message}`; toast(e.message, true); wsPart('lora'); return; }
+    L.submitBusy = false; L.okUploads = false; L.okBooks = false;   // one agreement, one submission
+    if (wsIsJob(r)) { L.plan = null; return wsJob(Promise.resolve(r), `Uploading to ${title}`, 'submit', (j) => wsCloudSubmitted(j.result), (e) => { L.planErr = `${title}: ${e.message}`; return true; }); }
+    return wsCloudSubmitted(r);
+  },
+  async pickJob(b) {
+    const L = S.ws.lora, id = b.dataset.id; if (L.job === id) return;
+    L.job = id; L.logsOpen = false; wsCjobsPart();
+    const j = (L.jobs || []).find((x) => wsCjobId(x) === id);
+    if (j && !j.foreign) { await wsCjobStatus(id, true); wsCjobPoll(); }
+  },
+  async jobStatus() { const L = S.ws.lora; if (!L.job) return; if (L.jst[L.job]) delete L.jst[L.job].error; await wsCjobStatus(L.job); wsCjobPoll(); },
+  async jobLogs() { const L = S.ws.lora; if (!L.job) return; L.logsOpen = !L.logsOpen; if (L.logsOpen) await wsCjobStatus(L.job); else wsCjobsPart(); },
+  jobFetch() {
+    const L = S.ws.lora, id = L.job; if (!id || wsBusy('fetch:' + id)) return;
+    return wsMaybeJob(wsApi(`/lora/cloud/jobs/${wsEnc(id)}/fetch`, {}), 'Bringing the adapter home', 'fetch:' + id, async (r) => { L.fetched[id] = r || {}; await wsFetchExtra('cjobs'); },
+      (e) => { L.fetched[id] = { error: e.message }; return true; });
+  },
+  async jobCancel() {
+    const L = S.ws.lora, id = L.job; if (!id || L.actBusy) return;
+    if (!confirm('Cancel this training job? What it has done so far is lost.')) return;
+    L.actBusy = 'Cancelling'; wsCjobsPart();
+    try { const r = await wsApi(`/lora/cloud/jobs/${wsEnc(id)}/cancel`, {}); toast(r && r.message ? r.message : 'Asked the provider to cancel the job'); } catch (e) { toast(e.message, true); }
+    L.actBusy = ''; await wsCjobStatus(id, true);
+  },
+  async jobForget() {
+    const L = S.ws.lora, id = L.job; if (!id || L.actBusy) return;
+    const j = (L.jobs || []).find((x) => wsCjobId(x) === id) || {}, prov = (L.providers || []).find((x) => x.name === j.provider) || {};
+    const opts = WS_FORGET[j.provider] || [];
+    const extra = opts.filter(([k]) => L.forgetOpts[k]).map(([, t]) => t), kept = opts.filter(([k]) => !L.forgetOpts[k]).map(([, t]) => t.replace(/^also /, ''));
+    if (!confirm(`Delete what this job left at ${prov.title || j.provider || 'the provider'} (the uploaded data${extra.length ? `, and ${extra.join(' and ')}` : ''}), where it allows that?${kept.length ? ` Kept there, as you left those boxes unticked: ${kept.join(' and ')}.` : ''} Whatever you already brought home stays on this computer.`)) return;
+    L.actBusy = 'Deleting it there'; wsCjobsPart();
+    // Every switch shown is sent with its value: an unticked box is false (keep it), never left to the provider's
+    // default (for hf-jobs, the delete_adapter the job was submitted with).
+    const sw = Object.fromEntries(opts.map(([k]) => [k, !!L.forgetOpts[k]]));
+    try { L.forgot[id] = await wsApi(`/lora/cloud/jobs/${wsEnc(id)}/forget`, sw); } catch (e) { L.forgot[id] = { error: e.message }; }
+    L.actBusy = ''; await wsFetchExtra('cjobs'); wsCjobsPart();
+  },
+  judgeMode(b) { S.ws.lora.judge.mode = b.dataset.mode; wsPart('lora'); },
+  runJudge() {
+    const W = S.ws, L = W.lora, J = L.judge, packs = [...W.picked], rec = wsJudgeRecipe(), m = J.mode; if (wsBusy('judge')) return;
+    const url = J.url.trim(), model = J.model.trim(), aurl = J.aurl.trim(), amodel = J.amodel.trim(), against = J.against.trim() || 'latest';
+    const keyEnv = J.keyEnv.trim(), akeyEnv = m === 'two' ? J.akeyEnv.trim() : '', N = wsCount('judge', J.n);
+    if (m !== 'against' && !packs.length) { toast('Tick the packs the adapter was trained on in step 2', true); return; }
+    if (!url) { toast(m === 'toggle' ? 'Give the llama-server’s URL (it was started with --lora)' : 'Give the server’s URL (it usually ends in /v1)', true); return; }
+    if (wsBadKeyEnv(keyEnv) || wsBadKeyEnv(akeyEnv)) { toast(WS_KEY_ENV_WHY, true); return; }
+    if (m !== 'against' && J.godot && N.why) { toast(N.why, true); return; }
+    const body = { url, model, ...(keyEnv ? { api_key_env: keyEnv } : {}) };
+    if (m !== 'against') Object.assign(body, { packs, godot: !!J.godot, ...(J.godot ? { n: N.n } : {}) });
+    if (m === 'toggle') Object.assign(body, { kind: 'llama-server', toggle_lora: true });
+    else if (m === 'two') { if (!aurl) { toast('Give the server with the adapter too', true); return; } Object.assign(body, { kind: J.kind, adapter_url: aurl, adapter_model: amodel || model, ...(akeyEnv ? { adapter_api_key_env: akeyEnv } : {}) }); }
+    else if (m === 'base') Object.assign(body, { kind: J.kind, save_base_report: true });
+    else Object.assign(body, { kind: J.kind, against_report: against });
+    if (rec) body.recipe_dir = rec.path;   // only a recipe chosen in this tab
+    if (m !== 'against' && J.godot && wsNoGodot()) { toast('Godot isn’t installed: untick “Godot tasks too”, or install Godot 4.8 first', true); return; }
+    // the same predicate that shows the box, so when this refuses the box is on screen to tick
+    const H = wsJudgeHosted();
+    if (H.needs && J.allowFor !== H.sig) { toast(`Test questions from books you own would go to ${H.hosts.join(', ') || 'a server outside your machines'}. Tick the box under the note to allow that, or use models on your own machines.`, true); return; }
+    if (H.needs) body.allow_hosted = true;
+    J.allowFor = null;   // one agreement, one run
+    wsJudgeSave(); J.result = null;
+    return wsJob(wsApi('/lora/eval', body), m === 'base' ? 'Saving the stock model’s answers' : 'Judging the adapter', 'judge', async (j) => {
+      J.result = j.result || {}; J.refused = null;
+      if (m === 'base' && J.result.id) J.against = J.result.id;   // step 2 picks up the report just saved
+      if (rec) await wsFetchExtra('recipes');
+    }, (e) => {
+      // a refusal of a server this screen took for local (a Vision route Vision doesn't vouch for): the box comes up
+      J.result = { error: e.message }; const R = wsHostedRefusal(e.message); J.refused = R ? { ...R, sig: H.base } : null; return true;
+    });
+  },
+};
+async function wsAction(a, b) {
+  const W = S.ws;
+  if (Object.prototype.hasOwnProperty.call(WS_ACTIONS, a)) return WS_ACTIONS[a](b);
+  if (a === 'refresh') { W.loaded = false; return wsLoad(); }
+  if (a === 'pickModel') {
+    if (W.picking) return;   // one file dialog at a time
+    W.picking = true;
+    try { const p = await window.periscope.pickModelFile(); if (p) wsSetModel(p); } finally { W.picking = false; }
+    return;
+  }
+  if (a === 'usePath') { const p = ($('#wsPath') || {}).value || W.pathIn; if (!String(p).trim()) { toast('Type the full path to a .gguf file', true); return; } return wsSetModel(p); }
+  if (a === 'useOpen') { const m = (W.models || []).find((x) => x.loaded); if (m) wsSetModel(m.path, m.name); return; }
+  if (a === 'replan') return wsPlan();
+  if (a === 'copyAll') {
+    const steps = (W.plan && W.plan.steps) || [];
+    const txt = steps.filter((s) => s.command).map((s) => `# ${s.what || s.id}${s.why ? ` (${s.why})` : ''}\n${s.command}`).join('\n\n');
+    if (!txt) { toast('This plan has no commands to copy'); return; }
+    return copyText(txt);
+  }
+  if (a === 'explain') {
+    if (!W.plan || W.explainBusy) return;
+    // the answer is shown only if it is still about the plan on screen (wsPlan and wsSetModel clear explainTok)
+    const tok = {}; W.explainTok = tok; W.explainBusy = true; wsPart('plan');
+    let text = null, err = null;
+    try { const r = await wsApi('/variants/explain', { plan: W.plan }); text = String((r && r.text) || ''); } catch (e) { err = e; }
+    if (W.explainTok !== tok) return;
+    W.explainTok = null; W.explainBusy = false;
+    if (err) toast(`Explain: ${err.message}`, true); else W.explain = text;
+    wsPart('plan'); return;
+  }
+  if (a === 'seed') {
+    if (wsBusy('seed')) return;
+    return wsJob(wsApi('/packs/seed/godot-docs', { version: '4.8-stable' }), 'Adding Godot 4.8 docs', 'seed', async (j) => {
+      W.last = { title: 'Godot 4.8 (official docs)', result: j.result };
+      await wsFetch('packs');
+      wsTickResultPack(j.result, /godot 4\.8/i);
+    });
+  }
+  if (a === 'bookForm' || a === 'teachForm' || a === 'moreForm' || a === 'checkForm') { W.form = W.form === a.replace('Form', '') ? null : a.replace('Form', ''); W.book.consentFor = null; return wsPart('packs'); }
+  if (a === 'closeForm') { W.form = null; W.book.consentFor = null; return wsPart('packs'); }
+  if (a === 'clearLast') { W.last = null; return wsPart('packs'); }
+  if (a === 'installGodot') return wsBusy('godot') ? undefined : wsJob(wsApi('/godot/install', {}), 'Installing Godot 4.8', 'godot', async (j) => { W.last = { title: 'Godot installed', result: j.result }; await wsFetch('godot'); });
+  if (a === 'verify') {
+    const keys = [...W.picked];
+    if (!keys.length) { toast('Tick the packs to check first', true); return; }
+    if (keys.every((k) => wsBusy('verify:' + k))) return;
+    if (W.godot && W.godot.available === false) { toast('Godot isn’t installed yet: click “Install Godot 4.8” first', true); return; }
+    for (const k of keys.filter((x) => !wsBusy('verify:' + x))) wsJob(wsApi(`/packs/${wsEnc(k)}/godot/verify`, {}), `Checking ${wsPackName(k)} with Godot`, 'verify:' + k, async (j) => { W.last = { title: `Godot check: ${wsPackName(k)}`, result: j.result }; await wsFetch('packs'); });
+    return;
+  }
+  if (a === 'runLoop') {
+    if (wsBusy('loop')) return;
+    const T = W.teach, t = W.teacher || {}, tasks = W.tasks || [], key = wsTeachTarget();
+    const task = T.task || (tasks[0] && tasks[0].id), gen = { base_url: (T.base_url || t.base_url || '').trim(), model: (T.model || t.model || '').trim() };
+    if (!key) { toast('Choose the pack the answers go into', true); return; }
+    if (!task) { toast('Pick a task', true); return; }
+    if (!gen.base_url || !gen.model) { toast('Name the writer: its server URL and model', true); return; }
+    const N = wsCount('loop', T.n); if (N.why) { toast(N.why, true); return; }
+    if (W.godot && W.godot.available === false) { toast('Godot isn’t installed yet: click “Install Godot 4.8” first', true); return; }
+    const title = (tasks.find((x) => x.id === task) || {}).title || task;
+    return wsJob(wsApi(`/packs/${wsEnc(key)}/godot/loop`, { task, n: N.n, generator: gen }), `Teaching: ${title}`, 'loop', async (j) => {
+      W.last = { title: `${title}: Godot-checked answers`, result: j.result };
+      W.picked.add(key); wsSavePick(); await wsFetch('packs'); wsSchedulePlan();
+    });
+  }
+  if (a === 'importBooks') {
+    if (wsBusy('book')) return;
+    const B = W.book, newName = B.newName.trim();
+    let key = wsBookTarget();
+    if (key === '__new' && !newName) { toast('Name the new pack first', true); return; }
+    // the same predicate that shows the checkbox, so when this refuses the box is on screen to tick
+    const P0 = wsBookPrivacy(key);
+    if (P0.needs && B.consentFor !== P0.sig) { toast(`These pages would go to ${P0.hosts.join(', ') || 'a hosted service'}. Tick the box under the note to allow that, or point the reader at a model on your own machines.`, true); return; }
+    W.running.book = 'starting'; wsPart('packs');   // from here on a second click finds the button disabled
+    let started = false, made = null;
+    try {
+      const paths = wsNative('pickBooks') ? await wsPickPaths('pickBooks') : B.paths.split(/\n/).map((x) => x.trim()).filter(Boolean);
+      if (!paths || !paths.length) { if (!wsNative('pickBooks')) toast('Type at least one file path', true); return; }
+      if (key === '__new') {
+        const p = await wsApi('/packs', { name: newName, description: 'Built from books I own' });
+        made = { key: wsKey(p), name: p.name || newName };
+        key = made.key; B.target = key; B.newName = ''; await wsFetch('packs');
+      }
+      // the consent covers the servers it was given for: if the reader changed meanwhile, ask again
+      const extra = wsBookPrivacy(key).hosts.filter((h) => !P0.hosts.includes(h));
+      if (extra.length) {
+        const note = made ? await wsDropNewPack(made) : '';
+        W.last = { title: 'Book not read', error: `The reader changed while you chose the files: the pages would now go to ${extra.join(', ')}. Check the note and try again.`, note };
+        return;
+      }
+      const allow = P0.needs && B.consentFor === P0.sig;
+      B.consentFor = null;   // one consent, one import
+      const label = `Reading ${paths.length} book file${paths.length === 1 ? '' : 's'}`;
+      started = true;
+      wsJob(wsApi(`/packs/${wsEnc(key)}/import/book`, { paths, allow_hosted: allow }), label, 'book', async (j) => {
+        W.last = { title: `Read into ${wsPackName(key)}`, result: j.result };
+        W.form = null; B.paths = ''; B.refused = null;
+        W.picked.add(key); wsSavePick(); await wsFetch('packs'); wsSchedulePlan();
+      }, (e) => wsBookFailed(e, label, made));
+    } catch (e) {
+      const note = made ? await wsDropNewPack(made) : '';
+      W.last = { title: 'Couldn’t add the book', error: e.message, note }; toast(e.message, true);
+    } finally {
+      if (!started) { delete W.running.book; wsPart('packs'); }
+    }
+    return;
+  }
+  if (a === 'build') {
+    if (!W.model || !W.picked.size || wsBusy('build')) return;
+    const name = (($('#wsName') || {}).value || '').trim() || wsName();
+    return wsJob(wsApi('/variants/build', { name, model_path: W.model.path, packs: [...W.picked], register: !!W.register, force: !!W.force }), `Building ${name}`, 'build', wsAfterBuild(name),
+      (e) => { W.build = { error: e.message, name, at: Date.now() }; return true; });
+  }
+  if (a === 'loadVariant' || a === 'rebuild') {
+    const slug = b.dataset.slug, v = (W.variants || []).find((x) => (x.slug || x.id || x.name) === slug) || {};
+    if (a === 'loadVariant') {
+      const m = v.model || {}, path = (typeof m === 'object' && m.path) || v.model_path;
+      const keys = (v.packs || []).map((p) => (typeof p === 'string' ? p : p.key || p.slug || p.id)).filter(Boolean);
+      if (keys.length) { W.picked = new Set(keys); wsSavePick(); }
+      if (v.name) { W.name = v.name; W.nameTouched = true; }
+      if (path) wsSetModel(path, typeof m === 'object' ? m.name : m); else { wsRefresh(); wsSchedulePlan(); }
+      toast(`Loaded “${v.name || slug}” into the steps above`); return;
+    }
+    const kind = 'rebuild:' + slug, name = v.name || slug;
+    if (wsBusy(kind)) return;
+    W.running[kind] = 'starting'; wsPart('variants');   // the file dialog is open: a second click does nothing
+    let started = false;
+    try {
+      const p = await wsPickPaths('pickModelFile', 'Full path to the new .gguf model file:');
+      if (!p || !p.length) return;
+      started = true;
+      wsJob(wsApi(`/variants/${wsEnc(slug)}/rebuild`, { model_path: p[0] }), `Rebuilding ${name}`, kind, wsAfterBuild(name),
+        (e) => { W.build = { error: e.message, name, at: Date.now() }; return true; });
+    } finally {
+      if (!started) { delete W.running[kind]; wsPart('variants'); }
+    }
+  }
+}
+
+const workshop = {
+  html() {
+    const W = S.ws, open = S.struct ? S.struct.name : null;
+    if (!W.loaded && !W.loading) wsLoad();
+    else if (W.loaded && W._open !== open) { W._open = open; wsReload('models'); }   // a model was opened or closed: refresh "loaded"
+    return `<div class="ws">
+    <div class="vhead"><div><h1>Workshop</h1><p>${PT('Make your own version of a model file on your disk: choose what it should know, read the plan, build it, and rebuild it later on a newer model.', 'Base GGUF + knowledge packs → plan → compile (LoRA, merge, GGUF) where the arch is supported, else a retrieval recipe. Every build is scored and kept as a rebuildable recipe.')}</p></div>
+      <div class="tools"><button class="btn" data-ws="refresh">Refresh</button></div></div>
+    <div id="jobBanner" class="jobline">${jobHtml()}</div>
+    ${W.loaded ? '' : '<div class="jobline"><span class="spin"></span> Reading your packs, model files and variants…</div>'}
+    <div class="ws-grid"><div class="panel" id="ws-model">${wsModelHtml()}</div><div class="panel" id="ws-packs">${wsPacksHtml()}</div></div>
+    <div class="panel" id="ws-plan">${wsPlanHtml()}</div>
+    <div class="panel" id="ws-lora">${wsLoraHtml()}</div>
+    <div class="panel" id="ws-build">${wsBuildHtml()}</div>
+    <div class="panel" id="ws-variants">${wsVariantsHtml()}</div>
+    <div class="panel" id="ws-bench">${wsBenchHtml()}</div></div>`;
+  },
+  mount() {
+    const W = S.ws;
+    $('#main').onclick = async (e) => {
+      const t = e.target;
+      if (t.closest('a[href="#"]')) e.preventDefault();
+      const cp = t.closest('[data-copy]'); if (cp) return copyText(cp.dataset.copy);
+      const rv = t.closest('[data-reveal]'); if (rv) { if (wsNative('revealPath')) window.periscope.revealPath(rv.dataset.reveal); return; }
+      const fl = t.closest('[data-wsline]'); if (fl) { wsShowLine(+fl.dataset.wsline); return; }
+      const b = t.closest('[data-ws]'); if (!b || b.disabled) return;
+      try { await wsAction(b.dataset.ws, b); } catch (er) { toast(er.message, true); }
+    };
+    $('#main').onchange = (e) => {
+      const t = e.target;
+      if (t.dataset.wspack != null) { const k = t.dataset.wspack; t.checked ? W.picked.add(k) : W.picked.delete(k); wsSavePick(); ['packs', 'build', 'lora', 'bench'].forEach(wsPart); wsSchedulePlan(); return; }
+      if (t.id === 'wsModelSel') { if (t.value) wsSetModel(t.value, t.selectedOptions[0] && t.selectedOptions[0].dataset.name); return; }
+      if (t.id === 'wsReg') { W.register = t.checked; localStorage.setItem('periscope.ws.register', t.checked ? '1' : '0'); return; }
+      if (t.id === 'wsForce') { W.force = t.checked; return; }
+      if (t.id === 'wsBookTarget') { W.book.target = t.value; W.book.consentFor = null; W.book.refused = null; wsPart('packs'); return; }
+      // the tick is for the servers named next to it (data-sig): another reader or target needs a new tick
+      if (t.id === 'wsAllowHosted') { W.book.consentFor = t.checked ? t.dataset.sig || null : null; return; }
+      if (t.id === 'wsTask') { W.teach.task = t.value; return; }
+      if (t.id === 'wsTeachTarget') { W.teach.target = t.value; return; }
+      // More Godot knowledge
+      const M = W.more, C = W.check, B = W.bench, L = W.lora, J = L.judge;
+      if (t.id === 'wsDemos') { M.demos = t.value; return; }
+      if (t.id === 'wsDemosRefresh') { M.refresh = t.checked; return; }
+      if (t.id === 'wsFeelConfirm') { M.confirm = t.checked; return; }
+      if (t.id === 'wsFeelTopic') { M.topic = t.value; wsLoadChecklist(); return; }
+      if (t.id === 'wsRefPack') { M.refPack = t.value; return; }
+      if (t.id === 'wsRefVerify') { M.verify = t.checked; return; }
+      // Check a script
+      if (t.id === 'wsCheckFile') { wsReadGd(t); return; }
+      if (t.id === 'wsCheckStrict') { C.strict = t.value; wsPart('packs'); return; }
+      // Godot benchmark
+      if (t.dataset.wscond != null) { const k = t.dataset.wscond; B.conds = WS_BCONDS.map(([c]) => c).filter((c) => (c === k ? t.checked : B.conds.includes(c))); wsPart('bench'); return; }
+      if (t.id === 'wsBenchKind') { B.kind = t.value; return; }
+      if (t.id === 'wsBenchCat') { B.category = t.value; wsPart('bench'); return; }
+      if (t.id === 'wsBenchN') { B.n = t.value; wsPart('bench'); return; }
+      if (t.id === 'wsBenchThink') { B.thinking = t.checked; return; }
+      if (t.id === 'wsBenchAllow') { B.allowFor = t.checked ? t.dataset.sig || null : null; return; }
+      if (t.id === 'wsCmpA') { B.a = t.value; return; }
+      if (t.id === 'wsCmpB') { B.b = t.value; return; }
+      // Private LoRA
+      if (t.id === 'wsLoraModel') { L.model = t.value; L.route = 'auto'; wsPart('lora'); return; }
+      if (t.id === 'wsLoraRoute') { L.route = t.value; wsPart('lora'); return; }   // the line saying where it trains follows the route
+      if (t.dataset.wsrecipe != null || t.id === 'wsCloudRecipe') { L.recipe = t.dataset.wsrecipe != null ? t.dataset.wsrecipe : t.value; wsPart('lora'); return; }
+      if (t.dataset.wsprov != null) { L.provider = t.dataset.wsprov; wsPart('lora'); return; }
+      if (t.dataset.wsopt != null) { wsPart('lora'); return; }   // the plan on screen may now be out of date: say so
+      // the two agreements: the second exists only when the plan says the upload holds book text
+      if (t.id === 'wsOkUploads') { L.okUploads = t.checked; wsPart('lora'); return; }
+      if (t.id === 'wsOkBooks') { L.okBooks = t.checked; wsPart('lora'); return; }
+      if (t.dataset.wsforget != null) { L.forgetOpts[t.dataset.wsforget] = t.checked; return; }
+      if (t.id === 'wsJudgeGodot') { J.godot = t.checked; const n = $('#wsJudgeN'); if (n) n.disabled = !t.checked; return; }
+      if (t.id === 'wsJudgeKind') { J.kind = t.value; return; }
+      if (t.id === 'wsJudgeAllow') { J.allowFor = t.checked ? t.dataset.sig || null : null; return; }
+      if (t.id === 'wsJudgeN') { J.n = t.value; wsPart('lora'); return; }
+      if (t.id === 'wsJudgeRecipe') { J.recipe = t.value; wsPart('lora'); return; }
+    };
+    $('#main').oninput = (e) => {
+      const t = e.target;
+      if (t.id === 'wsName') { W.name = t.value; W.nameTouched = !!t.value.trim(); }
+      else if (t.id === 'wsPath') W.pathIn = t.value;
+      else if (t.id === 'wsBookNew') W.book.newName = t.value;
+      else if (t.id === 'wsBookPaths') W.book.paths = t.value;
+      else if (t.id === 'wsTaskN') W.teach.n = t.value;
+      else if (t.id === 'wsGenUrl') W.teach.base_url = t.value;
+      else if (t.id === 'wsGenModel') W.teach.model = t.value;
+      else if (t.id === 'wsCheckCode') W.check.code = t.value;
+      else if (t.id === 'wsBenchUrl') W.bench.url = t.value;
+      else if (t.id === 'wsBenchModel') W.bench.model = t.value;
+      else if (t.id === 'wsBenchKey') W.bench.keyEnv = t.value;
+      else if (t.id === 'wsBenchN') { W.bench.n = t.value; const el = $('#wsBenchCount'); if (el) el.innerHTML = wsBenchCountHtml(); }
+      else if (t.id === 'wsLoraGguf') W.lora.baseGguf = t.value;
+      else if (t.id === 'wsLoraHf') W.lora.baseHf = t.value;
+      else if (t.dataset.wsopt != null) W.lora.opts[t.dataset.wsopt] = t.value;
+      else if (t.id === 'wsJudgeUrl') W.lora.judge.url = t.value;
+      else if (t.id === 'wsJudgeModel') W.lora.judge.model = t.value;
+      else if (t.id === 'wsJudgeAUrl') W.lora.judge.aurl = t.value;
+      else if (t.id === 'wsJudgeAModel') W.lora.judge.amodel = t.value;
+      else if (t.id === 'wsJudgeAgainst') W.lora.judge.against = t.value;
+      else if (t.id === 'wsJudgeN') { W.lora.judge.n = t.value; const el = $('#wsJudgeCount'), N = wsCount('judge', t.value); if (el) el.innerHTML = N.why ? `<span class="ws-bad">${esc(N.why)}</span>` : ''; }
+      else if (t.id === 'wsJudgeKey') W.lora.judge.keyEnv = t.value;
+      else if (t.id === 'wsJudgeAKey') W.lora.judge.akeyEnv = t.value;
+      // where book text would go may have changed: redraw just that note (and its box)
+      if (t.id === 'wsBenchUrl' || t.id === 'wsBenchModel') { const el = $('#wsBenchPriv'); if (el) el.innerHTML = wsHostedHtml(wsBenchHosted(), 'their facts', 'wsBenchAllow', W.bench.allowFor); }
+      if (['wsJudgeUrl', 'wsJudgeModel', 'wsJudgeAUrl', 'wsJudgeAModel'].includes(t.id)) { const el = $('#wsJudgePriv'); if (el) el.innerHTML = wsHostedHtml(wsJudgeHosted(), 'their test questions and facts', 'wsJudgeAllow', W.lora.judge.allowFor); }
+    };
+    $('#main').onkeydown = (e) => {
+      if (S.view !== 'workshop' || e.key !== 'Enter') return;
+      if (e.target.id === 'wsPath') { e.preventDefault(); wsAction('usePath'); }
+      else if (e.target.id === 'wsName' && !$('#wsBuildBtn').disabled) { e.preventDefault(); wsAction('build'); }
+    };
+  },
+};
+
 /* =================================================================== WEIGHTS */
 const weights = {
   html() {
@@ -1314,6 +3361,7 @@ function selInfo() {
 /* =================================================================== INSPECTOR */
 function renderInspector() {
   const el = $('#inspector');
+  if (S.view === 'workshop') { el.onclick = null; el.innerHTML = wsAsideHtml(); return; }
   if (!S.struct) { el.innerHTML = ''; return; }
   if (S.view === 'weights' && S.tview) {
     const v = S.tview, m = /^blk\.(\d+)\.ffn_/.exec(S.tensor), L = LAB();
@@ -1366,6 +3414,6 @@ function renderInspector() {
   const nlb = $('#nameLLM'); if (nlb) nlb.onclick = async () => { nlb.disabled = true; nlb.innerHTML = '<span class="spin"></span> Asking the model…'; try { const r = await api('/labels/name', { id }); S.struct.labels.components[id] = r; renderInspector(); const vi = VIEWS_IMPL[S.view]; vi.onSelect && vi.onSelect(); } catch (e) { toast(e.message, true); nlb.disabled = false; } };
 }
 
-const VIEWS_IMPL = { start, atlas, trace, debug, skills, transplant, weights, strands };
+const VIEWS_IMPL = { start, atlas, trace, debug, skills, transplant, weights, strands, workshop };
 window.addEventListener('resize', () => { clearTimeout(window._rz); window._rz = setTimeout(() => S.struct && go(S.view), 150); });
 boot();

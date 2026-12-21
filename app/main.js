@@ -154,6 +154,14 @@ ipcMain.handle('pick-pdfs', async () => {
   });
   return r.canceled ? null : r.filePaths;
 });
+ipcMain.handle('pick-books', async () => {
+  const r = await dialog.showOpenDialog(win, {
+    title: 'Books you own to read into a pack', buttonLabel: 'Read these', properties: ['openFile', 'multiSelections'],
+    filters: [{ name: 'Books and page photos', extensions: ['epub', 'pdf', 'jpg', 'jpeg', 'png'] }, { name: 'EPUB', extensions: ['epub'] },
+      { name: 'PDF', extensions: ['pdf'] }, { name: 'Page photos or scans', extensions: ['jpg', 'jpeg', 'png'] }],
+  });
+  return r.canceled ? null : r.filePaths;
+});
 ipcMain.handle('pick-strand-file', async () => {
   const r = await dialog.showOpenDialog(win, { title: 'Open a strand', buttonLabel: 'Open', properties: ['openFile'],
     filters: [{ name: 'Periscope strand', extensions: ['strand'] }] });
@@ -172,7 +180,8 @@ function createWindow() {
     if (lvl === 'error' || lvl === 'warning' || lvl === 3 || lvl === 2) process.stdout.write(`[renderer] ${e.message ?? e.params?.message}\n`);
   });
   win.webContents.on('render-process-gone', (_e, d) => process.stdout.write(`[renderer] gone: ${d.reason}\n`));
-  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
+  // Links (a cloud provider's docs, say) open in the browser: web pages only, never a file or another scheme.
+  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:\/\//i.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   return win.loadFile(path.join(__dirname, 'renderer', 'setup.html'), { query: { platform: process.platform } });
 }
 
