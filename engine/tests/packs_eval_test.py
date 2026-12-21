@@ -477,6 +477,60 @@ class TargetTest(unittest.TestCase):
             self.assertEqual(len(t.notes), 1)
             self.assertIn("chat_template_kwargs", t.notes[0])
 
+    def test_prompt_cache_field(self):
+        """llama-server gets "cache_prompt": false on every request (comparisons must not depend on what it cached:
+        a restored cache checkpoint changed a hybrid Qwen4's greedy output); other kinds get it only when asked,
+        since some OpenAI-compatible servers refuse fields they don't know."""
+        with StubOpenAI(lambda body: "fine") as srv:
+            ask(Target(srv.url, "m", kind="llama-server"), "a")
+            ask(Target(srv.url, "m"), "b")
+            ask(Target(srv.url, "m", kind="tensorfold"), "c")
+            ask(Target(srv.url, "m", cache_prompt=False), "d")              # opt-in for any kind
+            ask(Target(srv.url, "m", kind="llama-server", cache_prompt=True), "e")
+            ask(Target(srv.url, "m", extra_body={"top_k": 1, "cache_prompt": False}), "f")
+            got = [(b.get("cache_prompt", "-"), b.get("top_k", "-")) for b in srv.requests]
+        self.assertEqual(got, [(False, "-"), ("-", "-"), ("-", "-"), (False, "-"), (True, "-"), (False, 1)])
+        self.assertIs(Target("http://x/v1", kind="llama-server").public()["cache_prompt"], False)
+        self.assertIsNone(Target("http://x/v1").public()["cache_prompt"])
+        self.assertEqual(Target("http://x/v1", extra_body={"top_k": 1}).public()["extra_body"], {"top_k": 1})
+        self.assertNotIn("extra_body", Target("http://x/v1").public())
+        self.assertEqual(ev.prompt_cache_record(Target("http://x/v1", kind="llama-server")),
+                         {"cache_prompt": False, "sent": True, "state": "off", "refused": None})
+        self.assertEqual(ev.prompt_cache_record(Target("http://x/v1"))["state"], "server default")
+        t = Target.from_dict({"base_url": "http://x/v1", "cache_prompt": False, "extra_body": {"top_k": 1}})
+        self.assertEqual((t.cache_prompt, t.extra_body), (False, {"top_k": 1}))
+        for bad in ({"temperature": 1}, {"messages": []}, {"seed": 3}, {"cache_prompt": "no"}, ["top_k"]):
+            with self.assertRaises(ValueError, msg=bad):
+                Target("http://x/v1", extra_body=bad)
+        with self.assertRaises(ValueError):
+            Target("http://x/v1", cache_prompt=True, extra_body={"cache_prompt": False})
+        with self.assertRaises(ValueError):
+            Target("http://x/v1", cache_prompt="off")
+        given = {"top_k": 1}
+        Target("http://x/v1", extra_body=given)
+        self.assertEqual(given, {"top_k": 1}, "the caller's dict is left alone")
+
+    def test_refused_cache_prompt_is_dropped_and_noted(self):
+        def handler(body):
+            if "cache_prompt" in body:
+                return 400, {"error": {"message": "Unrecognized request argument supplied: cache_prompt"}}
+            return "fine"
+
+        with StubOpenAI(handler) as srv:
+            t = Target(srv.url, "m", cache_prompt=False)
+            with self.assertLogs("periscope.packs.evaluate", "WARNING"):
+                self.assertEqual(ask(t, "a"), "fine")
+            self.assertEqual(ask(t, "b"), "fine")
+            self.assertEqual(len(srv.requests), 3)                  # refused, retried without it, then without it
+            self.assertNotIn("cache_prompt", srv.requests[2])
+            self.assertEqual(srv.requests[1]["chat_template_kwargs"], {"enable_thinking": False}, "only it is dropped")
+        self.assertEqual(len(t.notes), 1)
+        self.assertIn("cache_prompt", t.notes[0])
+        self.assertIn("prompt-cache setting", t.notes[0])
+        rec = ev.prompt_cache_record(t)
+        self.assertEqual((rec["sent"], rec["state"]), (False, "server default"))
+        self.assertIn("cache_prompt", rec["refused"])
+
     def test_logprobs_retries_and_errors(self):
         calls = {"n": 0}
 
@@ -491,7 +545,8 @@ class TargetTest(unittest.TestCase):
         with StubOpenAI(handler) as srv:
             t = Target(srv.url, "target", logprobs=True)
             r = complete(t, [{"role": "user", "content": "q"}])
-            self.assertEqual(r, {"text": "yes", "finish_reason": "length", "mean_logprob": -1.0})
+            self.assertEqual(r, {"text": "yes", "finish_reason": "length", "mean_logprob": -1.0, "logprob_tokens": 2,
+                                 "logprobs_missing": 0})
             self.assertTrue(srv.requests[-1]["logprobs"])
             self.assertEqual(calls["n"], 2)                        # the 503 was retried
 
@@ -500,6 +555,41 @@ class TargetTest(unittest.TestCase):
                 ask(Target(srv.url, "nope", thinking_param=None), "q")
             self.assertEqual(cm.exception.status, 404)
             self.assertEqual(len(srv.requests), 1)                 # 404 isn't retried
+
+    def test_logprobs_missing_for_some_tokens(self):
+        """llama-server gives no logprob for a token after which the text ends inside a multi-byte UTF-8 character
+        (CJK, emoji on Qwen's byte-level tokenizer): its list is shorter than the tokens generated. The mean is over
+        the tokens that have one, nothing is matched by position, and the gap is counted."""
+        def handler(body):
+            # 6 tokens generated ("长城很长。" split mid-character twice), 4 logprob entries, one of them unusable
+            return {"choices": [{"message": {"role": "assistant", "content": "长城很长。"}, "finish_reason": "stop",
+                                 "logprobs": {"content": [{"token": "长", "logprob": -0.5},
+                                                          {"token": "城", "logprob": -1.5},
+                                                          {"token": "很", "logprob": None},
+                                                          {"token": "。", "logprob": -1.0}]}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 6, "total_tokens": 11}}
+
+        with StubOpenAI(handler) as srv:
+            t = Target(srv.url, "target", kind="llama-server", logprobs=True)
+            r = complete(t, [{"role": "user", "content": "用一句话介绍长城。"}])
+            self.assertEqual((r["mean_logprob"], r["logprob_tokens"], r["logprobs_missing"]), (-1.0, 3, 3))
+            r = complete(t, [{"role": "user", "content": "q"}], thinking=True)    # usage may count reasoning tokens
+            self.assertEqual((r["logprob_tokens"], r["logprobs_missing"]), (3, 1))
+        # through score: the items keep the count and the card says why
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PackStore(roots=[tmp])
+            pack = store.create("CJK")
+            pack.add_facts([{"id": "f1", "subject": "长城", "relation": "is", "object": "长",
+                             "statement": "长城很长。"}], by="user")
+            pack.write_tests([{"id": "p1", "fact_id": "f1", "family": "direct", "question": "长城长吗？",
+                               "expect": ["长"], "reject": []}])
+            with StubOpenAI(handler) as srv:
+                card = score(pack, Target(srv.url, "target", kind="llama-server", logprobs=True),
+                             conditions=("closed",), save=False)
+        it = card["items"][0]
+        self.assertEqual((it["mean_logprob"], it["logprobs_missing"], it["correct"]), (-1.0, 3, True))
+        self.assertTrue(any("1 answer(s) had 3 generated token(s) with no logprob" in n for n in card["notes"]),
+                        card["notes"])
 
     def test_secrets_kept_out_of_public_and_repr(self):
         t = Target("http://user:pw-SECRET@spark.local:8080/v1?key=abc", "m", api_key="sk-SECRET-123")
@@ -568,6 +658,21 @@ class TargetTest(unittest.TestCase):
             self.assertIn("prompt is too long", str(cm.exception))
             self.assertEqual(t._unsupported, {})
             self.assertEqual(t.notes, [])
+
+        # llama-server's "doesn't fit the context" 400: raised after one request, every field still sent
+        full = {"error": {"code": 400, "type": "exceed_context_size_error", "n_prompt_tokens": 3987, "n_ctx": 2048,
+                          "message": "request (3987 tokens) exceeds the available context size (2048 tokens), "
+                                     "try increasing it"}}
+        with StubOpenAI(lambda b: (400, full)) as srv:
+            t = Target(srv.url, "m", kind="llama-server", logprobs=True)
+            with self.assertRaises(ev.EvalError) as cm:
+                ask(t, "q", thinking=True)
+            self.assertIn("exceeds the available context size", str(cm.exception))
+            self.assertEqual(len(srv.requests), 1, "no field is left off to look for a culprit")
+            self.assertIs(srv.requests[0]["cache_prompt"], False)
+            self.assertEqual(t._unsupported, {})
+        self.assertTrue(ev.context_full("This model's maximum context length is 8192 tokens. However, you requested"))
+        self.assertFalse(ev.context_full('unknown field "cache_prompt"'))
 
     def test_replies_not_shaped_like_a_chat_completion(self):
         bad = [{"choices": {"0": {}}}, {"choices": []}, {"choices": ["text"]}, {"choices": [{"message": "B"}]},
@@ -680,6 +785,33 @@ class ScoreTest(PackCase):
         self.assertIn("retrieval", text)
         self.assertIn("50%", text)
         self.assertIn("1 with an unconfirmed fact", text)
+
+    def test_prompt_plan_matches_the_scorecard(self):
+        """prompt_plan says, without asking, what score asks: the same requests, and the scorecard's prompts_sha256;
+        a changed question or a new fact (another retrieval block) changes the hash. The card records the prompt
+        cache."""
+        with StubOpenAI(knowing_target) as srv:
+            card = score(self.pack, Target(srv.url, "target", kind="llama-server"), parallel=3, save=False)
+            reqs = list(srv.requests)
+        plan = ev.prompt_plan(self.pack)
+        self.assertEqual(card["prompts_sha256"], plan["prompts_sha256"])
+        self.assertEqual(len(plan["requests"]), len(reqs))
+        sent = sorted(json.dumps(b["messages"], sort_keys=True) for b in reqs)
+        self.assertEqual(sent, sorted(json.dumps(r["messages"], sort_keys=True) for r in plan["requests"]))
+        self.assertTrue(all(b["cache_prompt"] is False for b in reqs))
+        self.assertEqual(card["settings"]["prompt_cache"]["state"], "off")
+        self.assertEqual([g["id"] for g in plan["grading"]], [p["id"] for p in plan["probes"]])
+        self.assertEqual(plan["skipped"]["inactive_fact"], 1)
+        self.assertNotEqual(ev.prompt_plan(self.pack, conditions=("closed",))["prompts_sha256"],
+                            plan["prompts_sha256"])
+        self.assertNotEqual(ev.prompt_plan(self.pack, limit=3)["prompts_sha256"], plan["prompts_sha256"])
+        self.assertNotEqual(ev.prompt_plan(self.pack, thinking=(True,))["prompts_sha256"], plan["prompts_sha256"])
+        self.pack.add_facts([{"subject": "Tween", "relation": "is made with", "object": "create_tween",
+                              "statement": "In Godot 4, a tween is made with create_tween() on a node."}], by="user")
+        self.assertNotEqual(ev.prompt_plan(self.pack)["prompts_sha256"], plan["prompts_sha256"],
+                            "a new fact shown under retrieval changes what is asked")
+        self.assertEqual(ev.prompt_plan(self.pack, conditions=("closed",))["prompts_sha256"],
+                         ev.prompt_plan(self.pack, conditions=("closed",))["prompts_sha256"])
 
     def test_thinking_plumbing(self):
         def handler(body):

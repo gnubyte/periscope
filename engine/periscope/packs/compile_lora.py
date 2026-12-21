@@ -45,10 +45,14 @@ DOC_FAMILIES = {"statement", "paraphrase"}
 
 
 def examples_from_pack(pack: Pack) -> tuple[list[dict], dict]:
-    """Training examples (in strands.py's example shape) from a pack's confirmed behaviours and facts, and counts."""
+    """Training examples (in strands.py's example shape) from a pack's confirmed behaviours and facts, and counts.
+    A behaviour something newer replaced ("superseded_by") is left out, so the old answer isn't trained alongside
+    its replacement (counts["behaviours_superseded"] says how many)."""
     examples: list[dict] = []
     counts = {"behaviours": 0, "pairs": 0, "fact_questions": 0, "fact_statements": 0, "facts_without_usage": 0}
-    for b in pack.behaviours():
+    current = pack.active_behaviours()
+    counts["behaviours_superseded"] = len(pack.behaviours()) - len(current)
+    for b in current:
         turns = [tuple(t) for t in b.get("turns") or [] if isinstance(t, (list, tuple)) and len(t) == 2]
         if not turns or not (b.get("accepted") or "").strip():
             continue

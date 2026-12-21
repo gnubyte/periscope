@@ -38,6 +38,29 @@ def answer(E, question):
     return E.tok.decode(out)
 
 
+class ExamplesTest(unittest.TestCase):
+    """examples_from_pack on its own: no model needed."""
+
+    def test_superseded_behaviours_are_not_trained(self):
+        """A demo behaviour re-imported with a newer script is marked superseded_by; only the newer one is trained,
+        and a rejected duplicate isn't either."""
+        tmp = Path(tempfile.mkdtemp(prefix="periscope-examples-"))
+        store = PackStore([tmp / "packs"])
+        pack = store.create("Demos")
+        old, new, dup = pack.add_behaviours([
+            {"turns": [["user", "write the coin script"]], "accepted": "old coin script"},
+            {"turns": [["user", "write the coin script"]], "accepted": "new coin script"},
+            {"turns": [["user", "write the coin script again"]], "accepted": "duplicate coin script"}], by="user")
+        pack.update_behaviour(old["id"], by="demos", superseded_by=new["id"],
+                              superseded_reason="a newer version of the script, upstream")
+        pack.update_behaviour(dup["id"], by="demos", superseded_by=new["id"], status="rejected")
+        ex, counts = cl.examples_from_pack(pack)
+        self.assertEqual([e["target"] for e in ex if e["origin"] == "behaviour"], ["new coin script"])
+        self.assertEqual(counts["behaviours"], 1)
+        self.assertEqual(counts["behaviours_superseded"], 1, "the confirmed but superseded one is counted as left out")
+        self.assertEqual(len(pack.behaviours()), 2, "the pack still holds the superseded record")
+
+
 class CompileTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

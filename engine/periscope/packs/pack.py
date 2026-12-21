@@ -19,7 +19,7 @@ import json
 import os
 import re
 import shutil
-import tempfile
+import stat
 import uuid
 import zipfile
 from pathlib import Path
@@ -66,12 +66,32 @@ def read_jsonl(path: Path) -> list[dict]:
     return out
 
 
+_TMP_FLAGS = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)  # mkstemp's
+
+
 def _atomic_write(path: Path, text: str):
+    """Write `text` to `path` through a temporary file next to it and os.replace, so a reader never sees half a file.
+    The file keeps its permission bits when it exists; a new one gets what open() would give it (0o666 less the
+    umask), like the files PackStore.create touches, rather than tempfile.mkstemp's owner-only 0o600."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        keep = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        keep = None
+    for _ in range(100):
+        tmp = str(path.parent / f".{path.name}.{uuid.uuid4().hex[:12]}")
+        try:
+            fd = os.open(tmp, _TMP_FLAGS, 0o666)        # the kernel applies the umask, as for any new file
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise FileExistsError(f"couldn't make a temporary file next to {path}")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+        if keep is not None:
+            os.chmod(tmp, keep)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -91,6 +111,15 @@ def fact_key(f: dict) -> str:
         return "|".join(parts)
     st = _norm(f.get("statement", ""))
     return f"s:{st}" if st else ""
+
+
+def _stamp_status(rec: dict, status, by: str, at: str | None = None) -> None:
+    """Record who moved `rec` to `status` and when, as the record's other metadata does (added_by, created):
+    "confirmed_by"/"confirmed_at" for "confirmed", "rejected_by"/"rejected_at" for "rejected". Each pair holds the
+    latest such change; a fact confirmed after it was rejected keeps both, and its status says which is current."""
+    if status in ("confirmed", "rejected"):
+        rec[f"{status}_by"] = by
+        rec[f"{status}_at"] = at or now_iso()
 
 
 def _active(f: dict, at: str | None) -> bool:
@@ -235,17 +264,24 @@ class Pack:
                 if "status" in changes and changes["status"] not in FACT_STATUS:
                     raise ValueError(f"status must be one of {FACT_STATUS}")
                 allf[i] = {**f, **changes, "id": fid}
+                st = changes.get("status")
+                if st is not None and st != f.get("status") and f"{st}_by" not in changes:
+                    _stamp_status(allf[i], st, by)     # unless the caller says who
                 self._write_jsonl("facts.jsonl", allf)
                 self.touch(by, f"changed fact {fid}: {', '.join(sorted(changes))}")
                 return allf[i]
         raise KeyError(f"No fact {fid}")
 
     def confirm(self, fids: list[str], by: str = "user") -> int:
+        """Confirm these facts; each one changed records "confirmed_by" (`by`) and "confirmed_at". Returns how many
+        changed (one already confirmed is left as it is)."""
         allf = self.all_facts()
         n = 0
+        at = now_iso()
         for f in allf:
             if f.get("id") in fids and f.get("status") != "confirmed":
                 f["status"] = "confirmed"
+                _stamp_status(f, "confirmed", by, at)
                 n += 1
         if n:
             self._write_jsonl("facts.jsonl", allf)
@@ -253,11 +289,15 @@ class Pack:
         return n
 
     def reject(self, fids: list[str], by: str = "user") -> int:
+        """Reject these facts; each one changed records "rejected_by" (`by`) and "rejected_at". Returns how many
+        changed."""
         allf = self.all_facts()
         n = 0
+        at = now_iso()
         for f in allf:
             if f.get("id") in fids and f.get("status") != "rejected":
                 f["status"] = "rejected"
+                _stamp_status(f, "rejected", by, at)
                 n += 1
         if n:
             self._write_jsonl("facts.jsonl", allf)
@@ -269,7 +309,15 @@ class Pack:
         return self._read_jsonl("behaviours.jsonl")
 
     def behaviours(self, status: str | None = "confirmed") -> list[dict]:
+        """Every behaviour with this status (None = any), superseded or not: code that rewrites behaviours reads
+        them all. To train on or show what is current, use active_behaviours()."""
         return [b for b in self.all_behaviours() if status is None or b.get("status") == status]
+
+    def active_behaviours(self, status: str | None = "confirmed") -> list[dict]:
+        """The behaviours with this status (None = any) that are current: not replaced by a newer one (no
+        "superseded_by", as a re-imported demo script's older behaviour has) and not rejected. What a compile
+        trains on, so an old answer isn't trained alongside the one that replaced it."""
+        return [b for b in self.behaviours(status) if not b.get("superseded_by") and b.get("status") != "rejected"]
 
     @staticmethod
     def normalize_behaviour(b: dict, by: str) -> dict:
@@ -315,6 +363,9 @@ class Pack:
         for i, b in enumerate(allb):
             if b.get("id") == bid:
                 allb[i] = {**b, **changes, "id": bid}
+                st = changes.get("status")
+                if st is not None and st != b.get("status") and f"{st}_by" not in changes:
+                    _stamp_status(allb[i], st, by)     # unless the caller says who
                 self._write_jsonl("behaviours.jsonl", allb)
                 self.touch(by, f"changed behaviour {bid}")
                 return allb[i]
@@ -405,6 +456,15 @@ class Pack:
                 "compiled": [{k: c[k] for k in ("fingerprint", "compiler")} for c in self.compiled()]}
 
 
+def holds_personal_copies(meta: dict | None) -> bool:
+    """Whether a pack's pack.json (`meta`) marks it as holding material from personal copies of books: its
+    `license` or its `licence` (each checked on its own, since a pack can carry both spellings) is "personal-copy",
+    or `contains_personal_copies` is set. The one rule PackStore.export and periscope.packs.books share."""
+    meta = meta if isinstance(meta, dict) else {}
+    return any(str(meta.get(k) or "").strip().lower() == "personal-copy" for k in ("license", "licence")) \
+        or bool(meta.get("contains_personal_copies"))
+
+
 class PackStore:
     """Every pack under the pack roots."""
 
@@ -460,9 +520,18 @@ class PackStore:
         p = self.get(key)
         shutil.rmtree(p.path)
 
-    def export(self, key: str, out_dir: str | Path) -> str:
-        """One `.kpack` file (a zip of the folder, compiled artefacts left out: they are per-model caches)."""
+    def export(self, key: str, out_dir: str | Path, force: bool = False) -> str:
+        """One `.kpack` file (a zip of the folder, compiled artefacts left out: they are per-model caches).
+
+        A pack built from personal copies of books (`holds_personal_copies`: pack.json `license` or `licence`
+        "personal-copy", or `contains_personal_copies: true`; see periscope.packs.books) is for your own use, so
+        exporting it raises PermissionError unless `force=True` (to back it up, or move it to another machine of
+        yours)."""
         p = self.get(key)
+        if not force and holds_personal_copies(p.meta):
+            raise PermissionError(f"{p.name!r} holds material from personal copies of books (licence "
+                                  f"'personal-copy'), which is for your own use, so it isn't exported. To back it up "
+                                  f"or move it to another machine of yours, export with force=True.")
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / f"{p.slug}-v{p.version}.kpack"

@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import base64
 import functools
+import hashlib
 import http.client
 import json
 import logging
@@ -69,6 +70,9 @@ logger = logging.getLogger(__name__)
 KINDS = ("openai", "llama-server", "tensorfold")
 THINKING_PARAMS = ("chat_template_kwargs", "reasoning_effort", None)
 CONDITIONS = ("closed", "retrieval")
+# Request fields this module (and godot_bench / godot.TargetGenerator) set themselves: Target.extra_body can't hold them.
+RESERVED_FIELDS = ("model", "messages", "stream", "temperature", "max_tokens", "seed", "logprobs",
+                   "chat_template_kwargs", "reasoning_effort")
 
 # What `thinking=True/False` becomes for a target with thinking_param="reasoning_effort". "low" is the lowest value
 # every server that takes reasoning_effort accepts; set REASONING_EFFORT[False] = "none" (or "off") for one that
@@ -137,9 +141,25 @@ class Target:
       taken out of `base_url` when the Target is made, kept privately, and sent as an `Authorization: Basic` header
       when there is no API key. They are never shown by repr() or written into a scorecard.
 
-    If the server answers HTTP 400 to a request carrying the thinking or logprobs field, the request is retried
-    without them one at a time (logprobs first, or whichever field the error names) to find the one it refuses;
-    that field alone is left off from then on and the scorecard notes it (`notes`).
+    - `cache_prompt` says whether to send llama.cpp's `"cache_prompt"` field. None (the default) sends
+      `"cache_prompt": false` to a "llama-server" target and nothing to the other kinds; True or False sends that
+      value to any kind. Off is the default on llama-server because a comparison must not depend on what the server
+      cached from earlier requests: on Qwen4's hybrid (Gated DeltaNet + attention) layers, llama-server's default
+      (cache on) was seen to change greedy output when a later request restored a cache checkpoint (prompt A, then
+      B, then A again gave different tokens from the first A; on a tiny Qwen4-Exp with llama.cpp d0a75b3, not yet
+      checked on a Spark). Other OpenAI-compatible servers differ on fields they don't know: the OpenAI API answers
+      HTTP 400 for an unrecognized argument, some vLLM releases refuse extra fields with HTTP 400 ("Extra inputs are
+      not permitted") while others ignore them; so for those kinds it is opt-in. `prompt_cache` is the value sent
+      (None: nothing sent), and `prompt_cache_record(target)` says what happened, for reports.
+    - `extra_body`: more fields put into every request body as they are (e.g. {"top_k": 1}). Fields this module sets
+      itself (RESERVED_FIELDS: model, messages, temperature, …) can't be given there; "cache_prompt" given there is
+      taken as `cache_prompt`. Its keys and values are recorded in the scorecard (keep secrets out of it).
+
+    If the server answers HTTP 400 to a request carrying the thinking, logprobs or cache_prompt field, the request
+    is retried without them one at a time (logprobs first, or whichever field the error names) to find the one it
+    refuses; that field alone is left off from then on and the scorecard notes it (`notes`). A 400 that says the
+    prompt doesn't fit the server's context (`context_full`) is raised at once, with every field still sent. Fields
+    in `extra_body` are always sent: a server that refuses one fails the request.
     """
     base_url: str
     model: str = ""
@@ -149,6 +169,8 @@ class Target:
     logprobs: bool = False
     thinking_param: str | None = "chat_template_kwargs"
     timeout: float = 300
+    cache_prompt: bool | None = None
+    extra_body: dict = field(default_factory=dict)
     _unsupported: dict = field(default_factory=dict, repr=False, compare=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     _basic: tuple | None = field(default=None, init=False, repr=False, compare=False)
@@ -158,6 +180,16 @@ class Target:
             raise ValueError(f"kind must be one of {KINDS}, not {self.kind!r}")
         if self.thinking_param not in THINKING_PARAMS:
             raise ValueError(f"thinking_param must be one of {THINKING_PARAMS}, not {self.thinking_param!r}")
+        self.extra_body = _check_extra_body(self.extra_body)
+        if "cache_prompt" in self.extra_body:
+            given = self.extra_body.pop("cache_prompt")
+            if not isinstance(given, bool):
+                raise ValueError(f"extra_body's cache_prompt must be true or false, not {given!r}")
+            if self.cache_prompt is not None and self.cache_prompt != given:
+                raise ValueError(f"cache_prompt={self.cache_prompt} and extra_body's cache_prompt={given} disagree")
+            self.cache_prompt = given
+        if self.cache_prompt is not None and not isinstance(self.cache_prompt, bool):
+            raise ValueError(f"cache_prompt must be True, False or None, not {self.cache_prompt!r}")
         self.base_url = str(self.base_url or "")
         try:
             parts = urllib.parse.urlsplit(self.base_url)
@@ -177,14 +209,27 @@ class Target:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Target":
-        keys = {"base_url", "model", "api_key", "api_key_env", "kind", "logprobs", "thinking_param", "timeout"}
-        return cls(**{k: v for k, v in (d or {}).items() if k in keys})
+        keys = {"base_url", "model", "api_key", "api_key_env", "kind", "logprobs", "thinking_param", "timeout",
+                "cache_prompt", "extra_body"}
+        return cls(**{k: v for k, v in (d or {}).items() if k in keys and not (k == "extra_body" and v is None)})
+
+    @property
+    def prompt_cache(self) -> bool | None:
+        """The `cache_prompt` value sent with every request: the one given, else False for a llama-server target;
+        None means the field isn't sent (the server's own default applies)."""
+        if self.cache_prompt is not None:
+            return self.cache_prompt
+        return False if self.kind == "llama-server" else None
 
     def public(self) -> dict:
         """What a scorecard records about the target: everything but secrets (no key, no credentials or query in the
-        URL)."""
-        return {"base_url": public_url(self.base_url), "model": self.model, "kind": self.kind,
-                "api_key_env": self.api_key_env, "logprobs": self.logprobs, "thinking_param": self.thinking_param}
+        URL). `cache_prompt` is the value sent (None: not sent); `extra_body` is there only when it has fields."""
+        out = {"base_url": public_url(self.base_url), "model": self.model, "kind": self.kind,
+               "api_key_env": self.api_key_env, "logprobs": self.logprobs, "thinking_param": self.thinking_param,
+               "cache_prompt": self.prompt_cache}
+        if self.extra_body:
+            out["extra_body"] = json.loads(json.dumps(self.extra_body))
+        return out
 
     @property
     def notes(self) -> list[str]:
@@ -192,7 +237,9 @@ class Target:
         with self._lock:
             return [f"{self.public()['base_url']} refused `{name}` (HTTP 400: {why}); later requests were sent "
                     f"without it" + (", so the thinking setting was not applied" if name in
-                                     ("chat_template_kwargs", "reasoning_effort") else "")
+                                     ("chat_template_kwargs", "reasoning_effort") else
+                                     ", so the server's own prompt-cache setting applied" if name == "cache_prompt"
+                                     else "")
                     for name, why in self._unsupported.items()]
 
     def _key(self) -> str:
@@ -215,6 +262,34 @@ class Target:
             token = base64.b64encode(f"{self._basic[0]}:{self._basic[1]}".encode()).decode()
             h["Authorization"] = f"Basic {token}"
         return h
+
+
+def _check_extra_body(extra) -> dict:
+    """A copy of `extra_body` once checked: a dict (None is {}) of JSON values whose keys aren't RESERVED_FIELDS."""
+    if extra is None:
+        return {}
+    if not isinstance(extra, dict):
+        raise ValueError(f"extra_body must be a dict of request fields, not {type(extra).__name__}")
+    bad = sorted(str(k) for k in extra if str(k) in RESERVED_FIELDS)
+    if bad:
+        raise ValueError(f"extra_body can't set {', '.join(bad)}: these fields are set by Periscope itself "
+                         f"(use the target's own settings: thinking_param, logprobs, cache_prompt)")
+    try:
+        return json.loads(json.dumps(extra))
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"extra_body must hold JSON values only: {e}") from None
+
+
+def prompt_cache_record(target: Target) -> dict:
+    """What a report records about the prompt cache for `target`: {"cache_prompt": the value sent (None: not sent),
+    "sent": whether requests carry it now (False once the server refused it), "state": "off", "on" or "server
+    default", and "refused": the server's HTTP 400 when it refused the field (else None)}."""
+    value = target.prompt_cache
+    with target._lock:
+        refused = target._unsupported.get("cache_prompt")
+    sent = value is not None and refused is None
+    return {"cache_prompt": value, "sent": sent,
+            "state": ("off" if value is False else "on") if sent else "server default", "refused": refused}
 
 
 def _endpoint(target: Target) -> str:
@@ -272,8 +347,19 @@ def _post(target: Target, body: dict) -> dict:
 
 # Which optional field a 400 message is probably about, and the order to try leaving them off otherwise.
 _FIELD_HINTS = {"logprobs": ("logprob",), "reasoning_effort": ("reasoning",),
-                "chat_template_kwargs": ("chat_template", "enable_thinking")}
-_DROP_ORDER = ("logprobs", "reasoning_effort", "chat_template_kwargs")
+                "chat_template_kwargs": ("chat_template", "enable_thinking"), "cache_prompt": ("cache_prompt",)}
+_DROP_ORDER = ("logprobs", "reasoning_effort", "chat_template_kwargs", "cache_prompt")
+# A 400 saying the prompt doesn't fit the server's context window is about the request, not about a field, so no
+# field is left off to look for a culprit (llama-server: "exceed_context_size_error ... exceeds the available context
+# size"; OpenAI and vLLM: "maximum context length").
+_CONTEXT_FULL = re.compile(r"exceed_context_size|exceeds the available context|maximum context length|"
+                           r"context_length_exceeded|context length exceeded", re.I)
+
+
+def context_full(err) -> bool:
+    """True when an error (or its text) says the request doesn't fit the server's context window: no optional field
+    is to blame, so retrying without one would only repeat the failure."""
+    return bool(_CONTEXT_FULL.search(str(err)))
 
 
 def _why(e: EvalError) -> str:
@@ -284,11 +370,20 @@ def _post_optional(target: Target, body: dict, optional: dict) -> dict:
     """POST `body` plus the `optional` fields. If the server answers HTTP 400, leave the optional fields off one at a
     time (the one the error names first, else logprobs before the thinking field) until it answers; then put back
     each field left off earlier, to be sure only the refused ones are marked unsupported. If it refuses even the
-    bare request, the first error is raised and nothing is marked."""
+    bare request, the first error is raised and nothing is marked.
+
+    Every request through here also carries the target's `extra_body` (always) and its `prompt_cache` value as
+    "cache_prompt" (an optional field like the others, unless the server refused it before)."""
+    body = {**target.extra_body, **body}
+    if target.prompt_cache is not None and "cache_prompt" not in optional:
+        with target._lock:
+            refused = "cache_prompt" in target._unsupported
+        if not refused:
+            optional = {**optional, "cache_prompt": target.prompt_cache}
     try:
         return _post(target, {**body, **optional})
     except EvalError as e:
-        if e.status != 400 or not optional:
+        if e.status != 400 or not optional or context_full(e):
             raise
         first = e
     text = str(first).lower()
@@ -337,8 +432,16 @@ def _snippet(obj) -> str:
 def complete(target: Target, messages: list[dict], thinking: bool = False, max_tokens: int | None = None) -> dict:
     """One chat completion at temperature 0. Returns {"text", "finish_reason", "mean_logprob"} — text with the
     model's reasoning removed (see `drop_thinking`), mean_logprob only when the target asks for logprobs and the
-    server sent them (the mean over every generated token, thinking included). Raises EvalError, also when the
-    reply isn't shaped like a chat completion (no `choices` list, a `message` that isn't an object)."""
+    server sent them: the mean over the generated tokens the server gave a logprob for (thinking included). Raises
+    EvalError, also when the reply isn't shaped like a chat completion (no `choices` list, a `message` that isn't an
+    object).
+
+    With logprobs, also "logprob_tokens" (how many tokens had one) and "logprobs_missing" (how many generated tokens
+    had none). llama-server sends no logprob for a token after which the text ends inside a multi-byte UTF-8 character
+    (common with CJK and emoji on Qwen's byte-level tokenizer), so its list can be shorter than the tokens generated:
+    the entries are never matched to tokens by position, a missing one is just left out of the mean and counted.
+    Missing tokens are counted from the reply's usage.completion_tokens with thinking off (with thinking on, a server
+    may count reasoning tokens it gives no logprobs for), plus any entry that has no usable logprob."""
     body = {"model": target.model, "messages": messages, "temperature": 0, "stream": False}
     if max_tokens:
         body["max_tokens"] = int(max_tokens)
@@ -377,6 +480,13 @@ def complete(target: Target, messages: list[dict], thinking: bool = False, max_t
                 and not isinstance(t.get("logprob"), bool) and math.isfinite(t["logprob"])]
         if vals:
             out["mean_logprob"] = round(sum(vals) / len(vals), 4)
+        out["logprob_tokens"] = len(vals)
+        missing = len(tokens) - len(vals)                  # entries with no usable logprob
+        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        generated = usage.get("completion_tokens")
+        if not thinking and isinstance(generated, int) and not isinstance(generated, bool) and generated > len(tokens):
+            missing += generated - len(tokens)             # tokens the server gave no entry for at all
+        out["logprobs_missing"] = missing
     return out
 
 
@@ -1044,52 +1154,23 @@ def _malformed(p) -> bool:
     return not (_phrase_field_ok(p.get("expect")) and _phrase_field_ok(p.get("reject")))
 
 
-def score(pack, target: Target, conditions=("closed", "retrieval"), thinking=(False,), judge=None, parallel: int = 4,
-          limit: int | None = None, save: bool = True, fingerprint: str | None = None, *,
-          base_card: dict | None = None, probes: list[dict] | None = None, k: int = 6, log=None) -> dict:
-    """Test `target` against `pack` and return the scorecard (saved into the pack's scorecards/ when `save`).
-
-    - `conditions`: any of "closed" and "retrieval" (see the module docstring); `thinking`: the thinking settings
-      to run each condition with, e.g. (False, True). Conditions run with thinking on are named "<cond>+thinking".
-    - `judge`: a Teacher that settles inconclusive answers (see `judge_items`); None to rely on string rules alone.
-    - `parallel`: requests in flight at once. `limit`: at most this many probes, taken round-robin across
-      families; how many were left out (and from which families) is recorded under `skipped`.
-    - `fingerprint`: the model's fingerprint, recorded so the card can be matched to a model later.
-    - `base_card`: a scorecard of the base model; its closed-book answers are the reference for locality probes.
-    - `probes`: probes to use instead of the pack's tests/probes.jsonl; `k`: facts shown in the retrieval block.
-    - `log`: called with one line of progress text at a time (default: this module's logger, at INFO).
-    - `target` may also be a dict of Target fields (Target.from_dict).
-
-    Probes are scored only if they are well-formed (a string id and question; `fact_id` a string or null;
-    `fact_ids` a list of ids; `family` a string; `expect`/`reject` a string or list) and every fact they name
-    (`fact_id`, and all of `fact_ids` for two-hop probes) is confirmed and current (pack.facts()); the rest are
-    counted under `skipped` ("malformed", "inactive_fact", "duplicate"). Each item records the probe, condition,
-    thinking, answer, correct (None if the request failed, or if nothing could settle it — see the module
-    docstring), judged, and where relevant inconclusive, error, truncated (the answer hit the token cap), retrieved
-    (fact ids shown), fact_ids, mean_logprob and judge_input_cut. A request that fails in any way — HTTP error,
-    timeout, a reply that isn't a chat completion — becomes an item with `error`; it never stops the run.
-
-    Each condition's summary has n (items with a verdict), correct, accuracy, judged, inconclusive, unsettled
-    (left out of n: no verdict possible), errors (left out of n: the request failed), truncated, and for retrieval
-    `recall` (the share of fact probes whose own fact, or both facts for two-hop, were in the block).
-    """
-    log = log or logger.info
-    if isinstance(target, dict):
-        target = Target.from_dict(target)
+def _conditions_and_thinking(conditions, thinking) -> tuple[list[str], list[bool]]:
+    """score()'s `conditions` and `thinking` as lists, checked (ValueError for an unknown condition)."""
     if isinstance(conditions, str):
         conditions = (conditions,)
-    conditions = list(dict.fromkeys(conditions))
+    conditions = list(dict.fromkeys(conditions or ()))
     bad = [c for c in conditions if c not in CONDITIONS]
     if bad or not conditions:
         raise ValueError(f"conditions must be some of {CONDITIONS}, not {bad or conditions}")
     if isinstance(thinking, bool):
         thinking = (thinking,)
     thinking = list(dict.fromkeys(bool(t) for t in thinking)) or [False]
-    started, t0 = now_iso(), time.time()
-    version = pack.version
-    notes: list[str] = []
+    return conditions, thinking
 
-    # --- which probes
+
+def _select_probes(pack, probes, limit, log=None):
+    """The probes score() asks, chosen the way it chooses them: (facts, fact_by_id, all_probes, kept, skipped)."""
+    log = log or (lambda _msg: None)
     facts = pack.facts()
     fact_by_id = {f.get("id"): f for f in facts if isinstance(f.get("id"), str)}
     all_probes = pack.probes() if probes is None else list(probes)
@@ -1119,6 +1200,112 @@ def score(pack, target: Target, conditions=("closed", "retrieval"), thinking=(Fa
     for why in ("malformed", "inactive_fact", "duplicate"):
         if skipped[why]:
             log(f"skipped {skipped[why]} probe(s): {why.replace('_', ' ')}")
+    return facts, fact_by_id, all_probes, kept, skipped
+
+
+def _messages_for(probe: dict, cond: str, index, k: int, pack_name: str) -> tuple[list[dict], list | None]:
+    """The messages score() sends for one probe under one condition, and the fact ids shown (retrieval only)."""
+    question = str(probe["question"])
+    messages, retrieved = [], None
+    if cond == "retrieval":
+        hits = top_facts(index, question, k=k)
+        retrieved = [f.get("id") for f in hits]
+        if hits:
+            messages.append({"role": "system", "content": format_facts(hits, pack_name=pack_name)})
+    messages.append({"role": "user", "content": question})
+    return messages, retrieved
+
+
+def digest(obj) -> str:
+    """sha256 of `obj` as canonical JSON (sorted keys, no spaces): the same data always gives the same hash."""
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                                     default=str).encode("utf-8")).hexdigest()
+
+
+def _prompts_sha256(requests) -> str:
+    """The hash of what a scoring run asks: per item (probe id, condition, thinking, the exact messages, the token
+    cap), in order. A request whose messages couldn't be built counts by its error."""
+    rows = []
+    for probe, cond, think, built in requests:
+        msgs = repr(built) if isinstance(built, Exception) else built[0]
+        rows.append([probe.get("id"), cond, bool(think), msgs, None if think else ANSWER_MAX_TOKENS])
+    return digest(rows)
+
+
+def prompt_plan(pack, conditions=("closed", "retrieval"), thinking=(False,), limit: int | None = None,
+                probes: list[dict] | None = None, k: int = 6) -> dict:
+    """What score() with these arguments would ask `pack`, without asking anything: {"probes": the probes it would
+    score, "skipped" (as score records it), "requests": [{"probe", "condition", "thinking", "messages",
+    "max_tokens"}] in score's order, "grading": [{"id", "family", "expect", "reject", "fact_id", "fact_ids",
+    "control", "aliases"}] (what each answer would be marked against), "prompts_sha256"}. prompts_sha256 equals the
+    scorecard's own `prompts_sha256` when the pack hasn't changed in between (same probes, same facts, so the same
+    retrieval blocks): adapter_eval uses it to refuse comparing against a saved report that asked other questions."""
+    conditions, thinking = _conditions_and_thinking(conditions, thinking)
+    facts, fact_by_id, _all, kept, skipped = _select_probes(pack, probes, limit)
+    index = FactIndex(facts)
+    requests = []
+    for t in thinking:
+        for c in conditions:
+            for p in kept:
+                try:
+                    built = _messages_for(p, c, index, k, pack.name)
+                except Exception as e:  # noqa: BLE001 - as score() records it
+                    built = e
+                requests.append((p, c, t, built))
+    grading = [{"id": p["id"], "family": p.get("family"), "expect": _phrases(p.get("expect")),
+                "reject": _phrases(p.get("reject")), "fact_id": p.get("fact_id"),
+                "fact_ids": list(p.get("fact_ids") or []), "control": bool(p.get("control")),
+                "aliases": alias_phrases(p, fact_by_id.get(p.get("fact_id")))} for p in kept]
+    return {"probes": kept, "skipped": skipped,
+            "requests": [{"probe": p["id"], "condition": c, "thinking": t,
+                          "messages": None if isinstance(b, Exception) else b[0],
+                          "max_tokens": None if t else ANSWER_MAX_TOKENS} for p, c, t, b in requests],
+            "grading": grading, "prompts_sha256": _prompts_sha256(requests)}
+
+
+def score(pack, target: Target, conditions=("closed", "retrieval"), thinking=(False,), judge=None, parallel: int = 4,
+          limit: int | None = None, save: bool = True, fingerprint: str | None = None, *,
+          base_card: dict | None = None, probes: list[dict] | None = None, k: int = 6, log=None) -> dict:
+    """Test `target` against `pack` and return the scorecard (saved into the pack's scorecards/ when `save`).
+
+    - `conditions`: any of "closed" and "retrieval" (see the module docstring); `thinking`: the thinking settings
+      to run each condition with, e.g. (False, True). Conditions run with thinking on are named "<cond>+thinking".
+    - `judge`: a Teacher that settles inconclusive answers (see `judge_items`); None to rely on string rules alone.
+    - `parallel`: requests in flight at once. `limit`: at most this many probes, taken round-robin across
+      families; how many were left out (and from which families) is recorded under `skipped`.
+    - `fingerprint`: the model's fingerprint, recorded so the card can be matched to a model later.
+    - `base_card`: a scorecard of the base model; its closed-book answers are the reference for locality probes.
+    - `probes`: probes to use instead of the pack's tests/probes.jsonl; `k`: facts shown in the retrieval block.
+    - `log`: called with one line of progress text at a time (default: this module's logger, at INFO).
+    - `target` may also be a dict of Target fields (Target.from_dict).
+
+    Probes are scored only if they are well-formed (a string id and question; `fact_id` a string or null;
+    `fact_ids` a list of ids; `family` a string; `expect`/`reject` a string or list) and every fact they name
+    (`fact_id`, and all of `fact_ids` for two-hop probes) is confirmed and current (pack.facts()); the rest are
+    counted under `skipped` ("malformed", "inactive_fact", "duplicate"). Each item records the probe, condition,
+    thinking, answer, correct (None if the request failed, or if nothing could settle it — see the module
+    docstring), judged, and where relevant inconclusive, error, truncated (the answer hit the token cap), retrieved
+    (fact ids shown), fact_ids, mean_logprob (and logprobs_missing: generated tokens the server gave no logprob for)
+    and judge_input_cut. A request that fails in any way — HTTP error,
+    timeout, a reply that isn't a chat completion — becomes an item with `error`; it never stops the run.
+
+    Each condition's summary has n (items with a verdict), correct, accuracy, judged, inconclusive, unsettled
+    (left out of n: no verdict possible), errors (left out of n: the request failed), truncated, and for retrieval
+    `recall` (the share of fact probes whose own fact, or both facts for two-hop, were in the block).
+
+    The card also keeps `prompts_sha256` (the hash of every item's exact messages; see `prompt_plan`) and
+    settings.prompt_cache (`prompt_cache_record`: whether "cache_prompt" was sent, and its value).
+    """
+    log = log or logger.info
+    if isinstance(target, dict):
+        target = Target.from_dict(target)
+    conditions, thinking = _conditions_and_thinking(conditions, thinking)
+    started, t0 = now_iso(), time.time()
+    version = pack.version
+    notes: list[str] = []
+
+    # --- which probes
+    facts, fact_by_id, all_probes, kept, skipped = _select_probes(pack, probes, limit, log)
     if not kept:
         raise EvalError(f"No probes to score in {pack.slug} (skipped: {skipped}); write tests/probes.jsonl first")
 
@@ -1145,26 +1332,30 @@ def score(pack, target: Target, conditions=("closed", "retrieval"), thinking=(Fa
         if "closed" not in conditions:
             tasks += [(p, "closed", t, False) for p in needs_ref if p["id"] in missing_set]
     index = FactIndex(facts)
+    built: list = []    # (messages, retrieved) per task, or the exception building them raised
+    for probe, cond, think, _ in tasks:
+        try:
+            built.append(_messages_for(probe, cond, index, k, pack.name))
+        except Exception as e:  # noqa: BLE001 - recorded on that item, as a failed request would be
+            built.append(e)
+    prompts_sha256 = _prompts_sha256([(p, c, t, b) for (p, c, t, is_item), b in zip(tasks, built) if is_item])
     done = [0]
     lock = threading.Lock()
     step = max(1, len(tasks) // 10)
     shown_url = target.public()["base_url"]
 
-    def run(task):
-        probe, cond, think, _ = task
-        question = str(probe["question"])
+    def run(job):
+        (probe, cond, think, _), prepared = job
         messages, retrieved = [], None
         res: dict
         try:
-            if cond == "retrieval":
-                hits = top_facts(index, question, k=k)
-                retrieved = [f.get("id") for f in hits]
-                if hits:
-                    messages.append({"role": "system", "content": format_facts(hits, pack_name=pack.name)})
-            messages.append({"role": "user", "content": question})
+            if isinstance(prepared, Exception):
+                raise prepared
+            messages, retrieved = prepared
             max_tokens = None if think else ANSWER_MAX_TOKENS
             r = complete(target, messages, thinking=think, max_tokens=max_tokens)
-            res = {"answer": r["text"], "finish_reason": r["finish_reason"], "mean_logprob": r["mean_logprob"]}
+            res = {"answer": r["text"], "finish_reason": r["finish_reason"], "mean_logprob": r["mean_logprob"],
+                   "logprobs_missing": r.get("logprobs_missing")}
         except EvalError as e:
             res = {"answer": "", "error": str(e)[:300]}
         except Exception as e:  # noqa: BLE001 - one bad reply must not sink the whole run
@@ -1178,7 +1369,7 @@ def score(pack, target: Target, conditions=("closed", "retrieval"), thinking=(Fa
         return res
 
     with ThreadPoolExecutor(max_workers=max(1, int(parallel or 1))) as pool:
-        results = list(pool.map(run, tasks))
+        results = list(pool.map(run, list(zip(tasks, built))))
     answered = [r for (_, _, _, is_item), r in zip(tasks, results) if is_item]
     if all(r.get("error") for r in answered):
         raise EvalError(f"Every request to {shown_url} failed; first error: "
@@ -1211,6 +1402,8 @@ def score(pack, target: Target, conditions=("closed", "retrieval"), thinking=(Fa
             it["truncated"] = True
         if r.get("mean_logprob") is not None:
             it["mean_logprob"] = r["mean_logprob"]
+        if r.get("logprobs_missing"):
+            it["logprobs_missing"] = r["logprobs_missing"]
         if r.get("error"):
             it["error"] = r["error"]
             items.append(it)
@@ -1259,6 +1452,11 @@ def score(pack, target: Target, conditions=("closed", "retrieval"), thinking=(Fa
         notes.append(f"{unsettled} open-ended locality answer(s) got no verdict from the judge; they are left out "
                      f"of accuracy (counted as unsettled)")
 
+    gaps = [it["logprobs_missing"] for it in items if it.get("logprobs_missing")]
+    if gaps:
+        notes.append(f"{len(gaps)} answer(s) had {sum(gaps)} generated token(s) with no logprob from the server "
+                     f"(llama-server gives none for a token that ends inside a multi-byte UTF-8 character, e.g. CJK "
+                     f"or emoji): their mean_logprob is over the tokens that had one (items' logprobs_missing)")
     notes += target.notes
     summary, by_family = _summaries(items)
     n_truncated = sum(1 for it in items if it.get("truncated"))
@@ -1273,8 +1471,9 @@ def score(pack, target: Target, conditions=("closed", "retrieval"), thinking=(Fa
         "settings": {"conditions": conditions, "thinking": thinking, "parallel": parallel, "limit": limit,
                      "retrieval_k": k, "temperature": 0,
                      "max_tokens": {"thinking_off": ANSWER_MAX_TOKENS, "thinking_on": None},
-                     "locality_reference": ref_source if needs_ref else None},
-        "probes": {"total": len(all_probes), "scored": len(kept)},
+                     "locality_reference": ref_source if needs_ref else None,
+                     "prompt_cache": prompt_cache_record(target)},
+        "probes": {"total": len(all_probes), "scored": len(kept)}, "prompts_sha256": prompts_sha256,
         "conditions": summary, "by_family": by_family, "skipped": skipped, "notes": notes,
         "items": items, "duration_s": round(time.time() - t0, 2),
     }
