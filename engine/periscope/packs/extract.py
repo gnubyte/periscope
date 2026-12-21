@@ -38,6 +38,7 @@ is raised, so a misconfigured teacher doesn't look like an empty document.
 from __future__ import annotations
 
 import base64
+import html
 import json
 import logging
 import os
@@ -158,19 +159,46 @@ def _strip_markdown(s: str) -> str:
     return re.sub(r"[`*_]+", "", s)
 
 
+# A complete character reference: `&gt;`, `&#62;`, `&#x3E;`. Only these are decoded (`decode_entities`), never
+# HTML's legacy forms without the semicolon ("&copy", "&para=2" in a URL), which XML doesn't have.
+_ENTITY = re.compile(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
+
+
+def decode_entities(text: str) -> str:
+    """`text` with each complete character reference (`&gt;`, `&amp;`, `&#62;`, `&#x3E;`) replaced by the
+    character it stands for, in one pass (`&amp;gt;` becomes `&gt;`, not `>`); anything else is left as written.
+
+    Spans are stored as a reader sees the text: a fact read from a Godot class page's XML quotes "Debug > Visible
+    Collision Shapes", which the file itself holds as `Debug &gt; Visible Collision Shapes`. Checking a span
+    against raw XML (or other entity-escaped text) compares it with this, the source decoded; the span itself is
+    never decoded."""
+    if "&" not in (text or ""):
+        return text or ""
+    return _ENTITY.sub(lambda m: html.unescape(m.group(0)), text)
+
+
 class _Haystack:
     """A source text, normalised once, that spans are looked up in. Besides the text as it is:
 
     - PDF text layers break words across lines with a hyphen. "Character-\\nBody2D" is found as "CharacterBody2D",
       and a hyphenated compound split at its hyphen ("well-\\nknown") as "well-known".
-    - Pages read by vision are Markdown; a quote is found with or without the Markdown marks (`_strip_markdown`)."""
+    - Pages read by vision are Markdown; a quote is found with or without the Markdown marks (`_strip_markdown`).
+    - Raw XML (a Godot class page) escapes `<`, `>` and `&` as `&lt;`, `&gt;`, `&amp;`, while a span quotes the
+      text as read (`decode_entities`): a source holding character references is also looked up decoded. Only
+      the source is decoded, so a span must still match the text verbatim, character for character, once it is."""
 
     def __init__(self, text: str):
         text = text or ""
-        joined = re.sub(r"(\w)-[ \t]*\r?\n[ \t]*(\w)", r"\1\2", text)
-        kept = re.sub(r"(\w)-[ \t]*\r?\n[ \t]*(\w)", r"\1-\2", text)
-        self.forms = {normalise(t) for t in (text, joined, kept)}
-        self.forms |= {normalise(_strip_markdown(t)) for t in (text, joined, kept)}
+        texts = [text]
+        decoded = decode_entities(text)
+        if decoded != text:
+            texts.append(decoded)
+        self.forms = set()
+        for t in texts:
+            joined = re.sub(r"(\w)-[ \t]*\r?\n[ \t]*(\w)", r"\1\2", t)
+            kept = re.sub(r"(\w)-[ \t]*\r?\n[ \t]*(\w)", r"\1-\2", t)
+            self.forms |= {normalise(x) for x in (t, joined, kept)}
+            self.forms |= {normalise(_strip_markdown(x)) for x in (t, joined, kept)}
 
     def has(self, normalised_span: str) -> bool:
         return bool(normalised_span) and any(normalised_span in f for f in self.forms)
