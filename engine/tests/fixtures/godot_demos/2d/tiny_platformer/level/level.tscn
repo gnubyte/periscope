@@ -1,0 +1,27 @@
+[gd_scene load_steps=5 format=3]
+
+[ext_resource type="PackedScene" path="res://player/player.tscn" id="1_player"]
+[ext_resource type="Script" path="res://level/coin.gd" id="2_coin"]
+[ext_resource type="Script" path="res://hud.gd" id="3_hud"]
+
+[sub_resource type="CircleShape2D" id="CircleShape2D_coin"]
+radius = 8.0
+
+[node name="Level" type="Node2D"]
+
+[node name="TinyPlayer" parent="." instance=ExtResource("1_player")]
+position = Vector2(100, 100)
+
+[node name="Coin" type="Area2D" parent="."]
+position = Vector2(200, 100)
+script = ExtResource("2_coin")
+
+[node name="CollisionShape2D" type="CollisionShape2D" parent="Coin"]
+shape = SubResource("CircleShape2D_coin")
+
+[node name="HUD" type="CanvasLayer" parent="."]
+
+[node name="Score" type="Label" parent="HUD"]
+script = ExtResource("3_hud")
+
+[connection signal="body_entered" from="Coin" to="Coin" method="_on_body_entered"]

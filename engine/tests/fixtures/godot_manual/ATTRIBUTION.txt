@@ -1,0 +1,10 @@
+Excerpts of the Godot Engine documentation (godotengine/godot-docs, branch 4.8), downloaded on 2026-12-21 with
+curl from https://raw.githubusercontent.com/godotengine/godot-docs/4.8/<path> and trimmed to the line ranges
+below (verbatim slices, joined in this order). Used by tests/godot_manual_test.py.
+
+Licence: Creative Commons Attribution 3.0 (CC BY 3.0), by Juan Linietsky, Ariel Manzur and the Godot community.
+
+scene_organization.rst        tutorials/best_practices/scene_organization.rst            lines 1-145, 210-420
+gdscript_styleguide.rst       tutorials/scripting/gdscript/gdscript_styleguide.rst       lines 1-310, 423-452, 553-572, 646-785
+using_character_body_2d.rst   tutorials/physics/using_character_body_2d.rst              lines 1-299
+physics_introduction.rst      tutorials/physics/physics_introduction.rst                 lines 1-216, 464-556
