@@ -43,7 +43,8 @@ The Godot path, run the same two ways (each a thin layer over its module, so the
 
 - `import_books` reads books you own (DRM-free EPUBs, PDFs, photos of pages) into a pack (packs/books.py). Book
   pages only go to a model on your machines unless you allow a hosted one; `default_book_reader` picks the first
-  local one of the pack's reader, the pack's teacher and Periscope's Teacher setting, and says why it skipped any.
+  local one of the pack's reader, Periscope's saved reader, the pack's teacher and Periscope's Teacher setting, and
+  says why it skipped any; when it picks a reader, `default_book_teacher` picks who proposes the facts.
 - `seed_godot_docs` makes (or brings up to date) the "Godot 4.8 (official docs)" pack (packs/godot_docs.py).
 - `godot_status`, `install_godot`, `godot_check`, `godot_run`, `verify_code` and `teach_godot` put a real Godot
   binary to work as the judge (packs/godot.py): is this script Godot 4, does it move the way the camera says, and
@@ -70,6 +71,12 @@ new or empty folder or an earlier export: `export_folder_problem`), `lora_recipe
 training is cloud_train's own API, which enforces consent and keeps credentials out of every result). A benchmark
 and an adapter evaluation take the one-at-a-time lock compile and promote use (HEAVY_KINDS).
 
+The helpers a person picks in the Workshop: `teacher_settings` (Periscope's teacher, "the helper"), `reader_settings`
+(Periscope's reader: the vision model that reads PDF pages and photos of pages, the same setting the Strands screen
+uses), `pack_helpers` / `set_pack_helpers` (a pack's own pack.json "teacher" and "reader"), `helpers_overview` (all
+of them at once, with where each runs, for GET /helpers) and `list_models` (the models a server offers, saving
+nothing). API keys are only ever shown masked (`mask_key`), and a key saved for one server is never sent to another.
+
 Text from books you own stays on your machines: `require_private_targets` refuses to send a pack built from personal
 copies of books (its facts, its test questions) to a model outside them, unless you allow a hosted one; the
 benchmark and the adapter evaluation check it before their first request.
@@ -94,15 +101,25 @@ import zipfile
 from collections import Counter
 from pathlib import Path
 
-from .pack import Pack, PackStore, now_iso
-from .teacher import VISION_URL, Teacher
+from .pack import Pack, PackStore, holds_personal_copies, now_iso
+from .teacher import OLLAMA_URL, VISION_URL, Teacher
 
 log = logging.getLogger("periscope.packs")
 
 TEACHER_FIELDS = ("base_url", "model", "api_key", "api_key_env", "cache_dir", "max_tokens", "temperature", "timeout",
                   "retries")
 DEFAULT_TEACHER = {"base_url": VISION_URL, "model": "", "api_key": "", "api_key_env": ""}
+# The Strands screen's PDF reader until someone saves one (shown, never written to settings.json by itself)
+DEFAULT_READER = {"base_url": OLLAMA_URL, "model": "gemma3:4b", "api_key": "", "api_key_env": ""}
 REACH_TIMEOUT = 3.0      # seconds to wait for a server to answer the "are you there?" check
+MODELS_TIMEOUT = 2 * REACH_TIMEOUT   # seconds to wait for a server's list of models (list_models)
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")     # what an api_key_env may be: a variable's name, never a key
+# The longest each field of a helper may be (a URL, a model name, a key variable's name, a key): enough for any real
+# one, and a 2 MB "model name" doesn't end up in settings.json or pack.json.
+URL_MAX, MODEL_MAX, ENV_MAX, KEY_MAX = 2048, 512, 256, 8192
+_SPACE_OR_CONTROL = re.compile(r"[\x00-\x20\x7f-\x9f]")   # no URL has these (a pasted line break would be a header)
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_KEY_CHARS = re.compile(r"[\x21-\x7e]+")      # an API key: printable ASCII, no spaces (it goes in an HTTP header)
 DROPPED_SHOWN = 20       # dropped items quoted in a result; the rest are counted (the total is always given)
 LOG_LINES = 200          # lines of progress a job keeps (older ones are counted as dropped)
 
@@ -153,45 +170,151 @@ def mask_key(key: str | None) -> str:
     return ("•" * 8 + key[-4:]) if key else ""
 
 
+def _stored_helper(entry, fields) -> dict:
+    """A helper as settings.json holds it, kept only when it can be used: text fields only (a number or a list in a
+    hand-edited file is dropped, not shown or judged), and {} when its base_url isn't one Periscope would accept
+    (not http(s), no host, a port that isn't one, spaces), so a damaged entry falls back to the default instead of being
+    shown, judged or called. A user:password@ or ?query written by hand is kept (a gateway may need a query such
+    as ?api-version=...): it is used as written and only ever shown without them (shown_url)."""
+    if not isinstance(entry, dict):
+        return {}
+    out = {k: entry[k].strip() for k in fields if isinstance(entry.get(k), str)}
+    url = out.get("base_url")
+    if url:
+        try:
+            parts = urllib.parse.urlsplit(url)
+            ok = parts.scheme in ("http", "https") and bool(parts.hostname) and not _SPACE_OR_CONTROL.search(url)
+            parts.port                              # a port that isn't one raises
+        except ValueError:
+            ok = False
+        if not ok:
+            return {}
+    return out
+
+
 def stored_teacher(settings: dict | None) -> dict:
-    """The teacher saved in the engine's settings (key not masked), or {}."""
-    t = (settings or {}).get("teacher")
-    return dict(t) if isinstance(t, dict) else {}
+    """The teacher saved in the engine's settings (key not masked), or {} (none saved, or a damaged entry:
+    _stored_helper)."""
+    entry = (settings or {}).get("teacher")
+    out = _stored_helper(entry, DEFAULT_TEACHER)
+    if out and isinstance(entry, dict):           # numeric tuning a person may add by hand (max_tokens, timeout...)
+        out.update({k: entry[k] for k in TEACHER_FIELDS if k not in DEFAULT_TEACHER and k in entry
+                    and isinstance(entry[k], (int, float)) and not isinstance(entry[k], bool)})
+    return out
+
+
+def check_base_url(url, what: str) -> str:
+    """`url`, stripped, if it can be a model server's address; else ValueError in plain words, starting with `what`
+    ("The teacher's URL", "The server's address"...). The value is never quoted back: a key pasted into the wrong box
+    must not come back in an error, or end up in the engine's log.
+
+    Refused: anything but http:// or https://, spaces and control characters (a pasted line break would become an
+    HTTP header), no host name, a port that isn't one, more than URL_MAX characters, and a user:password@, a ?query
+    or a #fragment. Those last three are where a key hides in a URL (https://me:KEY@host, ?api_key=KEY), and every
+    URL is shown and stored as plain text; they never worked for a helper anyway (the paths Periscope asks for are
+    added after the whole URL). A key goes in "api_key_env" (the name of an environment variable holding it)."""
+    v = str(url or "").strip()
+    if not v.startswith(("http://", "https://")):
+        raise ValueError(f"{what} must start with http:// or https://")
+    if len(v) > URL_MAX:
+        raise ValueError(f"{what} is too long (at most {URL_MAX} characters).")
+    if _SPACE_OR_CONTROL.search(v):
+        raise ValueError(f"{what} can't have spaces or line breaks in it.")
+    try:
+        parts = urllib.parse.urlsplit(v)
+        parts.port                              # a port that isn't a number from 0 to 65535 raises here
+    except ValueError:
+        raise ValueError(f"{what} isn't an address that works: check the host name and the port.") from None
+    if "@" in parts.netloc:
+        raise ValueError(f"{what} can't hold a user name or password (user:password@): it would be shown and stored "
+                         f"as plain text. Give the key's environment variable as \"api_key_env\" instead.")
+    if "?" in v or "#" in v:
+        raise ValueError(f"{what} can't have a ?query or #fragment: a key in it would be shown and stored as plain "
+                         f"text. Give just the server's address, such as http://127.0.0.1:11434/v1, and the key's "
+                         f"environment variable as \"api_key_env\".")
+    if not parts.hostname:
+        raise ValueError(f"{what} has no host name, such as 127.0.0.1 or spark.local.")
+    return v
+
+
+def _checked(field: str, value: str, what: str) -> str:
+    """A non-empty helper field from a request, checked (ValueError in plain words, never quoting the value: it may be
+    a key pasted into the wrong box). `what` is "teacher", "reader"..."""
+    if field == "base_url":
+        return check_base_url(value, f"The {what}'s URL")
+    if field == "model":
+        if len(value) > MODEL_MAX or _CONTROL.search(value):
+            raise ValueError(f"The {what}'s model name must be one line of at most {MODEL_MAX} characters.")
+    elif field == "api_key_env":
+        if len(value) > ENV_MAX or not ENV_NAME.fullmatch(value):
+            raise ValueError(f"The {what}'s key variable must be the name of an environment variable (letters, "
+                             f"digits and _, such as OPENAI_API_KEY), not the key itself.")
+    elif field == "api_key":
+        if len(value) > KEY_MAX or not _KEY_CHARS.fullmatch(value):
+            raise ValueError(f"The {what}'s API key can only hold letters, digits and punctuation, with no spaces "
+                             f"(at most {KEY_MAX} characters). Was something else pasted into it?")
+    return value
+
+
+def _patched(current: dict, patch: dict, what: str, default_url: str) -> dict:
+    """`current` (base_url, model, api_key, api_key_env) with `patch` applied by the rules Periscope's teacher and
+    reader share. Each field the patch names is set (text or null, stripped; ValueError naming the field otherwise),
+    after `_checked` (the base_url by `check_base_url`). An api_key that starts with "•" is the masked one shown, or a
+    copy of one (the app sending back what it was given): it keeps the stored key and is never stored itself.
+
+    Pointing it at another server forgets the stored api_key and api_key_env unless the same patch sends new ones,
+    because a key is for the server it was given for. For the key variable, "new" means a different name: a patch that
+    names another server with the variable already saved (a form still holding what it was filled with) forgets it
+    all the same. To use the same variable on the new server, send it again once the server is changed."""
+    t = dict(current)
+    old_url = t.get("base_url") or default_url
+    old_env = str(t.get("api_key_env") or "")
+    for k in ("base_url", "model", "api_key", "api_key_env"):
+        if k not in patch:
+            continue
+        if patch[k] is not None and not isinstance(patch[k], str):
+            raise ValueError(f'"{k}" must be text')
+        v = (patch[k] or "").strip()
+        if k == "api_key" and v.startswith("•"):
+            continue
+        t[k] = _checked(k, v, what) if v else v
+    t["base_url"] = t.get("base_url") or default_url
+    if not _same_url(t["base_url"], old_url):
+        sent_key = str(patch.get("api_key") or "").strip()
+        if not sent_key or sent_key.startswith("•"):
+            t["api_key"] = ""
+        sent_env = str(patch.get("api_key_env") or "").strip()
+        if not sent_env or sent_env == old_env:
+            t["api_key_env"] = ""
+    return t
 
 
 def teacher_settings(E, patch: dict | None = None) -> dict:
-    """The teacher Periscope uses when a pack names none (GET/POST /teacher), kept in the engine's settings.json
-    like the PDF reader. `patch` changes any of base_url, model, api_key, api_key_env; an api_key equal to the masked
-    one shown (the app sending back what it was given) keeps the stored key. The key is always shown masked.
-    Prefer `api_key_env` (the name of an environment variable holding the key): then the key is never written.
+    """The teacher Periscope uses when a pack names none (GET/POST /teacher; the Workshop calls it the helper), kept
+    in the engine's settings.json like the reader. `patch` changes any of base_url, model, api_key, api_key_env; an
+    api_key equal to the masked one shown (the app sending back what it was given) keeps the stored key. The key is
+    always shown masked. Prefer `api_key_env` (the name of an environment variable holding the key): then the key is
+    never written.
 
     Pointing the teacher at another server forgets the stored api_key and api_key_env unless the same patch sends
     new ones: a key is for the server it was given for, and is never sent on to a different one."""
     s = E._settings()
     t = {**DEFAULT_TEACHER, **stored_teacher(s)}
     if patch:
-        old_url = t.get("base_url") or VISION_URL
-        for k in ("base_url", "model", "api_key", "api_key_env"):
-            if k not in patch:
-                continue
-            v = str(patch[k] or "").strip()
-            if k == "api_key" and v and v == mask_key(t.get("api_key")):
-                continue
-            if k == "base_url" and v and not v.startswith(("http://", "https://")):
-                raise ValueError(f"The teacher's URL must start with http:// or https:// (got {v!r})")
-            t[k] = v
-        t["base_url"] = t.get("base_url") or VISION_URL
-        if not _same_url(t["base_url"], old_url):
-            sent_key = str(patch.get("api_key") or "").strip()
-            if not sent_key or sent_key == mask_key(stored_teacher(s).get("api_key")):
-                t["api_key"] = ""
-            if not str(patch.get("api_key_env") or "").strip():
-                t["api_key_env"] = ""
+        t = _patched(t, patch, "teacher", VISION_URL)
         s["teacher"] = {k: t.get(k, "") for k in DEFAULT_TEACHER}
         E._save_settings(s)
-    return {"base_url": t["base_url"], "model": t.get("model", ""), "api_key": mask_key(t.get("api_key")),
+    return {"base_url": shown_url(t["base_url"]), "model": t.get("model", ""), "api_key": mask_key(t.get("api_key")),
             "api_key_env": t.get("api_key_env", ""), "is_vision": is_vision_url(t["base_url"]),
             "default_url": VISION_URL}
+
+
+def shown_url(url) -> str:
+    """A helper's URL as it may be shown or recorded: without any user:password@, ?query or #fragment
+    (evaluate.public_url), where a key could hide ("" for one that doesn't parse). Nothing Periscope saves has them
+    (check_base_url); this covers a settings.json or pack.json written by hand, or before that rule."""
+    from .evaluate import public_url
+    return public_url(str(url or ""))
 
 
 def _layer(d) -> dict:
@@ -296,6 +419,417 @@ def ensure_reachable(base_url: str, role: str = "teacher", timeout: float = REAC
     why = why_unreachable(base_url, timeout)
     if why:
         raise Unreachable(unreachable_message(base_url, why, role))
+
+
+# ====================================================================================================== helpers
+#
+# The helpers a person picks in the Workshop: Periscope's teacher ("the helper": proposes facts, writes tests,
+# explains plans, judges), Periscope's reader (reads PDF pages and photos of pages), and a pack's own pack.json
+# "teacher" and "reader". GET /helpers shows them all (helpers_overview), POST /helpers/models lists a server's
+# models without saving anything (list_models), POST /reader and POST /packs/{key}/helpers change them.
+
+
+def stored_reader(settings: dict | None) -> dict:
+    """The reader someone saved in the engine's settings.json (key not masked): {"base_url", "model", "api_key",
+    "api_key_env"}, or {} when none was saved (the Strands screen's default is shown then, never written). A saved
+    reader with no base_url reads at DEFAULT_READER's URL (Ollama), as the Strands screen always has."""
+    r = _stored_helper((settings or {}).get("reader"), DEFAULT_READER)
+    if not any(r.get(k) for k in ("base_url", "model")):
+        return {}
+    out = {k: r.get(k, "") for k in DEFAULT_READER}
+    out["base_url"] = out["base_url"] or DEFAULT_READER["base_url"]
+    return out
+
+
+def reader_settings(E, patch: dict | None = None, clear: bool = False) -> dict:
+    """Periscope's reader (POST /reader; the Strands screen's Reader goes through here too, so both screens show the
+    same one): the vision model that reads PDF pages and photos of pages, kept in settings.json "reader". `patch`
+    changes any of base_url, model, api_key, api_key_env by teacher_settings' rules (an http(s) URL; a masked key sent
+    back keeps the stored one; another server forgets the stored key and key variable unless new ones are sent).
+    With no reader saved yet, the patch must say which one (a base_url or a model): a key or key variable alone
+    doesn't make the Strands screen's default a saved reader, which books would then hand pages to (ValueError).
+    `clear` removes the saved reader: books then read pages with the teacher again, and the Strands screen shows its
+    default. Returns `reader_view`."""
+    s = E._settings()
+    if clear:
+        if "reader" in s:
+            s.pop("reader")
+            E._save_settings(s)
+    elif patch:
+        saved = stored_reader(s)
+        if not saved and not any(isinstance(patch.get(k), str) and patch[k].strip() for k in ("base_url", "model")):
+            raise ValueError("No reader is saved yet, so say which one: send its \"base_url\" and \"model\" (with "
+                             "\"api_key_env\" if it needs a key).")
+        r = _patched({**DEFAULT_READER, **saved}, patch, "reader", DEFAULT_READER["base_url"])
+        s["reader"] = {k: r.get(k, "") for k in DEFAULT_READER}
+        E._save_settings(s)
+    return reader_view(s)
+
+
+def reader_view(settings: dict | None) -> dict:
+    """Periscope's reader as it may be shown: {"saved", "base_url", "model", "api_key" (masked), "api_key_env",
+    "default_url", "privacy" (helper_privacy)}. With nothing saved, "saved" is false and base_url and model are the
+    Strands screen's default (books then read pages with the teacher). None reads $PERISCOPE_DATA/settings.json."""
+    saved = stored_reader(engine_settings() if settings is None else settings)
+    r = {**DEFAULT_READER, **saved}
+    return {"saved": bool(saved), "base_url": shown_url(r["base_url"]), "model": r["model"],
+            "api_key": mask_key(r["api_key"]), "api_key_env": r["api_key_env"], "default_url": DEFAULT_READER["base_url"],
+            "privacy": helper_privacy(r)}
+
+
+def teacher_view(settings: dict | None) -> dict:
+    """Periscope's teacher as it may be shown, with where it runs: teacher_settings' fields ("base_url", "model",
+    "api_key" masked, "api_key_env", "is_vision", "default_url") plus "saved" (whether settings.json names one; if
+    not, it is Vision's local API server with its main model) and "privacy" (helper_privacy). None reads
+    $PERISCOPE_DATA/settings.json."""
+    settings = engine_settings() if settings is None else settings
+    t = resolve_teacher(None, None, settings)
+    return {"saved": bool(stored_teacher(settings)), "base_url": shown_url(t.base_url), "model": t.model or "",
+            "api_key": mask_key(t.api_key), "api_key_env": t.api_key_env or "", "is_vision": is_vision_url(t.base_url),
+            "default_url": VISION_URL, "privacy": helper_privacy(t)}
+
+
+def helper_privacy(who) -> dict:
+    """Where a helper or reader (a Teacher, or a {"base_url", "model"} dict) runs, judged from its URL and model name
+    alone (books.reader_privacy, no network call): {"where", "local", "host", "warning", "via"}.
+
+    "where" is "this computer" (loopback), "your network" (a LAN address, your tailnet, a name like *.local or
+    `spark`), "vision" (Vision's local API server with a model name that isn't a hosted one: book pages go there only
+    if Vision says the route is private) or "hosted" (anything reader_privacy says isn't local: a URL off your
+    machines, or a local server forwarding a hosted model's name, such as a Vision route to claude-…; "via" then
+    says which: "vision" or "gateway"). "local" and "warning" are reader_privacy's; "host" is the URL's host."""
+    from . import books
+    pv = books.reader_privacy(who)
+    url = pv.get("url") or ""
+    vision = books._is_vision(who)
+    if not pv["local"]:
+        where = "hosted"
+    elif vision:
+        where = "vision"
+    elif books.url_location(url) == "on this computer":
+        where = "this computer"
+    else:
+        where = "your network"
+    via = ("vision" if vision else "gateway") if where == "hosted" and books.is_local_url(url) else None
+    return {"where": where, "local": bool(pv["local"]), "host": pv.get("host"), "warning": pv.get("warning"),
+            "via": via}
+
+
+PACK_HELPER_FIELDS = ("base_url", "model", "api_key_env")
+_BOOK_READER_ROLES = {"the pack's reader": "pack_reader", "Periscope's reader": "reader",
+                      "the pack's teacher": "pack_teacher", "Periscope's teacher": "teacher"}
+
+
+def _pack_layer(pack: Pack, role: str) -> dict | None:
+    """pack.json's own "teacher" or "reader" as it may be shown: base_url (shown_url), model and api_key_env only (an
+    API key written there by hand is never shown, nor one hidden in its URL), or None when the pack names none."""
+    d = pack.meta.get(role)
+    if not isinstance(d, dict):
+        return None
+    out = {k: str(d.get(k) or "").strip() for k in PACK_HELPER_FIELDS}
+    out["base_url"] = shown_url(out["base_url"]) if out["base_url"] else ""
+    return out
+
+
+def pack_helpers(pack: Pack, settings: dict | None = None) -> dict:
+    """A pack's own helpers, as GET /helpers?pack= and POST /packs/{key}/helpers return them (no network call):
+
+        {"slug", "name", "personal_copy": bool,
+         "teacher": null | {"base_url", "model", "api_key_env", "effective": {"base_url", "model"}, "privacy"},
+         "reader": null | {"base_url", "model", "api_key_env", "privacy"},
+         "book_readers": [{"label", "role", "base_url", "model", "privacy"}]}
+
+    "teacher" and "reader" are pack.json's own fields as written. The teacher's "effective" is what commands use for
+    this pack (resolve_teacher: the pack's fields over Periscope's setting, so a model left empty on the same server
+    as Periscope's teacher is Periscope's model), and its privacy is judged on that. A reader with no base_url (one
+    books skip) has privacy null. "book_readers" is who would be offered a book's pages when the import names no
+    reader, in the order default_book_reader tries them, each server-and-model once; "role" is "pack_reader",
+    "reader" (Periscope's saved reader), "pack_teacher" or "teacher"."""
+    settings = engine_settings() if settings is None else settings
+    out = {"slug": pack.slug, "name": pack.name, "personal_copy": holds_personal_copies(pack.meta),
+           "teacher": None, "reader": None, "book_readers": []}
+    t = _pack_layer(pack, "teacher")
+    if t is not None:
+        eff = resolve_teacher(pack, None, settings)
+        out["teacher"] = {**t, "effective": {"base_url": shown_url(eff.base_url), "model": eff.model or ""},
+                          "privacy": helper_privacy(eff)}
+    r = _pack_layer(pack, "reader")
+    if r is not None:
+        out["reader"] = {**r, "privacy": helper_privacy(r) if r["base_url"] else None}
+    candidates, _notes = _book_reader_candidates(pack, settings, True)
+    out["book_readers"] = [{"label": label, "role": _BOOK_READER_ROLES.get(label, ""),
+                            "base_url": shown_url(who.base_url), "model": who.model or "",
+                            "privacy": helper_privacy(who)} for label, who in candidates]
+    return out
+
+
+def _pack_helper(value, role: str) -> dict | None:
+    """A pack's "teacher" or "reader" from a request: None (clear it), or {"base_url", "model", "api_key_env"}.
+    ValueError, in plain words, for anything else; an API key is refused (pack.json goes with the pack)."""
+    what = "helper" if role == "teacher" else "reader"
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f'"{role}" must be an object such as {{"base_url": "{VISION_URL}", "model": ""}}, or null '
+                         f"to stop using the pack's own {what}")
+    if value.get("api_key") not in (None, ""):
+        raise ValueError(f"A pack can't keep an API key: pack.json goes with the pack when it's exported or backed up. "
+                         f"Give the name of an environment variable that holds the key instead (\"api_key_env\"), or "
+                         f"set the key on Periscope's own {what}, which keeps it in Periscope's settings on this "
+                         f"computer.")
+    bad = [k for k in PACK_HELPER_FIELDS if value.get(k) is not None and not isinstance(value[k], str)]
+    if bad:
+        raise ValueError(f'"{role}": {", ".join(bad)} must be text')
+    url = (value.get("base_url") or "").strip()
+    if not url:
+        raise ValueError(f'"{role}" needs a base_url: the server\'s address, such as "{VISION_URL}" for Vision')
+    url = check_base_url(url, f'"{role}": the base_url')       # never quoted back: it may be a pasted key
+    model = (value.get("model") or "").strip()
+    if len(model) > MODEL_MAX or _CONTROL.search(model):
+        raise ValueError(f'"{role}": the model name must be one line of at most {MODEL_MAX} characters.')
+    env = (value.get("api_key_env") or "").strip()
+    if env and (len(env) > ENV_MAX or not ENV_NAME.fullmatch(env)):        # never echoed: it may be a pasted key
+        raise ValueError(f'"{role}": api_key_env must be the name of an environment variable (letters, digits and '
+                         f"_, such as OPENAI_API_KEY), not the key itself.")
+    return {"base_url": url, "model": model, "api_key_env": env}
+
+
+def _carried_key_env(pack: Pack, role: str, value: dict, settings: dict) -> str | None:
+    """Where the key variable of `value` (a pack's new "teacher" or "reader") is already saved for another server:
+    with the pack's own one of that role, or with Periscope's own (the helper for "teacher", the reader for
+    "reader"), as words such as "Periscope's helper at api.example.com"; else None. That is a form still holding the
+    variable it was filled with after its server was changed, and the variable's key is for that other server."""
+    env = value.get("api_key_env") or ""
+    if not env:
+        return None
+    what = "helper" if role == "teacher" else "reader"
+    own = pack.meta.get(role) if isinstance(pack.meta.get(role), dict) else {}
+    periscope = {**DEFAULT_TEACHER, **stored_teacher(settings)} if role == "teacher" else stored_reader(settings)
+    for whose, saved in ((f"this pack's {what}", own), (f"Periscope's {what}", periscope)):
+        url = str(saved.get("base_url") or "")
+        if str(saved.get("api_key_env") or "").strip() == env and url and not _same_url(url, value["base_url"]):
+            host = urllib.parse.urlsplit(shown_url(url)).netloc or "another server"
+            return f"{whose} at {host}"
+    return None
+
+
+def set_pack_helpers(pack: Pack, body: dict, by: str = "user", settings: dict | None = None) -> list[str]:
+    """Set or clear a pack's own pack.json "teacher" and "reader" from `body` ({"teacher": {...} | null, "reader":
+    {...} | null}: a field left out is unchanged, null removes it). Only base_url, model and api_key_env are written;
+    an "api_key" is refused (ValueError), since pack.json goes with the pack when it is exported or backed up, and so
+    is a base_url with a user:password@, ?query or #fragment (check_base_url). So is an api_key_env that is the one
+    saved for another server, with the pack's own helper of that role or with Periscope's (`_carried_key_env`): its
+    key is for that server. (To move the pack's own helper to another server with the same variable, remove it
+    first.) Both are checked before either is written. A change is recorded like any pack.json change (Pack.touch:
+    version + 1, a history line); nothing changing writes nothing. `settings`: the engine's settings dict (None reads
+    $PERISCOPE_DATA/settings.json). Returns what changed (e.g. ["teacher set", "reader removed"])."""
+    if not isinstance(body, dict) or not any(k in body for k in ("teacher", "reader")):
+        raise ValueError('Send "teacher" and/or "reader": an object such as {"base_url": "...", "model": "..."}, or '
+                         "null to stop using the pack's own one")
+    settings = engine_settings() if settings is None else settings
+    wanted = {role: _pack_helper(body[role], role) for role in ("teacher", "reader") if role in body}
+    for role, value in wanted.items():
+        whose = _carried_key_env(pack, role, value, settings) if value else None
+        if whose:
+            host = urllib.parse.urlsplit(value["base_url"]).netloc
+            raise ValueError(f'"{role}": that key variable is the one saved for {whose}. A key is for the server it '
+                             f"was given for, so it isn't used for {host}: name the environment variable that holds "
+                             f'this server\'s key, or leave "api_key_env" empty.')
+    changed = []
+    for role, value in wanted.items():
+        if value is None:
+            if role in pack.meta:
+                pack.meta.pop(role)
+                changed.append(f"{role} removed")
+        elif pack.meta.get(role) != value:
+            pack.meta[role] = value
+            changed.append(f"{role} set")
+    if changed:
+        pack.touch(by, "helpers: " + ", ".join(changed))
+    return changed
+
+
+def helpers_overview(settings: dict | None = None, pack: Pack | None = None) -> dict:
+    """Every helper at once, for GET /helpers (no network call): {"vision_url", "teacher" (teacher_view), "reader"
+    (reader_view), "pack" (pack_helpers, or null with no pack)}. `settings` is the engine's settings dict (None reads
+    $PERISCOPE_DATA/settings.json)."""
+    settings = engine_settings() if settings is None else settings
+    return {"vision_url": VISION_URL, "teacher": teacher_view(settings), "reader": reader_view(settings),
+            "pack": pack_helpers(pack, settings) if pack is not None else None}
+
+
+def _origin(url: str) -> tuple:
+    """(scheme, host, port) of `url`, the port filled in from the scheme: what must stay the same for a key to go
+    along (a redirect from https:// to http:// on the same host would send it unencrypted)."""
+    try:
+        p = urllib.parse.urlsplit(url)
+        return (p.scheme.lower(), (p.hostname or "").lower(), p.port or {"http": 80, "https": 443}.get(p.scheme.lower()))
+    except ValueError:
+        return ("", url, None)
+
+
+class _KeepKeyHome(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only without the Authorization header when it leads anywhere but the same scheme, host and
+    port: a key is for the server it was given for, and never goes out over plain http when given for https."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(new.full_url) != _origin(req.full_url):
+            new.headers.pop("Authorization", None)
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+def _scrub_key(text: str, key: str) -> str:
+    """`text` with the key (and anything that looks like a bearer token or an API key) replaced by dots: the key as
+    it is, and as a server may quote it back (JSON-escaped, with "/" as "\\/", or URL-encoded)."""
+    text = str(text or "")
+    if key:
+        forms = {key, json.dumps(key)[1:-1], json.dumps(key)[1:-1].replace("/", "\\/"),
+                 urllib.parse.quote(key, safe=""), urllib.parse.quote_plus(key, safe="")}
+        for form in sorted(forms, key=len, reverse=True):
+            text = text.replace(form, "•••")
+    text = re.sub(r"(?i)bearer\s+\S+", "Bearer •••", text)
+    return re.sub(r"\b(sk|pk|rk|hf|gsk|xai|fw|tgp|nvapi|ak)[-_][A-Za-z0-9_\-]{8,}", "•••", text)
+
+
+def list_models(base_url, api_key=None, api_key_env=None, for_: str | None = None, settings: dict | None = None,
+                timeout: float = MODELS_TIMEOUT) -> dict:
+    """The models a server offers (GET <base_url>/models), saving nothing: {"base_url", "reachable", "error",
+    "models", "routes"}. For POST /helpers/models, where the Workshop fills its model lists.
+
+    The key: `api_key` (typed: used for this one request, never stored or returned), else the environment variable
+    `api_key_env`, else, when `for_` names a saved helper ("teacher" or "reader") on the same server, that helper's
+    saved key or key variable; a saved key is never sent to another server (and a redirect to another server, or
+    from https to http, drops it). A masked key sent back counts as no key typed. A key variable that is the one
+    saved for that helper while the server is another one (a form still holding what it was filled with) counts as
+    not given, and the error says so; leave out `for_` to use it on purpose.
+
+    `reachable` is false only when nothing answered (refused, timed out, a name that doesn't resolve); a server that
+    answered with an error (a key it wants, no model list at that URL) is reachable with `error` saying so in plain
+    words, with any key scrubbed out (and none of the server's own text when a key was sent). `models` is the list
+    of model ids, in the server's order, or None when there is no list. `routes` is set for Vision's local API server (whose list carries route names): [{"id", "name",
+    "main", "private"}]. ValueError for a missing URL or one check_base_url refuses, a `for_` that isn't teacher or
+    reader, or a key variable or typed key that can't be one (never quoting it)."""
+    import http.client
+    from .evaluate import public_url
+    url = str(base_url or "").strip()
+    if not url:
+        raise ValueError("Give the server's address (\"base_url\"), such as http://127.0.0.1:11434/v1")
+    url = check_base_url(url, "The server's address")
+    role = {"helper": "teacher"}.get(for_ or "", for_ or "")
+    if role not in ("", "teacher", "reader"):
+        raise ValueError('"for" must be "teacher" (the helper) or "reader"')
+    env = str(api_key_env or "").strip()
+    if env and (len(env) > ENV_MAX or not ENV_NAME.fullmatch(env)):
+        raise ValueError("The key variable must be the name of an environment variable (letters, digits and _, such "
+                         "as OPENAI_API_KEY), not the key itself.")
+    typed = str(api_key or "").strip()
+    if typed and not typed.startswith("•") and (len(typed) > KEY_MAX or not _KEY_CHARS.fullmatch(typed)):
+        raise ValueError(f"An API key can only hold letters, digits and punctuation, with no spaces (at most {KEY_MAX} "
+                         f"characters). Was something else pasted into it?")
+    settings = engine_settings() if settings is None else settings
+    saved = (stored_teacher if role == "teacher" else stored_reader)(settings) if role else {}
+    saved_url = (saved.get("base_url") or (VISION_URL if role == "teacher" else "")) if saved else ""
+    same = bool(saved) and _same_url(saved_url, url)
+    carried = None          # the saved helper's key variable, sent along with another server: not used for it
+    if env and saved and not same and env == str(saved.get("api_key_env") or "").strip():
+        carried = urllib.parse.urlsplit(shown_url(saved_url)).netloc or "another server"
+        env = ""
+    key, missing_env = "", None
+    if typed and not typed.startswith("•"):
+        key = typed
+    elif env:
+        key = os.environ.get(env, "")
+        missing_env = None if key else env
+    elif same:
+        key = saved.get("api_key") or ""
+        if not key and saved.get("api_key_env"):
+            key = os.environ.get(saved["api_key_env"], "")
+            missing_env = None if key else saved["api_key_env"]
+    shown = public_url(url) or url
+    out = {"base_url": shown, "reachable": False, "error": None, "models": None, "routes": None}
+    vision = is_vision_url(url)
+    headers = {"Accept": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    opener = urllib.request.build_opener(_KeepKeyHome())
+    try:
+        with opener.open(urllib.request.Request(shown.rstrip("/") + "/models", headers=headers),
+                         timeout=timeout) as r:
+            raw = r.read(8 << 20)
+    except urllib.error.HTTPError as e:
+        out["reachable"] = True
+        detail = ""
+        if not key:      # with a key sent, the server's own text is left out: it may quote the key in any form
+            try:
+                detail = _scrub_key(e.read(600).decode("utf-8", "replace"), key).strip()
+            except Exception:  # noqa: BLE001 — the status says enough
+                detail = ""
+        if e.code in (401, 403):
+            msg = (f"The server at {shown} wants an API key, or didn't accept the one given (HTTP {e.code}).")
+            if missing_env:
+                msg += f" The key variable {missing_env} isn't set where Periscope runs."
+            elif carried:
+                msg += (f" The key variable given is the one saved for the {'helper' if role == 'teacher' else role} "
+                        f"at {carried}, so it wasn't sent to this server: name the variable that holds this "
+                        f"server's key.")
+            elif not key:
+                msg += " Give the name of the environment variable that holds its key, or type the key."
+        elif e.code == 404:
+            msg = (f"The server at {shown} answered, but has no list of models there (HTTP 404). Is the address "
+                   f"right? It usually ends in /v1.")
+        else:
+            msg = f"The server at {shown} answered with an error (HTTP {e.code})" + (f": {detail[:300]}" if detail
+                                                                                      else ".")
+        out["error"] = _scrub_key(msg, key)
+        return out
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, ConnectionRefusedError):
+            why = "connection refused"
+        elif isinstance(reason, TimeoutError) or "timed out" in str(reason):
+            why = "timed out"
+        else:
+            why = str(reason) or e.__class__.__name__
+        where = urllib.parse.urlsplit(shown).netloc or shown
+        if vision:
+            msg = (f"Vision isn't answering at {where} ({why}). Is it running, with the Local API server on "
+                   f"(Vision ▸ Settings ▸ General ▸ Local API server)?")
+        else:
+            msg = (f"Nothing is answering at {shown} ({why}). Is the server running, and is the address right? It "
+                   f"usually ends in /v1.")
+        out["error"] = _scrub_key(msg, key)
+        return out
+    out["reachable"] = True
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    items = data.get("data", data.get("models")) if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        out["error"] = (f"The server at {shown} answered, but not with a list of models. Is the address right? It "
+                        f"usually ends in /v1.")
+        return out
+    names, routes = [], []
+    for m in items:
+        name = None
+        if isinstance(m, str):
+            name = m
+        elif isinstance(m, dict):
+            name = next((m[k] for k in ("id", "name", "model") if isinstance(m.get(k), str) and m[k].strip()), None)
+        if not name or not name.strip():
+            continue
+        name = name.strip()
+        if name not in names:
+            names.append(name)
+        if isinstance(m, dict) and ("route_id" in m or (vision and isinstance(m.get("name"), str))):
+            routes.append({"id": name, "name": m.get("name") if isinstance(m.get("name"), str) else None,
+                           "main": m.get("main") is True,
+                           "private": m.get("private") if isinstance(m.get("private"), bool) else None})
+    out["models"] = names
+    out["routes"] = routes or None
+    return out
 
 
 # ====================================================================================================== reports
@@ -1172,17 +1706,18 @@ def _teacher_from(value, what: str) -> Teacher | None:
     url = str(value.get("base_url") or "").strip()
     if not url:
         raise ValueError(f'"{what}" needs a base_url, e.g. "http://127.0.0.1:11434/v1"')
-    if not url.startswith(("http://", "https://")):
-        raise ValueError(f'"{what}": the base_url must start with http:// or https:// (got {url!r})')
+    url = check_base_url(url, f'"{what}": the base_url')        # never quoted back: it may be a pasted key
     return Teacher(base_url=url, model=str(value.get("model") or "").strip(),
                    api_key_env=str(value.get("api_key_env") or "").strip())
 
 
 def _book_reader_candidates(pack: Pack, settings: dict, use_teacher: bool) -> tuple[list, list[str]]:
     """The models that may read a book's pages when you name none, in the order they are tried: [(label, Teacher)]
-    for the pack's "reader", the pack's "teacher" (resolved as every command resolves it: over Periscope's setting)
-    and Periscope's Teacher setting (Vision's local API server when none is saved). With `use_teacher` False only the
-    pack's own reader. Also returns notes on entries that can't be used at all (a reader with no base_url)."""
+    for the pack's "reader", Periscope's reader (settings.json "reader", only when someone saved one: an engine where
+    nobody did offers exactly what it always has), the pack's "teacher" (resolved as every command resolves it: over
+    Periscope's setting) and Periscope's Teacher setting (Vision's local API server when none is saved), each
+    server-and-model once. With `use_teacher` False only the two readers. Also returns notes on entries that can't
+    be used at all (a reader with no base_url)."""
     out, notes = [], []
     r = pack.meta.get("reader")
     if isinstance(r, dict):
@@ -1191,6 +1726,10 @@ def _book_reader_candidates(pack: Pack, settings: dict, use_teacher: bool) -> tu
             notes.append("pack.json names a \"reader\" with no base_url, so it was skipped.")
         else:
             out.append(("the pack's reader", t))
+    saved = stored_reader(settings)
+    if saved:
+        out.append(("Periscope's reader", Teacher(base_url=saved["base_url"], model=saved["model"],
+                                                  api_key=saved["api_key"], api_key_env=saved["api_key_env"])))
     if use_teacher:
         if isinstance(pack.meta.get("teacher"), dict):
             out.append(("the pack's teacher", resolve_teacher(pack, None, settings)))
@@ -1204,20 +1743,37 @@ def _book_reader_candidates(pack: Pack, settings: dict, use_teacher: bool) -> tu
     return unique, notes
 
 
+_READER_LABELS = ("the pack's reader", "Periscope's reader")
+
+
 def default_book_reader(pack: Pack, settings: dict | None = None, allow_hosted: bool = False,
                         use_teacher: bool = True) -> tuple[Teacher | None, str | None]:
-    """The model that reads a book's pages and proposes its facts when you name none: (reader, why), where `why`
-    says which candidates were skipped and why (None when nothing was skipped).
+    """The model that reads a book's pages when you name none: (reader, why), where `why` says which candidates were
+    skipped and why (None when nothing was skipped).
 
-    The candidates, in order: the pack's pack.json "reader", the pack's "teacher", and Periscope's Teacher setting
-    (settings.json; Vision's local API server when none is saved). The first one book pages may go to is used: an
-    endpoint on this computer or your local network, and for a route of Vision's local API server only one Vision
-    reports as private (books' privacy rule, which asks Vision). With `allow_hosted`, the first one at all (books
-    then warns about a hosted one). With `use_teacher` False (--no-teacher), only the pack's own reader is a
-    candidate: Periscope's teacher is never handed pages the person asked not to send to a teacher.
+    The candidates, in order: the pack's pack.json "reader", Periscope's reader (settings.json "reader": the one the
+    Workshop and the Strands screen save, used only when someone saved one), the pack's "teacher", and Periscope's
+    Teacher setting (settings.json; Vision's local API server when none is saved). The first one book pages may go
+    to is used: an endpoint on this computer or your local network, and for a route of Vision's local API server only
+    one Vision reports as private (books' privacy rule, which asks Vision). With `allow_hosted`, the first one at all
+    (books then warns about a hosted one). With `use_teacher` False (--no-teacher), only the pack's own reader and
+    Periscope's reader are candidates: Periscope's teacher is never handed pages the person asked not to send to a
+    teacher.
+
+    Who proposes the facts (import_books): a teacher chosen here also proposes them; when a reader is chosen (the
+    pack's or Periscope's), `default_book_teacher` picks the teacher, and the reader proposes them only when no
+    teacher may have the book's text.
 
     When none can be used: (None, why). The book's sections and code samples are still stored, with no facts proposed
     until you name a local reader."""
+    _label, t, why = _pick_book_reader(pack, settings, allow_hosted, use_teacher)
+    return t, why
+
+
+def _pick_book_reader(pack: Pack, settings: dict | None, allow_hosted: bool,
+                      use_teacher: bool) -> tuple[str | None, Teacher | None, str | None]:
+    """default_book_reader's choice with its label: (label, reader, why), label being "the pack's reader",
+    "Periscope's reader", "the pack's teacher" or "Periscope's teacher" (None with no reader)."""
     from . import books
     settings = engine_settings() if settings is None else settings
     candidates, skipped = _book_reader_candidates(pack, settings, use_teacher)
@@ -1235,16 +1791,48 @@ def default_book_reader(pack: Pack, settings: dict | None = None, allow_hosted: 
     if chosen is not None:
         label, t = chosen
         if not skipped:
-            return t, None
-        return t, " ".join(skipped) + f" Using {label} ({describe_teacher(t)}) instead."
+            return label, t, None
+        return label, t, " ".join(skipped) + f" Using {label} ({describe_teacher(t)}) instead."
     if not candidates and not skipped:
-        return None, None            # --no-teacher and the pack names no reader: nothing to read pages with
-    tail = (" Name a reader on your own machines (--reader-url / \"reader\"), or allow a hosted one (--allow-hosted / "
-            "\"allow_hosted\": true).")
+        return None, None, None      # --no-teacher and the pack names no reader: nothing to read pages with
+    tail = (" Name a reader on your own machines (--reader-url / \"reader\", or Periscope's reader setting), or allow a "
+            "hosted one (--allow-hosted / \"allow_hosted\": true).")
     if not use_teacher:
         tail = (" With --no-teacher (\"use_teacher\": false) Periscope's teacher isn't used; name a reader on your own "
                 "machines with --reader-url / \"reader\".")
-    return None, " ".join(skipped) + tail
+    return None, None, " ".join(skipped) + tail
+
+
+def default_book_teacher(pack: Pack, settings: dict | None = None) -> tuple[Teacher | None, str | None]:
+    """The model that proposes a book's facts when the import names no teacher and a reader (the pack's own, or
+    Periscope's saved reader) reads its pages: (teacher, why). A reader is a vision model picked for reading pages;
+    the facts are the teacher's job. The candidates, in order: the pack's "teacher" (resolved over Periscope's
+    setting, as every command resolves it) and Periscope's Teacher setting; the first one the book's text may go to,
+    by the rule book pages follow (on this computer or your local network; a route of Vision's local API server only
+    when Vision reports it as private). `allow_hosted` doesn't widen this: it lets the reader the person was shown be
+    hosted, never a second hosted model (name a teacher, --teacher-url / "teacher", for that).
+
+    When none may have it: (None, why), and the reader proposes the facts, as it always did. `why` names the teachers
+    skipped and the reason (None when nothing was skipped)."""
+    from . import books
+    settings = engine_settings() if settings is None else settings
+    out = []
+    if isinstance(pack.meta.get("teacher"), dict):
+        out.append(("the pack's teacher", resolve_teacher(pack, None, settings)))
+    out.append(("Periscope's teacher", resolve_teacher(None, None, settings)))
+    skipped, seen = [], set()
+    for label, t in out:
+        key = (str(t.base_url).rstrip("/"), t.model or "")
+        if key in seen:
+            continue
+        seen.add(key)
+        pv = books._privacy(t)
+        if pv["local"]:
+            return t, (" ".join(skipped) + f" {label[0].upper()}{label[1:]} ({describe_teacher(t)}) proposes the "
+                                           f"facts.") if skipped else None
+        skipped.append(f"{label[0].upper()}{label[1:]} ({describe_teacher(t)}) wasn't given the book's text: "
+                       f"{_reworded(pv.get('warning'), 'the book') or 'it is not on your machines.'}")
+    return None, " ".join(skipped)
 
 
 def import_books(pack: Pack, paths, reader=None, teacher=None, allow_hosted: bool = False,
@@ -1256,13 +1844,16 @@ def import_books(pack: Pack, paths, reader=None, teacher=None, allow_hosted: boo
     from each section, each with its book, chapter and page, for you to confirm.
 
     `paths`: a book (EPUB, PDF, a folder of page photos) or a list of them. `reader`, `teacher`: Teachers or
-    {"base_url", "model"} dicts; with neither, `default_book_reader` chooses. Book pages only go to a model on this
-    computer or your local network unless `allow_hosted` (books' rule: the import is refused, naming the host). If
-    the teacher stops answering, the books stay stored and the summary's `teacher_error` says so.
+    {"base_url", "model"} dicts; with neither, `default_book_reader` chooses who reads the pages, and when that is a
+    reader (the pack's own, or Periscope's saved reader) `default_book_teacher` chooses who proposes the facts (the
+    reader only when no teacher may have the book's text). A reader named alone also proposes the facts. Book pages
+    only go to a model on this computer or your local network unless `allow_hosted` (books' rule: the import is
+    refused, naming the host). If the teacher stops answering, the books stay stored and the summary's
+    `teacher_error` says so.
 
     `use_teacher` False (--no-teacher, "use_teacher": false): no facts are proposed (as max_sections=0), `teacher` is
-    ignored, and only `reader` or the pack's own reader reads pages: Periscope's teacher setting is never used, so
-    photos of pages with no reader are refused.
+    ignored, and only `reader`, the pack's own reader or Periscope's saved reader reads pages: Periscope's teacher
+    setting is never used, so photos of pages with no reader are refused.
 
     Returns books.import_book's summary plus "pack", "version", "reader", "teacher" (who read the pages and who
     proposed facts, or null when no one did: "teacher" is null when no proposal ran) and "report"
@@ -1283,7 +1874,15 @@ def import_books(pack: Pack, paths, reader=None, teacher=None, allow_hosted: boo
     teacher = books._as_reader(teacher)
     skipped = None
     if reader is None and teacher is None:
-        reader, skipped = default_book_reader(pack, settings, allow_hosted, use_teacher=use_teacher)
+        settings = engine_settings() if settings is None else settings
+        label, reader, skipped = _pick_book_reader(pack, settings, allow_hosted, use_teacher)
+        if reader is not None and use_teacher and label in _READER_LABELS:
+            teacher, why = default_book_teacher(pack, settings)
+            if teacher is None:
+                teacher = reader
+                why += f" {label[0].upper()}{label[1:]} ({describe_teacher(reader)}) proposes the facts too."
+            if why:
+                skipped = f"{skipped} {why.strip()}" if skipped else why.strip()
         if skipped:
             _say(log, skipped)
     if not use_teacher and reader is None and any(books._kind(i, "auto") == "scans" for i in books._book_inputs(items)):

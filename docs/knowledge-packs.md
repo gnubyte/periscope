@@ -71,10 +71,15 @@ version they were made from.
 
 Optional fields:
 
-- `reader`: `{"base_url", "model"}`, the vision model that reads this pack's books (PDF pages, photos of pages).
-  Like `teacher`, it is only sent book pages when it is on your machines (see the licence fields below). With no
-  reader named on the command line or in the request, `import-book` tries this `reader`, then `teacher`, then
-  Periscope's teacher setting, and uses the first one on your machines; with `--no-teacher` only this `reader`.
+- `reader`: `{"base_url", "model", "api_key_env"}`, the vision model that reads this pack's books (PDF pages,
+  photos of pages). Like `teacher`, it is only sent book pages when it is on your machines (see the licence fields
+  below). With no reader named on the command line or in the request, `import-book` tries this `reader`, then
+  Periscope's reader (only if one was saved), then `teacher`, then Periscope's teacher setting, and uses the first
+  one on your machines; with `--no-teacher` only the two readers. `reader PACK` lists them in that order. A reader
+  picked this way reads the pages; the facts come from the first teacher on your machines (the reader's only when
+  there is none).
+  `teacher` and `reader` never hold an API key (pack.json goes with the pack when it is exported or backed up): name
+  the environment variable that holds it in `api_key_env`.
 - **Personal copies.** A pack built from books you own (`import-book`) carries
   `"license": "personal-copy"` (the British spelling `licence` is read too: either one set to `personal-copy`
   counts), `"contains_personal_copies": true`, and the books in
@@ -334,6 +339,39 @@ Any OpenAI-compatible chat endpoint. Vision's local API server (Settings ▸ Gen
 can be your biggest hosted model while the pack goes into a small private one. Which teacher a command uses, first
 match wins: `--teacher-url` / `--teacher-model` / `--teacher-key-env`, the pack's `teacher`, Periscope's Teacher
 setting (`$PERISCOPE_DATA/settings.json`), then Vision with its main model.
+
+The app's Workshop calls the teacher the **helper**, and picks it next to the **reader** (the vision model that reads
+PDF pages and photos of pages: settings.json `"reader"`, the same one the Strands screen uses; with none saved, books
+read pages with the teacher). Over HTTP:
+
+| Route | What it does |
+|---|---|
+| `GET /helpers?pack=` | the helper, the reader and (with `pack`) the pack's own ones and who gets its book pages, each with where it runs (`this computer`, `your network`, `vision`, `hosted`); no network calls |
+| `POST /helpers/models {base_url, api_key_env?, api_key?, for?}` | the models a server offers (Vision lists every route), saving nothing; a typed key is used once, and a saved helper's key only for its own server |
+| `POST /teacher {base_url, model, api_key_env?, api_key?}` | Periscope's helper |
+| `POST /reader {base_url, model, api_key_env?, api_key?}` or `{clear: true}` | Periscope's reader, or none (books then read with the helper) |
+| `POST /packs/{key}/helpers {teacher, reader}` | the pack's own `teacher` / `reader` (`null` removes one; an `api_key` is refused with 400) |
+
+Keys are always shown masked, and a masked key sent back keeps the stored one (anything starting with `•` is never
+stored as a key). Pointing a helper at another server forgets its stored key and key variable unless new ones come
+with it; the key variable already saved, sent again with the new server (a form still holding what it was filled
+with), counts as not new: send it again once the server is changed to use it there. For the same reason
+`POST /helpers/models` with `for` doesn't use the saved helper's key variable on another server (leave `for` out to
+use it on purpose), and `POST /packs/{key}/helpers` refuses a key variable saved for another server, Periscope's or
+the pack's own (400). A key variable name (`api_key_env`) is safer than a typed key, which is kept in Periscope's
+settings on this computer.
+
+A helper's URL must be `http://` or `https://` with a host name, no spaces, at most 2048 characters, and no
+`user:password@`, `?query` or `#fragment`: that is where a key hides in a URL, and URLs are shown and stored as plain
+text (an error never quotes what was sent, in case a key was pasted into the wrong box). A URL with them written into
+settings.json or pack.json by hand is shown without them. A reader is saved only once it names a server or a model:
+a key or key variable alone is refused while none is saved.
+
+Books read pages with the reader and take their facts from the teacher: when the reader picked for a book is the
+pack's own or Periscope's, the first teacher on your machines (the pack's, then Periscope's) proposes the facts, and
+the reader does only when neither may have the book's text (`allow_hosted` doesn't widen that). The Strands screen
+sends its PDF pages to Periscope's reader without these checks: whatever reader you save there, or in the Workshop,
+reads them.
 
 ## The Godot suite (`godot_suite/`)
 

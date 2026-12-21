@@ -448,6 +448,38 @@ mark.ins{background:#123d2c;color:#b9f5d2;border-radius:3px}
 .ws-door .grow{flex:1}.ws-door b{color:#e6fff8}
 .ws .btn:disabled{opacity:.45;cursor:not-allowed}
 .ws-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:12px;align-items:start}
+/* the Helpers panel: which helper and reader Periscope uses, and the forms that change them */
+.ws-hp{padding:8px 12px}
+.ws-hp-line{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap;font-size:12px;line-height:1.5}
+.ws-hp-k{color:var(--mute)}
+.ws-hp-v{margin-right:12px}.ws-hp-v b{font-weight:600}.ws-hp-v b.mono{font-family:var(--mono);font-weight:500}
+.ws-hp-where{color:var(--mute)}
+.ws-hp-line .btn{margin-left:auto}
+.ws-hp-pack{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px;padding:5px 9px;border:1px solid #5a4520;border-radius:7px;background:#231c0e;color:#f2d9a6;font-size:11.8px}
+.ws-hp-pack b{color:#fff}.ws-hp-pack b.mono{font-family:var(--mono);font-weight:500}
+.ws-hp-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:8px 0 4px;align-items:start}
+@media (max-width:1100px){.ws-hp-cards{grid-template-columns:1fr}}
+.ws-hp-card{display:grid;gap:7px;align-content:start;padding:10px 12px;border:1px solid var(--line2);border-radius:9px;background:var(--panel2);min-width:0}
+.ws-hp-h{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;font-size:12.5px}
+.ws-hp-h>span b.mono{font-family:var(--mono);font-weight:500}
+.ws-hp-form{padding:10px;border:1px solid #2a3a52;border-radius:9px;background:#0c1420;display:grid;gap:8px}
+.ws-hp-form h4{margin:0;font-size:12px;color:var(--text)}
+.ws-hp-form .grid{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 10px;align-items:center}
+.ws-hp-form .grid .inp,.ws-hp-form .grid select{width:100%}
+.ws-hp-form .grid>span>.inp{width:100%}
+.ws-hp-listrow{display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap}
+.ws-hp-listrow>div{flex:1;min-width:180px;align-self:center}.ws-hp-listrow .ws-err{margin-top:0}
+/* a listing's error gets a row of its own, under the button, rather than a narrow column beside it */
+.ws-hp-listrow>div:has(.ws-err){flex-basis:100%}
+.ws-hp-fs{border:0;margin:0;padding:0;min-width:0;display:grid;gap:8px}
+.ws-hp-src{gap:14px;font-size:12px;border:0;margin:0;padding:0;min-width:0}.ws-hp-src label{display:flex;align-items:center;gap:5px}
+.ws-hp-src>legend{float:left;padding:0;margin:0;font-size:12px}
+.ws-hp-where.hosted{color:#ff9fb2;font-weight:600}
+.ws-hp-bad{color:#ffc6d1}
+.ws-hp-stale{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;font-size:11.8px;color:#ffc6d1}
+.ws-hp-pack>span{flex:1;min-width:200px}
+.ws-hp-sub{font-size:10.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em;margin-bottom:3px}
+.ws-hp-ok{font-size:11.5px;color:var(--ok)}
 @media (max-width:1250px){.ws-grid{grid-template-columns:1fr}}
 .ws-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .ws-row .inp{flex:1;min-width:200px;font-family:var(--mono)}

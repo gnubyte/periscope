@@ -1,6 +1,7 @@
 """What the engine does with strands: build, apply (live or merged into the weights), re-fit, try, read PDFs."""
 from __future__ import annotations
 
+import os
 import threading
 import time
 import traceback
@@ -41,24 +42,46 @@ def _job(E, kind, fn):
 
 
 def reader_settings(E, patch: dict | None = None) -> dict:
-    """The vision model PDFs are read with (any OpenAI-compatible server) and extra capture folders."""
+    """The vision model PDFs are read with (any OpenAI-compatible server) and extra capture folders.
+
+    The reader is Periscope's reader, settings.json "reader", the same one the Workshop's Helpers panel sets (POST
+    /reader): it is read and written by packs.jobs.reader_settings, so the key rules are the same (shown masked, a
+    masked key sent back keeps the stored one, another server forgets the stored key and key variable unless new
+    ones are sent; "api_key_env" names an environment variable holding the key). Until someone saves one, the
+    default (Ollama's gemma3:4b) is shown but not written: saving only capture folders leaves it unsaved.
+
+    The reader's fields must be text (or null) and "capture_folders" a list of folder paths (or null): ValueError
+    naming the field otherwise, checked before anything is saved and never quoting the value."""
+    from .packs import jobs as PJ
+    patch = patch or {}
+    fields = {k: patch[k] for k in ("base_url", "model", "api_key", "api_key_env") if k in patch}
+    bad = [k for k, v in fields.items() if v is not None and not isinstance(v, str)]
+    if bad:
+        raise ValueError(f'"{bad[0]}" must be text')
+    folders = patch.get("capture_folders")
+    if folders is not None and not (isinstance(folders, list) and all(isinstance(p, str) for p in folders)):
+        raise ValueError('"capture_folders" must be a list of folder paths, such as ["/Users/me/captures"]')
+    if fields:
+        PJ.reader_settings(E, fields)
     s = E._settings()
-    r = s.setdefault("reader", {"base_url": "http://127.0.0.1:11434/v1", "model": "gemma3:4b", "api_key": ""})
     s.setdefault("capture_folders", [])
-    if patch:
-        for k in ("base_url", "model", "api_key"):
-            if k in patch:
-                r[k] = str(patch[k] or "")
-        if "capture_folders" in patch:
-            s["capture_folders"] = [str(p) for p in patch["capture_folders"] if p]
+    if folders is not None:
+        s["capture_folders"] = [p for p in folders if p.strip()]
         E._save_settings(s)
-    shown = {**r, "api_key": ("•" * 8 + r["api_key"][-4:]) if r.get("api_key") else ""}
+    view = PJ.reader_view(s)
+    shown = {k: view[k] for k in ("base_url", "model", "api_key", "api_key_env", "saved")}
     return {"reader": shown, "capture_folders": s["capture_folders"],
             "scanned": [str(p) for p in st.capture_folders(s["capture_folders"])]}
 
 
 def _reader(E) -> dict:
-    return E._settings().get("reader") or {}
+    """The saved reader to read PDFs with ({} when none was saved), its key filled in from its key variable
+    (api_key_env) when no key is stored: in memory only, for this read."""
+    r = E._settings().get("reader")
+    r = dict(r) if isinstance(r, dict) else {}
+    if r and not r.get("api_key") and r.get("api_key_env"):
+        r["api_key"] = os.environ.get(str(r["api_key_env"]), "")
+    return r
 
 
 # ---------------------------------------------------------------------------------------------------- evidence

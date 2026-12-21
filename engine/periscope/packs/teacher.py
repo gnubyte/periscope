@@ -27,6 +27,13 @@ VISION_URL = "http://127.0.0.1:8337/v1"
 OLLAMA_URL = "http://127.0.0.1:11434/v1"
 
 
+def _shown(url) -> str:
+    """A server's URL as an error may show it: without a user:password@ or ?query, where a key could hide (only a
+    hand-edited settings.json or pack.json can still hold one: every route refuses them)."""
+    from .evaluate import public_url
+    return public_url(str(url or "")) or "(an address that doesn't parse)"
+
+
 class TeacherError(RuntimeError):
     pass
 
@@ -118,12 +125,12 @@ class Teacher:
                 return text
             except urllib.error.HTTPError as e:
                 detail = e.read().decode("utf-8", "replace")[:500]
-                err = TeacherError(f"{self.base_url} answered HTTP {e.code}: {detail}")
+                err = TeacherError(f"{_shown(self.base_url)} answered HTTP {e.code}: {detail}")
                 if e.code in (400, 401, 403, 404):
                     break
             except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError) as e:
                 hint = " — is Vision's Local API server on (Settings ▸ General)?" if "8337" in self.base_url else ""
-                err = TeacherError(f"Couldn't reach the teacher at {self.base_url}: {e}{hint}")
+                err = TeacherError(f"Couldn't reach the teacher at {_shown(self.base_url)}: {e}{hint}")
             time.sleep(1.5 * (attempt + 1))
         raise err
 
