@@ -3570,7 +3570,7 @@ def main(argv: list[str] | None = None) -> int:
             vs = list_variants(store)
             _print(vs, args.json, "\n".join(
                 f"{v['slug']}: " + (v["error"] if v.get("error") else
-                                    f"{v['base']['name']} + {', '.join(f'{p['key']} v{p['version']}' for p in v['packs'])}"
+                                    f"{v['base']['name']} + {', '.join('%s v%s' % (p['key'], p['version']) for p in v['packs'])}"
                                     f" ({v['method']}, {v['builds']} build(s))") for v in vs) or "no variants yet")
         elif args.cmd == "show":
             r = get_variant(store, args.slug)
