@@ -158,6 +158,10 @@ jobs:
       - name: Build the DMG (npm run dist:mac)
         working-directory: app
         timeout-minutes: 60
+        env:
+          # electron-builder skips signing in pull-request builds unless told otherwise. A trial build must be signed
+          # the way a release is, or the check below tests something the release never ships. Ad-hoc: no secrets.
+          CSC_FOR_PULL_REQUEST: 'true'
         run: |
           # Freezes the engine with PyInstaller (engine/.venv, engine/periscope-engine.spec), then builds the app and
           # the DMG. The app is ad-hoc signed (package.json: mac.identity "-"), not notarized.
