@@ -18,7 +18,8 @@ if (!fs.existsSync(venvPy) && !process.env.PERISCOPE_PYTHON) {
 }
 const python = fs.existsSync(venvPy) ? venvPy : py;
 const pip = (args) => { console.log('> pip', args.join(' ')); execFileSync(python, ['-m', 'pip', ...args], { cwd: engineDir, stdio: 'inherit' }); };
-pip(['install', '-q', '-r', 'requirements.txt', 'pyinstaller>=6']);
+// PyInstaller is held to 6.x, so a new major version can't change a release build without anyone choosing it.
+pip(['install', '-q', '-r', 'requirements.txt', 'pyinstaller>=6.22,<7']);
 
 // Python's build-config module (_sysconfigdata_*) records where Python was installed, which is usually under the
 // builder's home folder (e.g. /Users/<name>/...). Bundle a copy with that prefix replaced so release builds don't

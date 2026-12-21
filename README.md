@@ -158,7 +158,7 @@ Switch to **Technical** for the original terminology.
 
 ## Run it (development)
 
-Requirements: [Ollama](https://ollama.com) with at least one supported model pulled (`ollama pull gemma3:1b`, `ollama pull granite3.1-moe:1b` or `ollama pull qwen3.5:4b`), Python 3.11+ and Node 20+.
+Requirements: [Ollama](https://ollama.com) with at least one supported model pulled (`ollama pull gemma3:1b`, `ollama pull granite3.1-moe:1b` or `ollama pull qwen3.5:4b`), Python 3.10+ (the tests run on 3.12) and Node 20+.
 
 ```bash
 cd engine
@@ -196,7 +196,9 @@ npm run dist:win:zip   # → app/dist/Periscope-<version>-win.zip (builds on mac
 npm run dist:win       # NSIS installer + zip; build it on Windows (on a Mac it needs Rosetta/wine)
 ```
 
-`npm run build:engine` freezes the Python engine into `engine/dist/periscope-engine/`. electron-builder ships that folder inside the app, and the packaged app runs it instead of the virtualenv. The macOS build is unsigned; sign and notarize it before distributing.
+`npm run build:engine` freezes the Python engine into `engine/dist/periscope-engine/`. electron-builder ships that folder inside the app, and the packaged app runs it instead of the virtualenv. The macOS build is ad-hoc signed but not notarized, so macOS asks before opening a downloaded copy the first time (the release notes say how to open it).
+
+Releases are built and published by GitHub Actions when a version tag is pushed. [RELEASING.md](RELEASING.md) has the steps, how to re-run a failed release, and how to do it all by hand on a Mac.
 
 ## Tests
 
@@ -205,7 +207,7 @@ cd engine
 .venv/bin/python tests/api_smoke.py        # needs a running engine on :8977
 ```
 
-This runs labeling, trace, breakpoints, compare, skills, and weight edit and undo. The knowledge-pack, Godot, LoRA and cloud modules have unit tests in `engine/tests/` (`*_test.py`); the Godot ones need a Godot 4 binary (`GODOT_BIN`), and the heavier LoRA tests skip, with the reason, unless their tools are there. Strands have their own test, which builds tiny random models itself and needs no running engine:
+This runs labeling, trace, breakpoints, compare, skills, and weight edit and undo. The knowledge-pack, Godot, LoRA and cloud modules have unit tests in `engine/tests/` (`*_test.py`); the Godot ones need a Godot 4 binary (`GODOT_BIN`), and the heavier LoRA tests skip, with the reason, unless their tools are there. CI (`.github/workflows/ci.yml`) runs them on pull requests and pushes to main: the engine tests with `engine/requirements-dev.txt` and Godot 4.8, the LoRA tests with `engine/requirements-lora-dev.txt`, and the Workshop screen test (`node --test app/tests/workshop.test.js`). It also checks that the engine compiles and starts on Python 3.10, the oldest version the app accepts. Strands have their own test, which builds tiny random models itself and needs no running engine:
 
 ```bash
 .venv/bin/python -m unittest tests/strands_test.py -v
