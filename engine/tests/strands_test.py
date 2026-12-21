@@ -28,6 +28,7 @@ from periscope import strand_jobs as SJ  # noqa: E402
 from periscope.engine import Engine  # noqa: E402
 from periscope.gguf_io import GGUFFile  # noqa: E402
 from tiny_model import write_tiny_gemma  # noqa: E402
+from fingerprint_test import write_tiny_gemma_typed  # noqa: E402  (tiny-a again, matrices in F16)
 
 
 def episode(turn, prompt, response, verdict, signal=None, correction_of=None, feedback=None, history=()):
@@ -126,6 +127,7 @@ class StrandsTest(unittest.TestCase):
         cls.tmp = Path(tempfile.mkdtemp(prefix="periscope-strands-"))
         cls.model_a = write_tiny_gemma(str(cls.tmp / "tiny-a.gguf"), seed=0, name="tiny-a")
         cls.model_a2 = write_tiny_gemma(str(cls.tmp / "tiny-a2.gguf"), seed=7, name="tiny-a2")             # same shape
+        cls.model_a16 = write_tiny_gemma_typed(str(cls.tmp / "tiny-a-f16.gguf"), seed=0, name="tiny-a-f16")  # same base
         cls.model_b = write_tiny_gemma(str(cls.tmp / "tiny-b.gguf"), layers=3, d_model=48, ffn=72, heads=4,
                                        kv_heads=2, head_dim=12, seed=3, name="tiny-b")                       # another shape
         cls.captures = cls.tmp / "captures"
@@ -240,13 +242,28 @@ class StrandsTest(unittest.TestCase):
         type(self).sid = sid
 
     # ------------------------------------------------------------------------------------------ other models
-    def test_04_same_shape_applies_as_is_other_shape_refits(self):
+    def test_04_same_base_applies_as_is_same_shape_and_other_shape_refit(self):
         E, sid = self.E, self.sid
-        load(E, self.model_a2, "tiny-a2")
         s = SJ._stores(E)[0].get(sid)
+        fitted = s["fits"]["tiny-a"]
+        self.assertTrue(fitted["signature"]["fingerprint"].startswith("gemma3:"), "fits record the checkpoint's fingerprint")
+        # tiny-a2 has every shape tiny-a has but other weights (another seed). This test used to expect the delta to
+        # apply as it is. It shouldn't: a delta is a change to particular weights, so on other weights it loads without
+        # complaint and pushes the wrong ones. Fingerprints tell the two apart ('same-shape'), so it's a re-fit now.
+        load(E, self.model_a2, "tiny-a2")
+        key, why = SJ.fit_for(E, s)
+        self.assertIsNone(key, why)
+        self.assertTrue(SJ.apply(E, sid, "live")["needs_refit"])
+        c = st.compatibility(fitted["signature"], st.model_signature(E.model, E.gf, E.model_name), fitted["targets"])
+        self.assertEqual((c["ok"], c["lineage"], c["verified"]), (False, "same-shape", True))
+        # tiny-a stored at another precision (its matrices in F16) is the same checkpoint at another quantization:
+        # 'same-base', so the delta fitted on tiny-a applies as it is.
+        load(E, self.model_a16, "tiny-a-f16")
         key, why = SJ.fit_for(E, s)
         self.assertEqual(key, "tiny-a")
         self.assertIn("same shape", why)
+        c = st.compatibility(fitted["signature"], st.model_signature(E.model, E.gf, E.model_name), fitted["targets"])
+        self.assertEqual((c["ok"], c["lineage"]), (True, "same-base"))
         self.assertNotIn("needs_refit", SJ.apply(E, sid, "live"))
         self.assertTrue(st.live(E.model))
         # A model of another shape can't take the delta: it is re-fitted from the strand's evidence.

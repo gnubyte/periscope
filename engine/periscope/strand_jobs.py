@@ -146,7 +146,7 @@ def build(E, body: dict) -> dict:
 
     def work(job):
         sid = uuid.uuid4().hex[:10]
-        sig = st.model_signature(E.model, E.gf, E.model_name)
+        sig = st.model_signature(E.model, E.gf, E.model_name, edits=(E.project or {}).get("edits"))
         key = st.sig_key(sig)
         lws, curve, analysis, steer = _fit(E, job, examples, cfg, None)
         s = {"id": sid, "name": name, "created": time.time(), "evidence": ev,
@@ -177,7 +177,7 @@ def refit(E, sid: str, body: dict) -> dict:
     cfg = {**s.get("config", {}), **{k: body[k] for k in ("rank", "alpha", "steps", "lr", "beta", "layers") if k in body}}
 
     def work(job):
-        sig = st.model_signature(E.model, E.gf, E.model_name)
+        sig = st.model_signature(E.model, E.gf, E.model_name, edits=(E.project or {}).get("edits"))
         key = st.sig_key(sig)
         lws, curve, analysis, steer = _fit(E, job, examples, cfg, None)
         s2 = strands.get(sid)
@@ -199,7 +199,7 @@ def refit(E, sid: str, body: dict) -> dict:
 
 def fit_for(E, s: dict) -> tuple[str | None, str]:
     """The fit of a strand that applies to the loaded model as it is: its own, or one from a same-shape model."""
-    sig = st.model_signature(E.model, E.gf, E.model_name)
+    sig = st.model_signature(E.model, E.gf, E.model_name, edits=(E.project or {}).get("edits"))
     key = st.sig_key(sig)
     fits = s.get("fits", {})
     if key in fits and st.compatible(fits[key]["signature"], sig, fits[key]["targets"]):

@@ -48,6 +48,36 @@ mockup/   the approved GUI mockup (simulated data)
 
 Project state (symbols, freezes, breakpoints, edits, modules, labels, skill results) is saved per model under the app's data folder.
 
+## Knowledge packs: teaching your private models
+
+A **knowledge pack** is what you want your own models to know (facts) and how you want them to answer
+(behaviours), kept as plain JSON files in `~/KnowledgePacks/<pack>/` ([format](docs/knowledge-packs.md)).
+[Vision](https://github.com/gnubyte/vision) writes to the same folder: an answer you mark right, `/teach <fact>`, or
+the chat's model proposing what to keep. Periscope turns packs into tested, permanent changes to a model:
+
+1. **Evidence → pack.** Import Vision captures, PDFs (read page by page by a vision model) or notes; a **teacher**
+   model proposes facts, each tied to a verbatim quote, and you confirm them. The teacher is any OpenAI-compatible
+   endpoint — usually Vision's local API server, which reaches every model you've set up in Vision by name, so a
+   big hosted model does the reading and writing while the pack goes into a small private one.
+2. **Tests.** Held-out questions per fact (direct, paraphrase, reverse, cloze, two-hop, locality, abstain), written
+   with a different recipe than the training text, plus a regression set.
+3. **Scorecards.** Any model behind an OpenAI-style endpoint (llama.cpp on the Spark, Ollama, a hosted API,
+   Periscope itself) is asked every question closed-book and with the pack's facts in front of it.
+4. **Compile.** On a model Periscope can open, the pack becomes a strand trained on the parts the accepted answers
+   depend on; it's scored again (closed-book, retrieval, compiled, compiled + retrieval) through Periscope's own
+   OpenAI-style endpoint (`/v1/chat/completions`, `<model>` vs `<model>@compiled`), and a verdict says whether it
+   helped without breaking what must not change.
+5. **Promote.** The strand is merged into the weights and exported as a new GGUF registered with Ollama. The
+   exported file alone carries the change (`engine/tests/compile_lora_test.py` reloads it fresh and checks).
+
+Fingerprints (`packs/fingerprint.py`) decide when a compiled artefact can be reused: identical checkpoint or another
+quantization of the same base, yes; anything else, re-compile from the pack. For Qwen4 35B-A3B,
+`packs/engram_addr.py` maps every token position to the rows of its n-gram "engram" table exactly as llama.cpp does —
+the groundwork for compiling knowledge into that table on the Spark (next phase).
+
+A walkthrough for doing all of this from Vision, the command line (`python -m periscope.packs …`) or Python is in
+[docs/teach-your-models.md](docs/teach-your-models.md).
+
 ### Strands in detail
 
 - **Evidence from Vision.** In Vision, turn on *Settings ▸ General ▸ Periscope ▸ Record open-model chats* (or `/periscope on`). Each chat becomes `~/Library/Application Support/Vision/periscope-captures/<chat>.jsonl`, one `periscope.trace/1` object per turn: `messages`, `steps`, `response`, `verdict` (accepted / corrected / unrated), `signal` (explicit / followup / moved_on / goal_complete), `feedback`, `accepted_at`, `correction_of`. Periscope also scans `~/.periscope/inbox`, folders listed in `$PERISCOPE_CAPTURES`, and folders added in the Strands screen; `POST /strands/captures/import` takes a capture directly. Accepted answers become targets (an explicit accept weighs 1.5, a weak "moved on" 0.5); an answer the person corrected plus the one they then accepted becomes a preference pair.

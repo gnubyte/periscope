@@ -13,14 +13,17 @@ A strand is built in three steps, the way a compiler's debugger is used on a pro
 3. **Weights.** A low-rank delta (LoRA: W += B·A · α/r) is trained only on the projections the analysis picked —
    next-token loss on accepted answers, plus a DPO term on the pairs — with the base weights frozen.
 
-The strand keeps the evidence, the analysis and one delta per model it was fitted on. On a model of the same shape
-the delta is applied as it is; on any other model it is re-fitted from the same evidence (raw weights don't carry
-across architectures, the evidence does). A delta can run live (switch it on and off), or be merged into the
-weights as a Periscope edit, so the Weights screen shows it and Export writes it into a GGUF for Ollama.
+The strand keeps the evidence, the analysis and one delta per model it was fitted on. On the same checkpoint, or
+another quantization of it (told apart by fingerprint, see periscope.packs.fingerprint), the delta is applied as it
+is; on any other model — even one with the same shapes but other weights — it is re-fitted from the same evidence
+(raw weights don't carry across checkpoints, the evidence does). A delta can run live (switch it on and off), or be
+merged into the weights as a Periscope edit, so the Weights screen shows it and Export writes it into a GGUF for
+Ollama.
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import math
@@ -551,21 +554,109 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
 # ====================================================================================== the strand on disk
 
 
-def model_signature(model, gf, name: str) -> dict:
+def model_signature(model, gf, name: str, cache_dir: str | None = None, edits: list | None = None) -> dict:
+    """What a delta is fitted on: the model's name, family and projection shapes, plus the checkpoint's fingerprint
+    (periscope.packs.fingerprint: `fingerprint` id, `tokenizer_sha`, `weights_hint`, the matrix sample and the other
+    fields `lineage()` compares), so a delta is applied as it is only to the same checkpoint or another quantization
+    of it. If the file can't be fingerprinted, `fingerprint` is None and `fingerprint_error` says why (compatible()
+    then falls back to shapes). `cache_dir` keeps fingerprints on disk between runs; they are always cached in memory.
+
+    The fingerprint describes the file on disk. The weights in memory can differ from it: Weights-screen edits and
+    strands merged as edits are applied on top (`Engine.project["edits"]`). Pass that list as `edits` and the
+    signature records how many were active and a digest of them (`edits`, `edits_digest`, see edits_digest()), so
+    compatibility() only calls a fit verified when the same edits were active then and now. Without `edits` those
+    keys are left out, which compatibility() reads as "not recorded"."""
     shapes = {n: list(W.shape) for n, W in model.W.items() if n in candidate_targets(model)}
-    return {"name": name, "arch": gf.arch(), "layers": model.L, "d_model": model.D, "shapes": shapes}
+    sig = {"name": name, "arch": gf.arch(), "layers": model.L, "d_model": model.D, "shapes": shapes}
+    path = getattr(gf, "path", None)
+    try:
+        from .packs import fingerprint as fpm   # imported here so strands keeps working if packs can't be imported
+        if not path:
+            raise FileNotFoundError("the loaded model has no file path")
+        fp = fpm.fingerprint(path, cache_dir=cache_dir, reader=getattr(gf, "reader", None))   # reuse the parsed header
+        sig.update(fpm.signature_fields(fp))
+    except Exception as e:
+        sig.update({"fingerprint": None, "fingerprint_error": f"{e.__class__.__name__}: {e}"})
+    if edits is not None:
+        edits = [e for e in edits if isinstance(e, dict)]
+        sig.update({"edits": len(edits), "edits_digest": edits_digest(edits)})
+    return sig
+
+
+def edits_digest(edits: list | None) -> str | None:
+    """A short hash of the weight edits active on a loaded model, in the order they are applied (Weights-screen edits
+    and merged strands: `Engine.project["edits"]`), or None when there are none. Each edit's own id and creation time
+    are left out, so removing an edit and making the same one again gives the same digest."""
+    keep = [{k: v for k, v in e.items() if k not in ("id", "created")} for e in edits or [] if isinstance(e, dict)]
+    if not keep:
+        return None
+    return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
 
 
 def sig_key(sig: dict) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", sig["name"]).strip("_") or "model"
 
 
-def compatible(delta_sig: dict, sig: dict, tensors: list[str]) -> bool:
-    """Whether a delta fitted on `delta_sig` applies to a model as it is: same family and the same shape for every
-    projection the delta touches."""
+def compatibility(delta_sig: dict, sig: dict, tensors: list[str]) -> dict:
+    """Whether a delta fitted on the model `delta_sig` describes applies as it is to the model `sig` describes, and
+    why: {"ok": bool, "lineage": 'identical' | 'same-base' | 'same-shape' | 'different' | None, "verified": bool,
+    "why": "plain English"}.
+
+    Shapes come first: same family, and every projection the delta touches exists with the same shape. Then the
+    two checkpoints' fingerprints are compared (periscope.packs.fingerprint.lineage): the delta applies as it is
+    only to the 'identical' checkpoint or a 'same-base' one (another quantization of the same weights). A model with
+    the same shapes but other weights ('same-shape': another fine-tune, a merged LoRA, another seed) needs a re-fit,
+    because a delta is a change to particular weights: it would load without complaint and push the wrong ones.
+
+    `verified` says how sure the answer is. A refusal is always verified (other shapes or other weights don't become
+    compatible). A yes is verified only when both fingerprints could be compared AND both signatures record the
+    weight edits that were active in memory (model_signature's `edits`) and they are the same; otherwise the reason
+    says what is unverified. A strand saved before fingerprints, or one whose model couldn't be fingerprinted, falls
+    back to the shape check alone, unverified."""
     if delta_sig.get("arch") != sig.get("arch"):
-        return False
-    return all(sig["shapes"].get(t) is not None and sig["shapes"].get(t) == delta_sig["shapes"].get(t) for t in tensors)
+        return {"ok": False, "lineage": "different", "verified": True,
+                "why": f"another architecture ({delta_sig.get('arch')} vs {sig.get('arch')})"}
+    bad = [t for t in tensors if sig["shapes"].get(t) is None or sig["shapes"].get(t) != delta_sig["shapes"].get(t)]
+    if bad:
+        return {"ok": False, "lineage": "different", "verified": True,
+                "why": f"{len(bad)} of the {len(tensors)} projections it changes are missing or another shape here (e.g. {bad[0]})"}
+    if delta_sig.get("fingerprint") and sig.get("fingerprint"):
+        from .packs.fingerprint import APPLY_AS_IS, explain_lineage
+        info = explain_lineage(delta_sig, sig)
+        if info["checks"].get("shapes") is None and info["lineage"] != "identical":
+            return {"ok": True, "lineage": None, "verified": False,
+                    "why": f"the shapes match, but the weights are unverified: the fingerprints can't be compared ({info['reason']})"}
+        res = {"ok": info["lineage"] in APPLY_AS_IS, "lineage": info["lineage"], "verified": True, "why": info["reason"]}
+        if res["ok"]:
+            unsure = _edits_unverified(delta_sig, sig)
+            if unsure:
+                res.update(verified=False, why=f"{info['reason']}; {unsure}")
+        return res
+    if not delta_sig.get("fingerprint"):
+        if delta_sig.get("fingerprint_error"):
+            missing = f"the model it was fitted on couldn't be fingerprinted ({delta_sig['fingerprint_error']})"
+        else:
+            missing = "it was fitted before Periscope fingerprinted models"
+    else:
+        missing = f"this model couldn't be fingerprinted ({sig.get('fingerprint_error') or 'no fingerprint'})"
+    return {"ok": True, "lineage": None, "verified": False, "why": f"the shapes match, but the weights are unverified: {missing}"}
+
+
+def _edits_unverified(delta_sig: dict, sig: dict) -> str | None:
+    """Why the weights in memory can't be vouched for even though the files match, or None if they can."""
+    if "edits_digest" not in delta_sig or "edits_digest" not in sig:
+        return ("whether weight edits (Weights-screen edits, merged strands) were active in memory isn't recorded "
+                "for both, so the weights it was fitted on are unverified")
+    if delta_sig["edits_digest"] != sig["edits_digest"]:
+        return (f"but other weight edits are active in memory (it was fitted with {delta_sig.get('edits', '?')} edit(s) "
+                f"active, {sig.get('edits', '?')} now), so the weights it changes aren't exactly the ones it was fitted on")
+    return None
+
+
+def compatible(delta_sig: dict, sig: dict, tensors: list[str]) -> bool:
+    """Whether a delta fitted on `delta_sig` applies to a model as it is (see compatibility() for the rules and the
+    reason)."""
+    return compatibility(delta_sig, sig, tensors)["ok"]
 
 
 class StrandStore:
