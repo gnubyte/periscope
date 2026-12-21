@@ -1,0 +1,28 @@
+# What train_lora.py needs: on the DGX Spark for Qwen4 trained on its GGUF with Unsloth (route gguf); on a rented GPU
+# box for a 16-bit LoRA on Qwen4 (route lora16 or merge: ~56B parameters with the PLE table, ~112 GB in bf16, ~130 GB
+# to train with everything on the GPU, so an H200 141GB or 2x H100 80GB; Hugging Face's Qwen4 blog) and for GLM.
+# parity_check.py (Qwen4 recipes) needs only torch, transformers and numpy.
+#
+# Names only, no versions -- UNVERIFIED for your machine. Check Unsloth's Qwen4 guide
+# (https://unsloth.ai/docs/models/qwen4/train) for the minimum versions it asks for, in particular a transformers release
+# that knows Qwen4 (qwen4_exp) or GLM-5.3-Flash (glm5_next), and the Unsloth release with GGUF-base training.
+#
+# Periscope ran train_lora.py (CPU, a tiny model) with: torch 2.15.0, transformers 5.27.1, peft 0.22.0, trl 1.20.0,
+# accelerate 1.16.0, datasets 5.2.0, safetensors 0.8.0. Those are known to work together for the script itself.
+#
+# torch: install the CUDA build for the machine first (the Spark is aarch64 with a CUDA 13 driver: use PyTorch's or
+# NVIDIA's instructions for it); `pip install -r requirements-spark.txt` then keeps the torch you have.
+torch
+transformers
+peft
+trl
+accelerate
+datasets
+safetensors
+sentencepiece
+# For --engine unsloth (Qwen4 trained on the GGUF you serve on the Spark, or a faster 16-bit LoRA on the rented box):
+# install Unsloth the way its Qwen4 guide says (it pins its own versions of the packages above, so install it last),
+# then uncomment or skip these lines. Training on a GGUF (--gguf) also needs the gguf package, 0.10.0 or newer, which transformers reads
+# GGUF files with and Unsloth doesn't install by default (Unsloth's unsloth/_gguf_load.py).
+# unsloth
+# gguf>=0.10.0

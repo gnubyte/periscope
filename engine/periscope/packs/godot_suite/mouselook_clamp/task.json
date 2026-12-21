@@ -1,0 +1,54 @@
+{
+ "id": "mouselook_clamp",
+ "title": "3D mouse look with the pitch clamped",
+ "pain_point": "Unclamped pitch that flips the view, inverted axes, and roll from rotating both axes on one node.",
+ "category": "camera, WASD and direction",
+ "script": "player.gd",
+ "base": "CharacterBody3D",
+ "actions": {},
+ "prompt": "Write `player.gd` for Godot 4 (GDScript 2.0), attached to a CharacterBody3D in a first-person game:\n\nPlayer (CharacterBody3D) <- player.gd\n├─ CollisionShape3D\n└─ Pivot (Node3D): at head height\n   └─ Camera3D\n\nMouse look: every InputEventMouseMotion turns the view. Moving the mouse right turns right and moving it left turns left (turn the Player body or the Pivot around the vertical axis); moving the mouse up looks up and moving it down looks down (tilt the Camera3D; not inverted). Clamp looking up and down to about 89 degrees so the view never flips over, however far the mouse moves. Never tilt or roll the Player body itself. Use a mouse sensitivity of 0.003 radians per pixel. Handle the event in _unhandled_input() and don't depend on the mouse mode (capturing the mouse in _ready() is fine). Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "mouse_right_turns_right",
+   "what": "Moving the mouse right turns the view right."
+  },
+  {
+   "name": "mouse_left_turns_left",
+   "what": "Moving the mouse left turns the view left."
+  },
+  {
+   "name": "mouse_up_looks_up",
+   "what": "Moving the mouse up looks up (not inverted)."
+  },
+  {
+   "name": "mouse_down_looks_down",
+   "what": "Moving the mouse down looks down (not inverted)."
+  },
+  {
+   "name": "pitch_clamped_up",
+   "what": "However far the mouse moves up, the view stops at about 89° and never flips over."
+  },
+  {
+   "name": "pitch_clamped_down",
+   "what": "However far the mouse moves down, the view stops at about -89° and never flips over."
+  },
+  {
+   "name": "no_roll",
+   "what": "Diagonal mouse movements never roll the camera (the horizon stays level)."
+  },
+  {
+   "name": "body_stays_upright",
+   "what": "The Player body is never tilted; only turned around Y."
+  }
+ ],
+ "max_frames": 1000,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Rotates the camera with rotate_x() and never clamps the pitch, so the view flips upside down.",
+  "alt_good": [
+   "alt_good.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

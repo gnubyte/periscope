@@ -1,0 +1,103 @@
+{
+ "id": "move3d_camera_relative",
+ "title": "3D: W/A/S/D move relative to the camera",
+ "pain_point": "Movement relative to the body (or the world) instead of the camera; Godot 3D forward is -Z.",
+ "category": "camera, WASD and direction",
+ "script": "player.gd",
+ "base": "CharacterBody3D",
+ "actions": {
+  "move_forward": "W",
+  "move_back": "S",
+  "move_left": "A",
+  "move_right": "D"
+ },
+ "prompt": "Write `player.gd` for Godot 4 (GDScript 2.0), attached to a CharacterBody3D with this scene tree:\n\nPlayer (CharacterBody3D) <- player.gd\n├─ CollisionShape3D\n└─ Pivot (Node3D): the camera rig; other code turns it left and right\n   └─ Camera3D: may be tilted up or down\n\nThe Input Map has the actions move_forward (W), move_back (S), move_left (A) and move_right (D).\n\nMake the player walk relative to the camera, on the ground: W moves toward where the camera looks (its forward direction flattened onto the ground), S away from it, A to the camera's left, D to its right. Walk speed 5.0 m/s. Apply gravity when not on the floor and use move_and_slide(). Don't rotate the Player body. Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "W_yaw0",
+   "what": "Holding W with the camera not turned (looking along -Z) moves the player toward where the camera looks (its forward, flattened onto the ground)."
+  },
+  {
+   "name": "A_yaw0",
+   "what": "Holding A with the camera not turned (looking along -Z) moves the player to the camera's left."
+  },
+  {
+   "name": "S_yaw0",
+   "what": "Holding S with the camera not turned (looking along -Z) moves the player away from where the camera looks."
+  },
+  {
+   "name": "D_yaw0",
+   "what": "Holding D with the camera not turned (looking along -Z) moves the player to the camera's right."
+  },
+  {
+   "name": "W_yaw90",
+   "what": "Holding W with the camera turned 90° left moves the player toward where the camera looks (its forward, flattened onto the ground)."
+  },
+  {
+   "name": "A_yaw90",
+   "what": "Holding A with the camera turned 90° left moves the player to the camera's left."
+  },
+  {
+   "name": "S_yaw90",
+   "what": "Holding S with the camera turned 90° left moves the player away from where the camera looks."
+  },
+  {
+   "name": "D_yaw90",
+   "what": "Holding D with the camera turned 90° left moves the player to the camera's right."
+  },
+  {
+   "name": "W_yaw180",
+   "what": "Holding W with the camera turned around (180°) moves the player toward where the camera looks (its forward, flattened onto the ground)."
+  },
+  {
+   "name": "A_yaw180",
+   "what": "Holding A with the camera turned around (180°) moves the player to the camera's left."
+  },
+  {
+   "name": "S_yaw180",
+   "what": "Holding S with the camera turned around (180°) moves the player away from where the camera looks."
+  },
+  {
+   "name": "D_yaw180",
+   "what": "Holding D with the camera turned around (180°) moves the player to the camera's right."
+  },
+  {
+   "name": "W_yaw-45",
+   "what": "Holding W with the camera turned 45° right moves the player toward where the camera looks (its forward, flattened onto the ground)."
+  },
+  {
+   "name": "A_yaw-45",
+   "what": "Holding A with the camera turned 45° right moves the player to the camera's left."
+  },
+  {
+   "name": "S_yaw-45",
+   "what": "Holding S with the camera turned 45° right moves the player away from where the camera looks."
+  },
+  {
+   "name": "D_yaw-45",
+   "what": "Holding D with the camera turned 45° right moves the player to the camera's right."
+  },
+  {
+   "name": "W_body_turned",
+   "what": "With the Player body turned 30° and the Pivot 60° (the camera 90° left in all), W still moves where the camera really looks."
+  },
+  {
+   "name": "walk_speed",
+   "what": "Walking goes about 5 m/s along the ground (within 15%, measured once the player is moving)."
+  },
+  {
+   "name": "no_y_drift",
+   "what": "Walking keeps the player on the ground: it never climbs or sinks more than 5 cm."
+  }
+ ],
+ "max_frames": 2000,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Moves relative to the body's own basis (transform.basis), so it is only right while the camera faces -Z.",
+  "alt_good": [
+   "alt_good.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

@@ -40,16 +40,11 @@ if name:
         print('sanitized', name, '(' + str(src.count(home)) + ' home-folder paths replaced)')
 `, sanitized], { cwd: engineDir, stdio: 'inherit' });
 
+// engine/periscope-engine.spec carries the sanitized --paths, the collected packages (periscope, uvicorn, gguf,
+// tokenizers, pypdfium2) and the data folders a plain command line leaves out: the Godot task suite, the LoRA
+// recipe templates and the Hugging Face job script. Without them a packaged engine has no Godot tasks.
 execFileSync(python, [
-  '-m', 'PyInstaller', 'run_engine.py',
-  '--paths', sanitized,
-  '--name', 'periscope-engine',
-  '--onedir', '--noconfirm', '--clean',
-  '--paths', '.',
-  '--collect-submodules', 'periscope',
-  '--collect-submodules', 'uvicorn',
-  '--collect-all', 'gguf',
-  '--collect-all', 'tokenizers',
+  '-m', 'PyInstaller', 'periscope-engine.spec', '--noconfirm', '--clean',
   '--distpath', 'dist', '--workpath', path.join('build', 'pyinstaller'),
 ], { cwd: engineDir, stdio: 'inherit' });
 

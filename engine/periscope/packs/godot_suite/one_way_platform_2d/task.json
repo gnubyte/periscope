@@ -1,0 +1,64 @@
+{
+ "id": "one_way_platform_2d",
+ "title": "2D physics setup: one-way platforms with drop-through",
+ "pain_point": "One-way platforms: drop-through that switches collision off and never back on (or only on the next jump), toggles collision_layer instead of collision_mask, or turns off the floor's layer too.",
+ "category": "physics setup",
+ "script": "player.gd",
+ "base": "CharacterBody2D",
+ "actions": {
+  "move_left": "A",
+  "move_right": "D",
+  "move_down": "S",
+  "jump": "Space"
+ },
+ "prompt": "Write `player.gd` for Godot 4 (GDScript 2.0), attached to a CharacterBody2D in a side-view 2D platformer with one-way platforms:\n\nPlayer (CharacterBody2D) <- player.gd\n└─ CollisionShape2D\n\nThe level has a solid floor (a StaticBody2D on collision layer 1) and one-way platforms: StaticBody2Ds on collision layer 2 whose CollisionShape2D has one_way_collision = true, so they only block from above. The Player's collision_mask already has layers 1 and 2. The Input Map has the actions move_left (A), move_right (D), move_down (S) and jump (Space).\n\nApply gravity (get_gravity()) so the player falls and lands, and use move_and_slide(). move_left and move_right run at 200 pixels per second. jump works only while standing on the floor or a platform and sets velocity.y to -400. Jumping from below a one-way platform passes up through it and lands on top, and the player can stand on it. Holding move_down and pressing jump while standing on a one-way platform drops down through it instead of jumping (for example by turning off the player's collision with layer 2 for a moment; the floor's layer 1 must stay in the collision_mask the whole time); the platform must be solid again soon afterwards, so the player lands on it the next time it falls onto it from above or jumps up to it from below. Holding move_down alone does nothing. Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "lands_on_floor",
+   "what": "Dropped onto the floor under a one-way platform, the player lands and rests on the floor."
+  },
+  {
+   "name": "jumps_up_through",
+   "what": "Jumping from under the one-way platform carries the player up through it (its feet rise above the platform's top)."
+  },
+  {
+   "name": "lands_on_platform",
+   "what": "After jumping up through it, the player comes down onto the one-way platform and stands on it."
+  },
+  {
+   "name": "stands_on_platform",
+   "what": "Standing on the one-way platform with nothing pressed, the player stays put for 1 s."
+  },
+  {
+   "name": "down_alone_stays",
+   "what": "Holding move_down alone on the platform does not drop the player through it."
+  },
+  {
+   "name": "jump_from_platform",
+   "what": "Pressing jump alone on the platform jumps (at least 10 px up) and lands back on the platform; pressing jump again in mid-air, while falling, does not jump again."
+  },
+  {
+   "name": "drops_through",
+   "what": "Holding move_down and pressing jump on the platform drops the player through it onto the floor below, without jumping first, without falling through the floor, and without turning off layer 1 (the floor and walls) in the collision_mask at any point."
+  },
+  {
+   "name": "lands_on_platform_again",
+   "what": "After a drop-through the platform is solid again: put just above it with no velocity, the player falls onto it and stands there, and a jump from under it lands on it."
+  }
+ ],
+ "max_frames": 1200,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Drops through by turning off collision_mask layer 2 and never turns it back on, so after the first drop the player can't land on any one-way platform.",
+  "other_bad": {
+   "bad_no_drop.gd": "No drop-through: down + jump just jumps.",
+   "bad_layer.gd": "Turns off its own collision_layer bit 2 instead of the collision_mask bit, which changes nothing about what the player collides with, so it never drops.",
+   "bad_whole_mask.gd": "Drops through by setting the whole collision_mask to 0 for a moment, so the floor and walls on layer 1 are off too while dropping.",
+   "bad_reenable_on_jump.gd": "Turns the platforms' layer back on only on the next jump, so after a drop the player falls through a one-way platform it lands on from above.",
+   "bad_air_jump.gd": "Jumps without checking is_on_floor(), so jump works again in mid-air."
+  },
+  "alt_good": ["alt_good.gd", "alt_good_nudge.gd", "alt_good_game_feel.gd"]
+ },
+ "harness": "harness.gd"
+}

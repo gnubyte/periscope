@@ -1,0 +1,69 @@
+{
+ "id": "screen_shake",
+ "title": "2D trauma-based screen shake",
+ "pain_point": "Shake offsets that accumulate (offset += random) and never return to zero, trauma that decays per frame instead of per second, and shaking the camera's position instead of its offset.",
+ "category": "game feel",
+ "script": "shake_camera.gd",
+ "base": "Camera2D",
+ "actions": {},
+ "prompt": "Write `shake_camera.gd` for Godot 4 (GDScript 2.0), attached to the Camera2D that follows the player:\n\nPlayer (CharacterBody2D): moved by other code\n├─ CollisionShape2D\n└─ Camera2D <- shake_camera.gd\n\nGive the camera trauma-based screen shake that other code triggers (explosions, hits):\n- `var trauma: float = 0.0` (0 to 1) and `func add_trauma(amount: float) -> void`, which adds amount to trauma, never going above 1.0.\n- Trauma goes down by 0.8 per second, never below 0, at any frame rate (a full 1.0 lasts 1.25 s whether the game runs at 30, 60 or 144 frames per second).\n- The shake strength is trauma squared. Every frame set the camera's offset to offset.x = 32 * strength * randf_range(-1.0, 1.0) and offset.y = 24 * strength * randf_range(-1.0, 1.0): a fresh random number in [-1, 1] for each axis every frame (a RandomNumberGenerator's randf_range() is fine too; smooth noise is not what's asked here).\n- With no trauma the offset is exactly Vector2.ZERO: before any shake and as soon as a shake ends.\n- Shake only through offset: never change the camera's position, so it keeps following the player.\n\nUpdate it in _process(delta) or _physics_process(delta), using delta, and leave Engine.time_scale alone. Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "still_at_rest",
+   "what": "With no trauma, the camera's offset is exactly (0, 0)."
+  },
+  {
+   "name": "shakes",
+   "what": "add_trauma(1.0) makes the camera shake from the next frame on, reaching at least 15% of the maximum offset (32, 24) px, both ways on each axis (left and right, up and down) and by a different amount every frame."
+  },
+  {
+   "name": "stronger_with_more_trauma",
+   "what": "More trauma shakes clearly more: the mean shake over the first 0.2 s for trauma 1.0 is at least 1.5 times that for 0.5, which is at least 1.5 times that for 0.2."
+  },
+  {
+   "name": "trauma_squared",
+   "what": "Each axis of the offset stays within max_offset * trauma² (32 and 24 px times trauma squared) and uses that range: averaged over a shake, |offset| per axis is at least 30% (add_trauma(1.0)) or 25% (add_trauma(0.5)) of max_offset * trauma²; a fresh randf_range(-1.0, 1.0) averages 50%."
+  },
+  {
+   "name": "decay_30fps",
+   "what": "At 30 fps a full shake (trauma 1.0) ends after 1.25 s."
+  },
+  {
+   "name": "decay_60fps",
+   "what": "At 60 fps a full shake (trauma 1.0) ends after 1.25 s."
+  },
+  {
+   "name": "decay_144fps",
+   "what": "At 144 fps a full shake (trauma 1.0) ends after 1.25 s."
+  },
+  {
+   "name": "trauma_clamped",
+   "what": "Trauma is capped at 1.0: add_trauma(3.0), or 0.6 then 0.7, shakes for 1.25 s like 1.0."
+  },
+  {
+   "name": "returns_to_zero",
+   "what": "When a shake ends, the offset is exactly (0, 0) and stays there."
+  },
+  {
+   "name": "position_untouched",
+   "what": "The camera's position never changes (it keeps following the player while it shakes)."
+  }
+ ],
+ "max_frames": 2500,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Adds a random step to the offset every frame: the offset wanders beyond what the trauma allows and never comes back to zero.",
+  "alt_good": [
+   "alt_good.gd",
+   "alt_good_rng.gd"
+  ],
+  "other_bad": {
+   "bad_per_frame.gd": "Decays trauma by a fixed amount per frame, so a shake lasts 2.5 s at 30 fps and 0.52 s at 144 fps.",
+   "bad_linear.gd": "Shake strength proportional to trauma instead of trauma squared.",
+   "bad_cubed.gd": "Shake strength trauma cubed instead of trauma squared: small hits barely shake (trauma 0.5 shakes an eighth as much as a full hit instead of a quarter).",
+   "bad_one_sided.gd": "Uses randf() (0 to 1) instead of a number in [-1, 1], so the view only ever shifts right and down."
+  }
+ },
+ "harness": "harness.gd"
+}

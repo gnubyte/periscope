@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- Verbatim excerpts of the Godot 4.8 class reference (godotengine/godot 4.8-stable, doc/classes/*.xml, MIT),
+     one <class> per page with only the members godot_docs_test.PurposeListsAndCaveatsTest reads. -->
+<excerpts>
+<class name="Engine" inherits="Object" api_type="core">
+	<methods>
+		<method name="get_version_info" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+				Returns the current engine version information as a [Dictionary] containing the following entries:
+				- [code]major[/code] - Major version number as an int;
+				- [code]minor[/code] - Minor version number as an int;
+				- [code]patch[/code] - Patch version number as an int;
+				- [code]hex[/code] - Full version encoded as a hexadecimal int with one byte (2 hex digits) per number (see example below);
+				- [code]status[/code] - Status (such as "beta", "rc1", "rc2", "stable", etc.) as a String;
+				- [code]build[/code] - Build name (e.g. "custom_build") as a String;
+				- [code]hash[/code] - Full Git commit hash as a String;
+				- [code]timestamp[/code] - Holds the Git commit date UNIX timestamp in seconds as an int, or [code]0[/code] if unavailable;
+				- [code]string[/code] - [code]major[/code], [code]minor[/code], [code]patch[/code], [code]status[/code], and [code]build[/code] in a single String.
+				The [code]hex[/code] value is encoded as follows, from left to right: one byte for the major, one byte for the minor, one byte for the patch version. For example, "3.1.12" would be [code]0x03010C[/code].
+				[b]Note:[/b] The [code]hex[/code] value is still an [int] internally, and printing it will give you its decimal representation, which is not particularly meaningful. Use hexadecimal literals for quick version comparisons from code:
+				[codeblocks]
+				[gdscript]
+				if Engine.get_version_info().hex &gt;= 0x040100:
+					pass # Do things specific to version 4.1 or later.
+				else:
+					pass # Do things specific to versions before 4.1.
+				[/gdscript]
+				[csharp]
+				if ((int)Engine.GetVersionInfo()["hex"] &gt;= 0x040100)
+				{
+					// Do things specific to version 4.1 or later.
+				}
+				else
+				{
+					// Do things specific to versions before 4.1.
+				}
+				[/csharp]
+				[/codeblocks]
+			</description>
+		</method>
+	</methods>
+</class>
+<class name="SceneTree" inherits="MainLoop" api_type="core">
+	<members>
+		<member name="paused" type="bool" setter="set_pause" getter="is_paused" default="false">
+			If [code]true[/code], the scene tree is considered paused. This causes the following behavior:
+			- 2D and 3D physics will be stopped, as well as collision detection and related signals.
+			- Depending on each node's [member Node.process_mode], their [method Node._process], [method Node._physics_process] and [method Node._input] callback methods may not called anymore.
+		</member>
+	</members>
+</class>
+<class name="Transform2D">
+	<methods>
+		<method name="determinant" qualifiers="const">
+			<return type="float" />
+			<description>
+				Returns the [url=https://en.wikipedia.org/wiki/Determinant]determinant[/url] of this transform basis's matrix. For advanced math, this number can be used to determine a few attributes:
+				- If the determinant is exactly [code]0.0[/code], the basis is not invertible (see [method inverse]).
+				- If the determinant is a negative number, the basis represents a negative scale.
+				[b]Note:[/b] If the basis's scale is the same for every axis, its determinant is always that scale by the power of 2.
+			</description>
+		</method>
+	</methods>
+</class>
+<class name="PackedScene" inherits="Resource" api_type="core">
+	<constants>
+		<constant name="GEN_EDIT_STATE_DISABLED" value="0" enum="GenEditState">
+			If passed to [method instantiate], blocks edits to the scene state.
+		</constant>
+		<constant name="GEN_EDIT_STATE_INSTANCE" value="1" enum="GenEditState">
+			If passed to [method instantiate], provides local scene resources to the local scene.
+			[b]Note:[/b] Only available in editor builds.
+		</constant>
+		<constant name="GEN_EDIT_STATE_MAIN" value="2" enum="GenEditState">
+			If passed to [method instantiate], provides local scene resources to the local scene. Only the main scene should receive the main edit state.
+			[b]Note:[/b] Only available in editor builds.
+		</constant>
+		<constant name="GEN_EDIT_STATE_MAIN_INHERITED" value="3" enum="GenEditState">
+			It's similar to [constant GEN_EDIT_STATE_MAIN], but for the case where the scene is being instantiated to be the base of another one.
+			[b]Note:[/b] Only available in editor builds.
+		</constant>
+	</constants>
+</class>
+<class name="Control" inherits="CanvasItem" api_type="core">
+	<methods>
+		<method name="add_theme_color_override">
+			<return type="void" />
+			<param index="0" name="name" type="StringName" />
+			<param index="1" name="color" type="Color" />
+			<description>
+				Creates a local override for a theme [Color] with the specified [param name]. Local overrides always take precedence when fetching theme items for the control. An override can be removed with [method remove_theme_color_override].
+				See also [method get_theme_color].
+				[b]Example:[/b] Override a [Label]'s color and reset it later:
+				[codeblocks]
+				[gdscript]
+				# Given the child Label node "MyLabel", override its font color with a custom value.
+				$MyLabel.add_theme_color_override("font_color", Color(1, 0.5, 0))
+				# Reset the font color of the child label.
+				$MyLabel.remove_theme_color_override("font_color")
+				# Alternatively it can be overridden with the default value from the Label type.
+				$MyLabel.add_theme_color_override("font_color", get_theme_color("font_color", "Label"))
+				[/gdscript]
+				[csharp]
+				// Given the child Label node "MyLabel", override its font color with a custom value.
+				GetNode&lt;Label&gt;("MyLabel").AddThemeColorOverride("font_color", new Color(1, 0.5f, 0));
+				// Reset the font color of the child label.
+				GetNode&lt;Label&gt;("MyLabel").RemoveThemeColorOverride("font_color");
+				// Alternatively it can be overridden with the default value from the Label type.
+				GetNode&lt;Label&gt;("MyLabel").AddThemeColorOverride("font_color", GetThemeColor("font_color", "Label"));
+				[/csharp]
+				[/codeblocks]
+			</description>
+		</method>
+	</methods>
+</class>
+<class name="Input" inherits="Object" api_type="core">
+	<methods>
+		<method name="get_gravity" qualifiers="const">
+			<return type="Vector3" />
+			<description>
+				Returns the gravity in m/s² of the device's accelerometer sensor, if the device has one. Otherwise, the method returns [constant Vector3.ZERO].
+				[b]Note:[/b] This method only works on Android and iOS. On other platforms, it always returns [constant Vector3.ZERO].
+				[b]Note:[/b] For Android, [member ProjectSettings.input_devices/sensors/enable_gravity] must be enabled.
+			</description>
+		</method>
+	</methods>
+</class>
+</excerpts>

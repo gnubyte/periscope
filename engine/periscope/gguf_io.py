@@ -8,10 +8,30 @@ import subprocess
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, NamedTuple
 
 import numpy as np
-from gguf import GGUFReader, GGUFWriter, GGUFValueType, GGMLQuantizationType
-from gguf.quants import dequantize
+
+
+def import_gguf():
+    """The `gguf` package to use: Periscope's pinned copy of llama.cpp's gguf-py (periscope/vendor/gguf, see
+    VENDORED.md) first, because it reads the newest ggml types and keys the PyPI release may not know yet; the
+    installed `gguf` package if the vendored copy can't be imported. Returns the module."""
+    global GGUF_SOURCE
+    try:
+        from .vendor import gguf as mod
+        GGUF_SOURCE = "vendored llama.cpp b12973"
+    except Exception as e:   # pragma: no cover - only when the vendored copy is broken or its deps are missing
+        import gguf as mod
+        GGUF_SOURCE = f"installed gguf (vendored copy failed: {e.__class__.__name__}: {e})"
+    return mod
+
+
+GGUF_SOURCE = ""
+_gguf = import_gguf()
+GGUFReader, GGUFWriter, GGUFValueType, GGMLQuantizationType = (_gguf.GGUFReader, _gguf.GGUFWriter, _gguf.GGUFValueType,
+                                                              _gguf.GGMLQuantizationType)
+dequantize = _gguf.quants.dequantize
 
 OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 if not OLLAMA.startswith("http"):
@@ -249,6 +269,208 @@ class GGUFFile:
         return self.reader.fields[key].contents()
 
 
+class GGUFSet:
+    """A GGUF model the way llama.cpp sees it: one `.gguf` file, or every part of a split model
+    (`name-00001-of-00003.gguf`, `name-00002-of-00003.gguf`, …) read together as one. Files are memory-mapped, so
+    opening is quick and nothing is read from disk until you look at it.
+
+        with GGUFSet.open("Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf") as g:   # any part opens all of them
+            g.arch()                                     # 'qwen4exp'
+            g.field("general.name")                      # decoded: str, int, float, bool or a list
+            g.field_raw("qwen4exp.ple.head_offsets")     # exact: a numpy array, uint64 stays uint64
+            t = g.tensors["blk.0.attn_q.weight"]         # GGUFSet.Tensor(shard, tensor, ggml_type, shape, n_bytes)
+            g.tensor_bytes("blk.0.attn_q.weight", 0, 4096)   # its first 4 KB, raw (still quantized)
+            g.row_bytes("blk.0.attn_q.weight")           # bytes per row at its quantization
+
+    `tensors` is the merged index of every part, by tensor name. Shapes are in ggml order (ne0, the row length,
+    first), as in `TensorInfo`. Problems that don't stop reading (a part whose `split.no` doesn't match its
+    position, a tensor count that disagrees with `split.tensors.count`) are logged in `warnings`; missing parts and
+    a tensor that appears in two parts raise.
+    """
+
+    class Tensor(NamedTuple):
+        """One tensor in the merged index."""
+        shard: int                # which file of the set it's in (0 = the first)
+        tensor: Any               # the gguf ReaderTensor (name, tensor_type, data_offset, data …)
+        ggml_type: Any            # GGMLQuantizationType, e.g. GGMLQuantizationType.Q4_K
+        shape: tuple              # ggml order: ne0 (row length) first
+        n_bytes: int              # bytes on disk, at its quantization
+
+        @property
+        def name(self) -> str:
+            return self.tensor.name
+
+        @property
+        def n_elements(self) -> int:
+            return int(self.tensor.n_elements)
+
+    _MISSING = object()
+
+    def __init__(self, paths: list, readers: list):
+        self.paths = [Path(p) for p in paths]
+        self.readers = list(readers)
+        self.warnings: list[str] = []
+        self.tensors: dict[str, GGUFSet.Tensor] = {}
+        for i, r in enumerate(self.readers):
+            for t in r.tensors:
+                if t.name in self.tensors:
+                    first = self.paths[self.tensors[t.name].shard].name
+                    raise ValueError(f"Tensor {t.name} is in two parts of the model: {first} and {self.paths[i].name}")
+                self.tensors[t.name] = GGUFSet.Tensor(i, t, t.tensor_type, tuple(int(x) for x in t.shape), int(t.n_bytes))
+        self._check_split()
+
+    # ------------------------------------------------------------------ opening and closing
+    @staticmethod
+    def shard_paths(path) -> list[Path]:
+        """Every file of the model `path` belongs to, in order: `[path]` for a single file, all N parts for a split
+        one (whichever part `path` names). Raises FileNotFoundError, naming them, if any part is missing."""
+        p = Path(path).expanduser()
+        m = _SPLIT.search(p.name)
+        if not m or int(m.group(2)) < 1:
+            if not p.exists():
+                raise FileNotFoundError(f"No such GGUF file: {p}")
+            return [p]
+        n, prefix, ext = int(m.group(2)), p.name[:m.start()], p.name[-5:]
+        paths = [p.with_name(f"{prefix}-{i:05d}-of-{m.group(2)}{ext}") for i in range(1, n + 1)]
+        missing = [q.name for q in paths if not q.exists()]
+        if missing:
+            raise FileNotFoundError(f"Split model {prefix} is missing {len(missing)} of its {n} parts: {', '.join(missing)}")
+        return paths
+
+    @classmethod
+    def open(cls, path) -> "GGUFSet":
+        """Open a single GGUF, or all parts of a split one (pass any part)."""
+        paths = cls.shard_paths(path)
+        readers = [GGUFReader(str(p)) for p in paths]
+        return cls(paths, readers)
+
+    def close(self):
+        """Let go of the memory maps. (They are unmapped once no slice you took from `tensor_bytes` or `field_raw`
+        is still alive.)"""
+        self.tensors = {}
+        self.readers = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __repr__(self):
+        return f"<GGUFSet {self.paths[0].name if self.paths else '?'} · {len(self.paths)} file(s) · {len(self.tensors)} tensors>"
+
+    def __len__(self):
+        return len(self.tensors)
+
+    def __contains__(self, key: str) -> bool:
+        """`key in g`: whether the metadata has that key (use `name in g.tensors` for tensors)."""
+        return self._field(key) is not None
+
+    def _check_split(self):
+        def own(r, key):
+            f = r.fields.get(key)
+            return None if f is None else f.contents()
+        count = own(self.readers[0], "split.count") if self.readers else None
+        if count is not None and int(count) != len(self.readers):
+            if len(self.readers) == 1:
+                self.warnings.append(f"{self.paths[0].name} says it is part of a {count}-part split model, but its name "
+                                     "doesn't follow the -00001-of-0000N.gguf pattern, so only this part was opened")
+            else:
+                self.warnings.append(f"split.count says {count} parts; {len(self.readers)} were opened")
+        for i, r in enumerate(self.readers):
+            no = own(r, "split.no")
+            if no is not None and int(no) != i:
+                self.warnings.append(f"{self.paths[i].name} has split.no {no} but is part {i} by its name")
+        total = own(self.readers[0], "split.tensors.count") if self.readers else None
+        if total is not None and int(total) != len(self.tensors):
+            self.warnings.append(f"split.tensors.count says {total} tensors; the parts hold {len(self.tensors)}")
+        for w in self.warnings:
+            print(f"[gguf] {w}")
+
+    # ------------------------------------------------------------------ metadata
+    def files(self) -> list[dict]:
+        """[{name, size}] of every file in the set, in order."""
+        return [{"name": p.name, "size": p.stat().st_size} for p in self.paths]
+
+    def keys(self) -> list[str]:
+        """Every metadata key, in file order (the first part's first; a key repeated in later parts is listed once)."""
+        out, seen = [], set()
+        for r in self.readers:
+            for k in r.fields:
+                if k not in seen:
+                    seen.add(k)
+                    out.append(k)
+        return out
+
+    def _field(self, key: str):
+        for r in self.readers:
+            f = r.fields.get(key)
+            if f is not None:
+                return f
+        return None
+
+    def field(self, key: str, default=_MISSING):
+        """A metadata value, decoded (str, int, float, bool, or a list of them), from the first part that has it.
+        Raises KeyError if no part has it, unless you give a `default`."""
+        f = self._field(key)
+        if f is None:
+            if default is GGUFSet._MISSING:
+                raise KeyError(key)
+            return default
+        return f.contents()
+
+    def field_raw(self, key: str):
+        """A metadata value exactly as stored: a numpy scalar for a number (np.uint64, np.float32 …), a numpy array
+        of the stored dtype for a numeric array (int64/uint64 are never turned into floats), `bytes` for a string and
+        a list of `bytes` for an array of strings (not decoded). Raises KeyError if no part has the key."""
+        f = self._field(key)
+        if f is None:
+            raise KeyError(key)
+        vt = f.types[0]
+        if vt == GGUFValueType.STRING:
+            return bytes(f.parts[-1])
+        if vt != GGUFValueType.ARRAY:
+            return f.parts[-1][0]
+        if len(f.types) == 1:   # an empty array: only its element type and length (0) are stored
+            # The reader's parts for an array are [key length, key, value type, element type, count, …elements], so
+            # the element type is parts[3] (parts[0] is the key's length).
+            et = GGUFValueType(int(f.parts[3][0]))
+            if et == GGUFValueType.STRING:
+                return []
+            return np.empty(0, dtype=GGUFReader.gguf_scalar_to_np.get(et, np.uint8))
+        if f.types[-1] == GGUFValueType.STRING:
+            return [bytes(f.parts[i]) for i in f.data]
+        return np.concatenate([f.parts[i] for i in f.data])
+
+    def arch(self) -> str:
+        return self.field("general.architecture")
+
+    # ------------------------------------------------------------------ tensors
+    def tensor_bytes(self, name: str, start: int = 0, n: int | None = None) -> np.ndarray:
+        """`n` raw bytes of a tensor starting `start` bytes in (all of it from `start` when `n` is None), as a uint8
+        memory-mapped slice: still quantized, nothing decoded or copied. Asking for bytes outside the tensor raises
+        ValueError rather than quietly returning fewer."""
+        t = self.tensors[name]
+        if n is None:
+            n = t.n_bytes - start
+        if start < 0 or n < 0 or start + n > t.n_bytes:
+            raise ValueError(f"{name} has {t.n_bytes} bytes; asked for {n} from byte {start}")
+        off = int(t.tensor.data_offset) + int(start)
+        return self.readers[t.shard].data[off:off + int(n)]
+
+    def row_bytes(self, name: str) -> int:
+        """Bytes one row (ne0 elements) of a tensor takes at its quantization."""
+        t = self.tensors[name]
+        block, size = _gguf.GGML_QUANT_SIZES[t.ggml_type]
+        if t.shape[0] % block:
+            raise ValueError(f"{name}: row length {t.shape[0]} is not a whole number of {t.ggml_type.name} blocks of {block}")
+        return t.shape[0] // block * size
+
+    def endian(self, name: str) -> str:
+        """'<' or '>': the byte order of the part a tensor is in (for viewing its raw bytes as numbers)."""
+        return ">" if self.readers[self.tensors[name].shard].endianess == _gguf.GGUFEndian.BIG else "<"
+
+
 class _Writer(GGUFWriter):
     """GGUFWriter that can also write empty metadata arrays (present in some Ollama GGUFs)."""
 
@@ -401,7 +623,7 @@ def _quant_name(ft) -> str | None:
         return None
     if not _FILE_TYPE:
         try:
-            from gguf import LlamaFileType
+            LlamaFileType = _gguf.LlamaFileType
             _FILE_TYPE.update({int(e.value): e.name.replace("MOSTLY_", "") for e in LlamaFileType})
         except Exception:
             pass

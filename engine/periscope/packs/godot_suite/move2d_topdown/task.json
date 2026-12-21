@@ -1,0 +1,55 @@
+{
+ "id": "move2d_topdown",
+ "title": "2D top-down: W moves up the screen (-Y)",
+ "pain_point": "In 2D, +Y points down the screen; models treat +Y as up.",
+ "category": "camera, WASD and direction",
+ "script": "player.gd",
+ "base": "CharacterBody2D",
+ "actions": {
+  "move_up": "W",
+  "move_down": "S",
+  "move_left": "A",
+  "move_right": "D"
+ },
+ "prompt": "Write `player.gd` for Godot 4 (GDScript 2.0), attached to a CharacterBody2D in a top-down 2D game (no gravity):\n\nPlayer (CharacterBody2D) <- player.gd\n└─ CollisionShape2D\n\nThe Input Map has the actions move_up (W), move_down (S), move_left (A) and move_right (D).\n\nW moves the player up the screen, S down, A left and D right, at 200 pixels per second; moving diagonally must not be faster than moving straight. Use move_and_slide(). Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "W",
+   "what": "Holding W moves the player up the screen (toward -Y; in 2D +Y is down)."
+  },
+  {
+   "name": "S",
+   "what": "Holding S moves the player down the screen (+Y)."
+  },
+  {
+   "name": "A",
+   "what": "Holding A moves the player left (-X)."
+  },
+  {
+   "name": "D",
+   "what": "Holding D moves the player right (+X)."
+  },
+  {
+   "name": "speed",
+   "what": "Moving straight (W, S, A or D alone) goes about 200 pixels per second (within 15%, measured once the player is moving)."
+  },
+  {
+   "name": "W_plus_D",
+   "what": "Holding W and D together moves the player up and to the right."
+  },
+  {
+   "name": "diagonal_not_faster",
+   "what": "Moving diagonally is not more than 10% faster than moving straight."
+  }
+ ],
+ "max_frames": 1000,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Treats +Y as up (as in maths or 3D), so W moves the player down the screen.",
+  "alt_good": [
+   "alt_good.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

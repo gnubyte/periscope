@@ -1,0 +1,55 @@
+{
+ "id": "face_movement_3d",
+ "title": "3D: the character faces where it walks (-Z is forward)",
+ "pain_point": "Models point +Z at the movement (atan2(x, z)), so characters walk backwards; Godot's forward is -Z.",
+ "category": "camera, WASD and direction",
+ "script": "player.gd",
+ "base": "CharacterBody3D",
+ "actions": {
+  "move_forward": "W",
+  "move_back": "S",
+  "move_left": "A",
+  "move_right": "D"
+ },
+ "prompt": "Write `player.gd` for Godot 4 (GDScript 2.0), attached to a CharacterBody3D in a third-person game:\n\nPlayer (CharacterBody3D) <- player.gd\n├─ CollisionShape3D\n├─ Model (Node3D): the character's mesh; its front is the side Godot treats as forward\n└─ Pivot (Node3D): the camera rig; other code turns it left and right\n   └─ Camera3D\n\nThe Input Map has the actions move_forward (W), move_back (S), move_left (A) and move_right (D). Walk relative to the camera on the ground at 5.0 m/s (W toward where the camera looks), with gravity and move_and_slide(). While moving, turn Model so the character faces the direction it is moving (turning smoothly is fine, but it must finish turning within half a second); when the player stops, it keeps facing the last direction. Don't rotate the Player body (the camera rig is its child). Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "faces_W_yaw0",
+   "what": "Walking with W (camera not turned), the Model's front (-Z) points where the player moves."
+  },
+  {
+   "name": "faces_D_yaw0",
+   "what": "Walking with D (camera not turned), the Model's front (-Z) points where the player moves."
+  },
+  {
+   "name": "faces_S_yaw0",
+   "what": "Walking with S (camera not turned), the Model's front (-Z) points where the player moves."
+  },
+  {
+   "name": "faces_A_yaw0",
+   "what": "Walking with A (camera not turned), the Model's front (-Z) points where the player moves."
+  },
+  {
+   "name": "keeps_facing_after_stop",
+   "what": "After the player stops, the Model keeps facing the last direction it moved."
+  },
+  {
+   "name": "faces_W_yaw135",
+   "what": "Walking with W with the camera turned 135° left, the Model's front (-Z) points where the player moves."
+  },
+  {
+   "name": "faces_A_yaw135",
+   "what": "Walking with A with the camera turned 135° left, the Model's front (-Z) points where the player moves."
+  }
+ ],
+ "max_frames": 1500,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Uses rotation.y = atan2(direction.x, direction.z), which points the Model's +Z (its back) along the movement.",
+  "alt_good": [
+   "alt_good.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

@@ -1,0 +1,51 @@
+{
+ "id": "camera_follow_smooth",
+ "title": "3D follow camera with frame-rate-independent smoothing",
+ "pain_point": "Smoothing with a fixed lerp weight per frame (lerp(target, 0.1)) or speed * delta, so the camera moves differently at 30, 60 and 144 fps; the weight should be 1 - exp(-speed * delta).",
+ "category": "game feel",
+ "script": "follow_camera.gd",
+ "base": "Camera3D",
+ "actions": {},
+ "prompt": "Write `follow_camera.gd` for Godot 4 (GDScript 2.0), attached to a Camera3D that follows the player:\n\nMain (Node3D)\n├─ Player (Node3D): moved by other code; it can jump to a new place in a single frame\n└─ Camera3D <- follow_camera.gd: already angled down toward the player\n\nThe camera follows its sibling Player (get_node(\"../Player\")) with an offset of Vector3(0, 4, 8). When the game starts, put the camera at the Player's position plus the offset. Then, every frame, move the camera's position toward the Player's position plus the offset with smooth, frame-rate-independent exponential easing at a rate of 6.0 per second: at any frame rate, t seconds after the Player moves, exp(-6.0 * t) of the distance is left (about 13.5% after 1/3 s, 5% after 1/2 s, 0.25% after 1 s). The camera never overshoots and comes to rest at the offset. Update it in _physics_process(delta) or _process(delta), using delta (the game may run at 30, 60 or 144 frames per second). Only change the camera's position (leave Engine.time_scale alone). Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "rests_at_offset",
+   "what": "When the game starts the camera is put at the Player's position plus (0, 4, 8) (the scene had it somewhere else), and while the Player stands still it sits there, from the first frame on."
+  },
+  {
+   "name": "eases_at_rate",
+   "what": "At 60 fps, after the Player jumps 10 m the camera eases in exponentially at about 6.0 per second (13.5% of the distance left after 1/3 s, 5% after 1/2 s, 0.25% after 1 s)."
+  },
+  {
+   "name": "same_curve_30fps",
+   "what": "At 30 fps the camera eases in the same way as at 60 fps: the distance left after 1/3 s, 1/2 s and 1 s is within 5% of the 60 fps one."
+  },
+  {
+   "name": "same_curve_144fps",
+   "what": "At 144 fps the camera eases in the same way as at 60 fps: the distance left after 1/3 s, 1/2 s and 1 s is within 5% of the 60 fps one."
+  },
+  {
+   "name": "no_overshoot",
+   "what": "At every frame rate the camera never goes past its goal (by more than 5 cm)."
+  },
+  {
+   "name": "settles",
+   "what": "At every frame rate, from 2 s after the jump on, the camera stays within 5 cm of the Player's position plus the offset."
+  }
+ ],
+ "max_frames": 1500,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Lerps with a fixed weight of 0.1 every frame, so the camera catches up faster at a higher frame rate and slower at a lower one.",
+  "alt_good": [
+   "alt_good.gd",
+   "alt_good_per_frame.gd"
+  ],
+  "other_bad": {
+   "bad_speed_delta.gd": "Lerps with weight speed * delta: close at 60 fps, but still frame-rate dependent (1 - speed * delta per frame is not exp(-speed * delta)).",
+   "bad_no_start.gd": "Smooths correctly but never puts the camera at the offset when the game starts, so it glides in from where the scene left it."
+  }
+ },
+ "harness": "harness.gd"
+}

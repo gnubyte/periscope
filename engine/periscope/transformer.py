@@ -39,6 +39,8 @@ class QW3:
 
     def mm(self, e: int, x: torch.Tensor) -> torch.Tensor:
         x2 = x.float().contiguous()
+        if x2.requires_grad and torch.is_grad_enabled():   # strand training: see QW.mm
+            return x2 @ (self.q[e].float() * self.s[e][:, None]).T
         try:
             return torch._weight_int8pack_mm(x2, self.q[e], self.s[e])
         except Exception:

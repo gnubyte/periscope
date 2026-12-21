@@ -1,0 +1,50 @@
+{
+ "id": "slope_3d",
+ "title": "3D physics setup: walking on slopes",
+ "pain_point": "Slope settings: floor_max_angle is in radians (45 makes every wall a floor), Godot 3's stop_on_slope = false habit makes standing bodies slide, and no floor snap makes them bounce down ramps.",
+ "category": "physics setup",
+ "script": "player.gd",
+ "base": "CharacterBody3D",
+ "actions": {
+  "move_forward": "W",
+  "move_back": "S",
+  "move_left": "A",
+  "move_right": "D"
+ },
+ "prompt": "Write `player.gd` for Godot 4 (GDScript 2.0), attached to a CharacterBody3D that walks over hills and ramps:\n\nPlayer (CharacterBody3D) <- player.gd\n├─ CollisionShape3D: a capsule; the body's origin is at its feet\n└─ Pivot (Node3D)\n   └─ Camera3D: fixed, looking along -Z\n\nThe Input Map has the actions move_forward (W), move_back (S), move_left (A) and move_right (D). Walk at 5.0 m/s in world directions on the ground: W toward -Z, S toward +Z, A toward -X, D toward +X; with no key held, stop. Apply gravity (get_gravity()) while in the air and use move_and_slide().\n\nSet up the body's floor handling for slopes:\n- slopes up to 45 degrees are floor and can be walked up; steeper slopes are walls the player can't climb;\n- standing still on a slope must not slide down it;\n- walking down a slope at full speed keeps the player on the ground (is_on_floor() stays true) instead of launching off and bouncing: snap to the floor with a snap length between 0.1 and 0.5 m.\n\nDon't rotate the Player body. Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "lands_on_ramp",
+   "what": "Dropped from 1 m above a 30° ramp, the player falls (gravity builds up while in the air) and lands on it within 1 s."
+  },
+  {
+   "name": "stands_still_on_30",
+   "what": "Standing on a 30° ramp with nothing pressed, the player stays on the floor and moves less than 2 cm in 1 s (no sliding)."
+  },
+  {
+   "name": "walks_up_30",
+   "what": "Holding W from the flat floor toward a 30° ramp walks up it: at least 1 m higher after 1.25 s, on the floor."
+  },
+  {
+   "name": "blocked_by_60",
+   "what": "Holding W into a 60° ramp (steeper than the 45° floor limit) reaches its foot but can't climb it: the player rises no more than 0.3 m."
+  },
+  {
+   "name": "walks_down_30",
+   "what": "Walking down a 30° ramp with S follows the slope: is_on_floor() is true in at least 90% of frames."
+  }
+ ],
+ "max_frames": 900,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Sets floor_max_angle = 45.0 meaning degrees; the property is in radians, so every slope counts as floor and the player walks up the 60° ramp.",
+  "other_bad": {
+   "bad_slide.gd": "Godot 3 habit: gravity added every frame (even on the floor) with floor_stop_on_slope = false, so a standing player slides down the 30° ramp.",
+   "bad_no_snap.gd": "floor_snap_length = 0.0, so walking down the 30° ramp launches the player off the slope and it hops down.",
+   "bad_overwrite.gd": "velocity is rebuilt from the input every frame, throwing away the falling speed, so gravity never builds up and the player barely falls."
+  },
+  "alt_good": ["alt_good.gd", "alt_good_defaults.gd"]
+ },
+ "harness": "harness.gd"
+}

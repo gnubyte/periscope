@@ -1,0 +1,468 @@
+# Private LoRA recipe: {{title}}
+
+Made by Periscope on {{created}} from {{packs_list}}.
+Model: **{{model_title}}**. Route: **{{route}}**, {{route_title}}.
+<!--if:not_glm53-->
+
+**This base isn't GLM-5.3-Flash** ({{glm53_how}}). Training (step 3) and the merge (step 4) work for any GLM checkpoint
+transformers loads, but step 4's EXL3 settings and your GLM repo's `start.sh` are GLM-5.3-Flash's: check that
+exllamav3 and your server take this model before you rely on them **[to check]**.
+<!--end:not_glm53-->
+
+Every step below carries one of these labels:
+
+- **[verified here]**: Periscope ran it in its tests, on a tiny model on CPU. That checks the mechanics (the script,
+  the data, the masking, the saved files), not your model.
+- **[official docs]**: taken from the named project's own documentation or source code (linked).
+- **[to check on the Spark]** / **[to check on the GPU box]**: not run anywhere yet. Check it before you rely on it.
+- **[estimate]**: arithmetic or a third-party figure, not a measurement.
+
+## Your data stays private
+
+Nothing in this folder uploads anything. `train_lora.py` reads local files, pushes nothing to any hub and runs no
+trackers (`report_to="none"`, W&B and Hugging Face telemetry off) **[verified here]**. You copy the folder yourself.
+<!--if:personal-->
+
+**This recipe holds material from personal copies of books** ({{personal_packs}}). It is exported for **your private
+training only**: keep `data/` on your own machines (or on a box you rent, and delete it there afterwards), and don't
+share or publish the data, the adapter or a merged model trained on it. `recipe.json` records this.
+<!--end:personal-->
+<!--if:rented-->
+
+This route trains on a rented GPU box, so `data/` goes to a machine you rent. Copy it there yourself (step 1's
+`rsync` leaves out `data/manifest.json`, `data/heldout.json`, `data/dropped.jsonl` and `recipe.json`, which hold book
+titles, pack names and the held-out tests, and this README, `recipe.env` and `convert_and_serve.sh`, which name your
+packs and folders and run on the Spark; training reads none of them: the same files `lora cloud submit` keeps home
+over ssh), and delete the folder there when the adapter is back (step 6).
+<!--end:rented-->
+
+## What's in this folder
+
+| File | What it is |
+| :--- | :--- |
+| `data/` | the training data Periscope exported from your packs ({{data_summary}}) |
+| `train_lora.py` | the training script: standalone, imports nothing from Periscope |
+| `convert_and_serve.sh` | turns the adapter into what your server loads, and starts it (`DRY_RUN=1` prints the commands) |
+| `recipe.env` | your paths for `convert_and_serve.sh`, as Periscope saw them: fix them if the folder runs elsewhere |
+| `requirements-spark.txt` | the Python packages `train_lora.py` needs (names only) |
+<!--if:qwen4-->
+| `parity_check.py` | transformers against your llama-server on fixed prompts: run it on the Spark before you trust any comparison (step 5) |
+<!--end:qwen4-->
+| `recipe.json` | what this recipe was made from: packs and versions, base model{{fingerprint_note}}, route, settings |
+
+## What runs where
+
+<!--if:qwen4_spark-->
+Everything runs on the Spark. Training needs the GPU memory your served model is using, so **stop the served model
+first** (in Spark Swapper, swap it out) and start it again in step 5. The DGX Spark's GPU and CPU share its 128 GB of
+memory.
+
+Why Unsloth on the GGUF: {{qwen4_sizes}}. Unsloth's training on the quantized GGUF you serve is the route that fits
+one Spark.
+<!--end:qwen4_spark-->
+<!--if:qwen4_rented-->
+| Where | What |
+| :--- | :--- |
+| {{qwen4_rented}} | step 3: the 16-bit LoRA |
+| the Spark | steps 4-5: turn the adapter into what llama-server loads, serve it, check it |
+
+Why a rented box: {{qwen4_sizes}}. On the Spark the CPU and the GPU share one memory, so moving the PLE table to the
+CPU gains nothing there; Unsloth's training on the quantized GGUF you serve (route `gguf`, with `base_gguf` given) is
+the route that trains on the Spark. Copy this folder to the Spark as well, for steps 4-5:
+`rsync -a {{recipe_dir}}/ spark:{{recipe_dir_remote}}/`. When the adapter is trained, copy `adapter/` back into it
+there: `rsync -a {{target_host}}:{{recipe_dir_remote}}/adapter/ adapter/`.
+<!--end:qwen4_rented-->
+<!--if:glm-->
+| Where | What |
+| :--- | :--- |
+| a rented multi-GPU box (8x H200 / B200 class) | step 3: the 16-bit LoRA (GLM-5.3-Flash is 320B parameters: ~640 GB in bf16) |
+| the GPU box, or the Spark | step 4: merge the adapter into the weights, then requantize them to EXL3 |
+| the Spark | step 5: serve the new EXL3 checkpoint with your GLM repo's `start.sh` |
+
+One Spark can't train GLM: TensorFold (what your GLM repo serves with) has no training path, and Unsloth says
+bitsandbytes 4-bit QLoRA isn't supported for MoE models, which leaves a 16-bit LoRA on ~640 GB of weights
+**[estimate: 320B parameters x 2 bytes]**. The way back to one Spark is to merge the adapter into the 16-bit weights
+and requantize them to EXL3, the format your repo serves.
+<!--end:glm-->
+
+## Step 1: copy this folder and install
+
+```sh
+rsync -a {{rsync_excludes}}{{recipe_dir}}/ {{target_host}}:{{recipe_dir_remote}}/      # {{rsync_comment}}
+ssh {{target_host}}
+cd {{recipe_dir_remote}}
+python3 -m venv .venv && . .venv/bin/activate
+# install the CUDA build of torch for this machine first, then:
+pip install -r requirements-spark.txt
+<!--if:unsloth-->
+{{unsloth_install}}      # as Unsloth's Qwen4 guide says (https://unsloth.ai/docs/models/qwen4/train)
+<!--end:unsloth-->
+<!--if:unsloth_fallback-->
+# only for the fallback in step 3 (Unsloth on the GGUF you serve):
+# pip install unsloth "gguf>=0.10.0"
+<!--end:unsloth_fallback-->
+```
+
+The package list has no versions: check the guide for minimum versions **[to check on the {{train_where}}]**.
+`train_lora.py` itself ran with torch 2.15.0, transformers 5.27.1, peft 0.22.0, trl 1.20.0 **[verified here]**.
+<!--if:gguf_needed-->
+Unsloth reads a GGUF through transformers, which needs the `gguf` package (0.10.0 or newer); Unsloth doesn't install
+it by default **[official docs: Unsloth's source, unsloth/_gguf_load.py]**. Unsloth also pins its own versions of
+transformers, peft and trl, so install it last.
+<!--end:gguf_needed-->
+
+## Step 2: look before you train
+
+```sh
+python train_lora.py --base {{base_hf}} --list-modules
+python train_lora.py {{model_args}} --data data/train.jsonl --dry-run --max-seq {{max_seq}} --thinking {{thinking}}
+```
+
+- `--list-modules` builds the model from its `config.json` alone (no weights, no memory) and prints every linear
+  layer with what happens to it: `TRAIN`, `frozen: routed experts`, `frozen: embeddings / engram table`, ...
+  **[verified here: transformers 5.27.1's Qwen4-Exp and GLM-5.3-Flash classes, built full size on the meta
+  device; and a tiny Qwen4-Exp trained for real on CPU]**.
+- `--dry-run` loads only the tokenizer, renders every example with the chat template and reports token lengths:
+  how many go over `--max-seq` {{max_seq}} and would be cut, and which would be dropped **[verified here]**. It
+  doesn't import Unsloth or read model weights, so it runs before anything heavy is installed.
+
+What gets trained (`--targets {{targets}}`): the attention and DeltaNet projections ({{target_names}}). Routed
+experts, the router, the vision tower, the embeddings and engram (n-gram) table, the output head and the MTP head
+stay frozen. {{targets_why}}
+
+## Step 3: train
+
+```sh
+{{train_cmd}}
+```
+
+Settings: rank {{r}}, alpha {{alpha}}, dropout {{dropout}}, learning rate {{lr}}, {{epochs}} epochs, batch {{batch}}
+x gradient accumulation {{grad_accum}}, up to {{max_seq}} tokens, seed {{seed}}, thinking {{thinking}}. {{settings_source}}
+With {{train_examples}} that is about {{steps}}.
+
+- The loss is on the assistant's answers only; before training the script prints the first example's trained tokens
+  so you can see the mask fits your model's template **[verified here]**.
+- Thinking: with `--thinking off` the script passes `enable_thinking=False` to the chat template when the template
+  has that switch, and records what it did; the manifest keeps the first example exactly as the template rendered it
+  for training (`mask_check.full_text`) **[verified here, with a template that has the switch]**.
+- Layers: once PEFT (or Unsloth) has wrapped the model, the script checks that the adapter sits on exactly the
+  layers it selected and that no routed-expert weight trains, and stops before training if not **[verified here]**.
+- Time: about {{steps}}; the script prints the loss every step and the total time at the end. How long a step
+  takes on {{train_where_long}} wasn't measured **[to check on the {{train_where}}]**.
+- Memory: {{memory_note}}
+
+<!--if:glm-->
+Which weights: the official release, `zai-org/GLM-5.3-Flash`, is block FP8 (~306 GiB), per your GLM repo's
+`scripts/config.sh` **[official docs: your GLM repo]**. A 16-bit LoRA trains on bf16 weights, so either load the FP8
+release with `--dequantize-fp8` (transformers' `FineGrainedFP8Config(dequantize=True)`, which turns it into bf16 as
+it loads; **[to check on the GPU box]**) or point `--base` at a bf16 copy. The merge in step 4 reads the FP8 release
+as it is: tensors the adapter doesn't touch are copied in FP8 and the touched ones written in bf16, so the merged copy
+is ~306-323 GiB with the attention-only targets (towards ~640 GB if an adapter touches the routed experts); merged
+into a bf16 copy instead, it is ~640 GB **[estimate from the parameter counts; `lora merge --dry-run` prints the
+bytes]**.
+
+<!--end:glm-->
+When it finishes, `adapter/` holds `adapter_model.safetensors`, `adapter_config.json`, `chat_template.jinja` and
+`train_manifest.json` (loss curve, validation loss before and after, the layers trained, library versions, data
+hashes, every dropped row and why, and a few answers with and without the adapter) **[verified here]**.
+<!--if:route_gguf-->
+
+How the script calls Unsloth: `FastModel.from_pretrained(model_name=<the GGUF's folder>, gguf_file=<its file
+name>, ...)`, the form Unsloth documents for GGUF files, then `get_peft_model` with the selected layers' full names
+**[official docs: Unsloth 2026.12.13's source, read; run here only against a stand-in Unsloth]**. For a split model,
+`--gguf` is its first part (`-00001-of-00002.gguf`) and the other parts sit next to it; Unsloth looks for them there,
+and whether that includes the engram file is **[to check on the Spark]**. Options for Unsloth's loader go in
+`--unsloth-kwargs` as JSON, e.g. `'{"gguf_packed": true}'` to keep the GGUF's blocks packed (Unsloth switches to that
+by itself when the dense copy wouldn't fit in memory) **[official docs: Unsloth's source; to check on the Spark]**.
+<!--end:route_gguf-->
+<!--if:fallback_lora16-->
+
+If Unsloth can't load the GGUF (GGUF-base training is recent: Unsloth v0.1.930-beta or newer, per its guide), use the
+16-bit route instead, on the Hugging Face checkpoint, on {{qwen4_rented}}: it doesn't fit the Spark. Memory:
+{{fallback_memory_note}}
+
+```sh
+{{fallback_train_cmd}}
+```
+<!--end:fallback_lora16-->
+<!--if:fallback_gguf-->
+
+On the Spark itself (where the 16-bit LoRA doesn't fit), or without the 16-bit checkpoint's weights, Unsloth can
+train straight on the GGUF you serve (GGUF-base training: Unsloth v0.1.930-beta or newer, per its guide; install it
+with `pip install unsloth "gguf>=0.10.0"`). Memory: {{fallback_memory_note}} The script calls `FastModel.from_pretrained(model_name=<the
+GGUF's folder>, gguf_file=<its file name>)` and `get_peft_model` with the selected layers' full names **[official
+docs: Unsloth 2026.12.13's source, read; run here only against a stand-in Unsloth; to check on the Spark]**:
+
+```sh
+{{fallback_train_cmd}}
+```
+<!--end:fallback_gguf-->
+
+## Step 4: convert and serve
+
+Check the commands first, then run them:
+
+```sh
+DRY_RUN=1 ./convert_and_serve.sh {{script_route}}
+./convert_and_serve.sh {{script_route}}
+```
+<!--if:qwen4-->
+<!--if:!route_merge-->
+
+What it runs:
+
+1. `convert_lora_to_gguf.py --base BASE_HF_DIR adapter --outtype f16 --outfile adapter.gguf`, llama.cpp's converter.
+   It needs the base's `config.json` (and tokenizer files) but no weights **[official docs: llama.cpp
+   convert_lora_to_gguf.py]**. Use the model's own `config.json`: for Qwen4 the converter asserts on its MTP layer
+   count (`mtp_num_hidden_layers`) **[verified here on a tiny Qwen4-Exp, llama.cpp commit d0a75b3]**.
+   BASE_HF_DIR is `{{base_hf}}` in `recipe.env`.
+2. `python -m periscope.packs lora fuse adapter.gguf --base {{served_gguf}} --out adapter-fused.gguf`.
+   llama.cpp's converter writes the DeltaNet layers' `in_proj_qkv` and `in_proj_z` adapters as separate
+   `attn_qkv` and `attn_gate` tensors **[verified here: a tiny Qwen4-Exp's adapter through llama.cpp d0a75b3]**,
+   but Qwen4 GGUFs store one fused `attn_qkv_gate` tensor ({{fuse_note}}), so llama.cpp rejects the adapter until
+   each pair is fused into one **[to check on the Spark: loading it in llama-server]**. With `FUSE=auto` (the
+   default) or `1` the step always runs `lora fuse`: it fuses every set of adapters the served GGUF stores as one
+   tensor (also `ssm_beta_alpha`, and `attn_qkv` in a GGUF converted with `--fuse-qkv`) and copies the adapter as it
+   is when there is nothing to fuse **[verified here on tiny models]**; `FUSE=0` skips it.
+   Run it from Periscope's `engine/` folder (or set `PERISCOPE` in `recipe.env`).
+3. `llama-server -m {{served_gguf}} --lora adapter-fused.gguf $SERVER_ARGS`. Put the flags you already serve with
+   into `SERVER_ARGS` in `recipe.env`; the script reads them with shell quoting, so an argument with spaces stays one
+   argument when quoted (`'--ctx-size 262144 --chat-template-kwargs "{\"enable_thinking\": false}"'`)
+   **[verified here: DRY_RUN]**. llama-server loads adapters with `--lora FILE` (or `--lora-scaled FILE:SCALE`),
+   lists them at `GET /lora-adapters` and sets their scale with `POST /lora-adapters` `[{"id": 0, "scale": 0.5}]`
+   **[official docs: llama.cpp common/arg.cpp and tools/server]**.
+
+**With Spark Swapper**: its Qwen4 card runs llama-server in Docker (`swapper/llama-cpp-cuda:b12973`) with your
+Hugging Face cache mounted read-only. To add the adapter, give the card a site override in
+`/etc/spark-swapper/models.json` whose `docker_run` is the card's own list plus a mount for this folder
+(`-v`, `{{recipe_dir_remote}}:/lora:ro`, before the image name: Docker wants an absolute path there) and `--lora`, `/lora/adapter-fused.gguf` after the
+model's arguments. A site entry is merged over the catalog entry field by field, so the `docker_run` you write replaces
+the card's whole list: copy it from `swapper/catalog.json` first **[to check on the Spark: read from Spark Swapper's
+README and swapper/config.py, not tried]**. The card also starts llama-server with `--api-key`, so step 5 needs that
+key: without it `/v1` and `/lora-adapters` answer 401 **[official docs: Spark Swapper's catalog.json, llama.cpp
+tools/server]**.
+
+<!--if:!route_gguf-->
+An adapter trained on 16-bit weights and applied over a 4-6 bit GGUF works the way LoRA usually does over a
+quantized base, a little less exactly than on the 16-bit model **[to check on the Spark: compare with step 5]**.
+<!--end:!route_gguf-->
+<!--if:route_gguf-->
+The adapter was trained on the GGUF it is applied to, so nothing changes between training and serving but the
+fuse step **[to check on the Spark: compare with step 5]**.
+<!--end:route_gguf-->
+<!--end:!route_merge-->
+<!--if:route_merge-->
+
+What it runs (a merged model instead of an adapter at run time):
+
+1. `python -m periscope.packs lora merge --base-hf {{base_hf}} --adapter adapter --out merged --dtype bf16`: the
+   adapter merged into the 16-bit weights shard by shard, so memory stays low **[to check on the Spark]**. It needs
+   the bf16 checkpoint on disk (~112 GB with the PLE table) and as much free disk again for the merged copy
+   **[estimate, from Hugging Face's Qwen4 blog]**.
+2. `convert_hf_to_gguf.py merged --outtype bf16 --outfile merged-bf16.gguf` **[official docs: llama.cpp]**.
+3. `llama-quantize merged-bf16.gguf merged-{{quant_type}}.gguf {{quant_type}}` **[official docs: llama.cpp]**.
+   Unsloth's UD quants use its own per-layer recipe, which `llama-quantize` alone doesn't reproduce: expect a
+   standard {{quant_type}}, not UD-Q4_K_XL **[to check on the Spark]**.
+4. `llama-server -m merged-{{quant_type}}.gguf $SERVER_ARGS`.
+
+The adapter route (`./convert_and_serve.sh qwen4`) keeps the exact GGUF you serve and needs no 16-bit copy.
+<!--end:route_merge-->
+<!--end:qwen4-->
+<!--if:glm-->
+
+What it runs:
+
+1. `python -m periscope.packs lora merge --base-hf {{base_hf}} --adapter adapter --out merged --dtype bf16`: the
+   adapter merged into GLM's weights, streamed shard by shard so memory stays low. It needs the checkpoint the
+   adapter was trained on (the block-FP8 release, ~306 GiB, or a bf16 copy, ~640 GB) and free disk for the merged
+   copy: from the FP8 release, untouched tensors stay FP8 and the touched ones are written in bf16 (~306-323 GiB with
+   the attention-only targets); from a bf16 copy, ~640 GB **[estimate; to check on the GPU box or the Spark]**.
+2. exllamav3's converter, run from an exllamav3 checkout:
+
+   `python convert.py -i merged -o exl3 -w exl3-work -b {{exl3_bits}} -hb {{exl3_head_bits}} -cb mul1 -hq`
+
+   (`EXL3_HQ=0` in `recipe.env` leaves `-hq` out; `EXL3_EXTRA` adds flags.) Periscope prints the same command, with
+   its checks:
+   `python -m periscope.packs lora exl3-command --merged merged --out exl3 --bits {{exl3_bits}} --head-bits {{exl3_head_bits}} --hq 1`
+
+   The flags are exllamav3's: `-i/-o/-w` the input, output and working folders, `-b` the average bits per weight,
+   `-hb` the output head's bits (an integer, default 6), `-cb` the trellis codebook (`mul1`, the default) and `-hq`
+   higher bitrates for attention and shared-expert layers (+0.05-0.10 bpw on MoE models)
+   **[official docs: exllamav3 doc/convert.md]**. exllamav3 lists GLM 5.3-Flash
+   (`Glm5NextForConditionalGeneration`) as supported **[official docs: exllamav3 README]**. Your repo's default
+   checkpoint is `mul1` 2.5 bpw experts with native 5/6-bit `mul1` dense, attention and head layers
+   **[official docs: your GLM repo's README]**; `-b {{exl3_bits}} -hb {{exl3_head_bits}} -hq` is the closest
+   exllamav3 offers without a per-tensor recipe (`-rcp`), not a copy of that layout **[estimate]**. `-hq` adds
+   about 2-4 GB at 320B parameters **[estimate]**, which on one Spark comes out of the KV cache pool.
+   exllamav3 needs a CUDA GPU. Its prebuilt wheels are x86_64, so on the Spark (aarch64) it is built from source
+   **[to check on the Spark]**; the GPU box is the easier place, and then only the ~95 GiB EXL3 folder comes back.
+3. `cd {{glm_repo}} && MODEL_SOURCE=local MODEL_DIR=<the exl3 folder> ./start.sh`. Your repo checks that the
+   folder has `config.json` with `model_type` `glm5_next`, `*.safetensors` and `tokenizer.json`, and reports the
+   codebook it finds **[official docs: your GLM repo's scripts/prepare.sh]**. Its DFlash2 drafter was trained for
+   the stock model, so draft acceptance may drop a little **[to check on the Spark]**.
+
+Your GLM repo's `start.sh` has its own `DRY_RUN=1`, which the script passes on.
+<!--end:glm-->
+
+## Step 5: check that it worked
+
+<!--if:qwen4-->
+**Before you trust any comparison, check that llama.cpp computes Qwen4 the way transformers does.** On a tiny
+Qwen4-Exp, an early mismatch turned out to be the test model's own config (no `output_gate_type`, so transformers
+used SiLU where llama.cpp, like the real Qwen4 config, uses sigmoid); with that fixed, llama.cpp matched transformers
+to ~1e-4 **[verified here: llama.cpp d0a75b3; a toy config]**. Your build, your GGUF's quantization and the full-size
+model weren't checked, so an A/B result on your model means little until this passes. `parity_check.py` (in this folder; needs
+only torch, transformers and numpy) asks your llama-server for greedy tokens and logprobs on about 20 fixed prompts,
+from transformers' own token ids, with the prompt cache off, then runs the same tokens through transformers. The bf16
+checkpoint (~110 GB) doesn't fit next to a running llama-server in the Spark's 128 GB, so it runs in two phases:
+
+```sh
+# 0. stop the served model, then start llama-server on the GGUF you serve, without an adapter, one slot, no
+#    speculative decoding (if you keep --api-key, add --api-key-env VAR to step 1 with the key in $VAR), e.g.:
+llama-server -m {{served_gguf}} --host 127.0.0.1 --port 8090 -np 1
+# 1. while it runs: only the tokenizer is loaded here
+python parity_check.py --phase server --server http://127.0.0.1:8090 --hf-model {{base_hf}} --out parity_server.json
+# 2. stop llama-server (and anything else on the GPU), then: transformers in bf16 on the GPU, ~110-115 GB
+python parity_check.py --phase hf --hf-model {{base_hf}} --in parity_server.json --report parity_report.json
+```
+
+With Spark Swapper, run the card's own `docker run` with `-np 1` for step 0 (it starts llama-server with `--api-key`:
+`export LLAMA_API_KEY=...` and add `--api-key-env LLAMA_API_KEY` to step 1), or a llama.cpp build of your own, as long
+as it is the build you serve with.
+
+`--hf-model` needs the full checkpoint's weights for phase 2 (its config and tokenizer are enough for phase 1). The
+script prints one line per check and `RESULT: PASS` or `RESULT: FAIL`, and exits 0 for PASS, 1 for FAIL, 2 when it
+couldn't decide (`parity_report.json` keeps every number). It compares the tokenizers' ids, then per generated
+token whether both pick the same top token (near-ties allowed), how far their logprobs are apart and how many
+leading tokens both would generate; its tolerances follow the GGUF's quantization (from the server, or `--quant`).
+**PASS**: the server computes what transformers computes, up to quantization noise, so a base-vs-adapter difference
+is the adapter's. **FAIL** on the tokenizer only: the GGUF tokenizes text differently from transformers (the model
+check still used transformers' ids). **FAIL** on the model with top-token agreement well under ~80% and logprob
+errors of ~0.3 nats or more: the computation differs (conversion or runtime): don't trust the comparison; note the
+llama.cpp build and the GGUF's origin, and rerun with a BF16 or Q8_0 GGUF to rule out quantization. **FAIL** just
+outside the band with a 4-bit or smaller GGUF: most likely quantization; rerun with Q8_0. Its docstring has the
+details **[the script: tested here on tiny models; to check on the Spark]**.
+
+
+<!--if:!route_merge-->
+One server holds both models: the adapter at scale 1 is your model, at scale 0 the base. Periscope's `lora eval`
+switches it through `/lora-adapters` and scores the packs both ways:
+
+```sh
+{{eval_cmd}}
+```
+<!--end:!route_merge-->
+<!--if:route_merge-->
+Serve the stock GGUF and the merged one side by side (two ports), then:
+
+```sh
+{{eval_cmd}}
+```
+<!--end:route_merge-->
+
+If the server was started with `--api-key` (Spark Swapper's Qwen4 card is), put the key in an environment variable
+and name it: `export LLAMA_API_KEY=...`, then add `--api-key-env LLAMA_API_KEY` to the command above (the key is read
+at run time and never written down). Without it the server answers 401.
+<!--end:qwen4-->
+<!--if:glm-->
+One Spark holds one GLM at a time, so score the stock model **before** you switch, then the new one. For the
+KEEP / DON'T KEEP verdict (the held-out tests, the damage checks, Godot), save the stock side as a base report, and
+score the new checkpoint against it after the switch:
+
+```sh
+# before: the stock checkpoint, as your repo serves it
+{{eval_base_cmd}}
+# after: MODEL_SOURCE=local MODEL_DIR=<exl3 folder> ./start.sh, then (--model: the name it serves the new one under)
+{{eval_against_cmd}}
+```
+
+The second command asks exactly what the base report asked (packs, conditions, Godot settings come from it) and
+refuses to compare when the packs' tests or facts changed in between: save a new base report then. Both reports go
+beside `recipe.json`. Against the stock checkpoint the difference is your adapter **and** two different
+quantizations; requantize the unmerged weights with your settings for a clean base side.
+
+The deltas alone, per pack (no verdict):
+
+```sh
+# before: the stock checkpoint, as your repo serves it (every pack of the recipe)
+{{eval_cmd}}
+# after: MODEL_SOURCE=local MODEL_DIR=<exl3 folder> ./start.sh, then the same again, and the difference per pack
+{{eval_cmd}}
+for p in {{pack_words}}; do python -m periscope.packs compare "$p" previous latest; done
+```
+
+If your server needs an API key, put it in an environment variable and add `--api-key-env THAT_VARIABLE` to the
+two `adapter_eval` commands and `--target-key-env THAT_VARIABLE` to `score`.
+
+With both up at once (another Spark, or two servers), `python -m periscope.packs lora eval --url STOCK_URL --model
+{{served_model}} --adapter-url NEW_URL --adapter-model {{served_model}} --packs {{pack_slugs}} --n 3{{godot_flag}}`
+scores both in one go.
+<!--end:glm-->
+
+Also look at `adapter/train_manifest.json`: `stages[0].val_loss_before` -> `val_loss_after` should fall, and
+`checks` shows a few training prompts answered with and without the adapter. The validation rows are conversations
+held out whole: every copy of one conversation (the export repeats weighted behaviours) stays on one side, so a fall
+means the model does better on conversations it never saw word for word, not that it memorised them
+**[verified here: the split]**. Different wordings of one fact can sit on both sides; with few rows the number is
+noisy. A recipe is worth keeping when the packs' closed-book score rises and answers that must not change
+(locality, regression) hold.
+
+## Step 6: clean up
+
+<!--if:glm-->
+On the rented box: delete this folder (it holds your data), the merged checkpoint and the working folders once the
+adapter (or the EXL3 folder) is back on your own machine.
+<!--end:glm-->
+<!--if:qwen4_rented-->
+On the rented box: delete this folder (it holds your data) once `adapter/` is back on the Spark.
+<!--end:qwen4_rented-->
+<!--if:qwen4-->
+<!--if:route_merge-->
+`merged/` and `merged-bf16.gguf` can go once the quantized GGUF serves what you want; keep `adapter/` (small, with
+its `train_manifest.json`) with the recipe.
+<!--end:route_merge-->
+<!--if:!route_merge-->
+`adapter.gguf` (the unfused conversion) can go once llama-server runs with `adapter-fused.gguf`; keep `adapter/`
+(small, with its `train_manifest.json`) with the recipe.
+<!--end:!route_merge-->
+<!--end:qwen4-->
+
+## Known pitfalls
+
+- **Routed experts**: llama.cpp's LoRA converter fails on expert LoRAs with "Unprocessed experts" (llama.cpp issue
+  #34019, reported open in December 2026: check it), so the script refuses to train them unless you pass
+  `--allow-experts`. Its GGUF converters raise the same error when expert tensors are left over
+  **[official docs: llama.cpp conversion/glm.py]**.
+<!--if:qwen4-->
+- **Qwen4's fused tensors**: see step 4 (`lora fuse`). The DeltaNet `in_proj_a` / `in_proj_b` layers are fused
+  in the GGUF too (`ssm_beta_alpha`) and aren't trained by default **[official docs: llama.cpp gguf-py constants]**.
+- **The served model shares the memory**: on the Spark, stop it before training, merging or phase 2 of
+  `parity_check.py`.
+- **A 16-bit LoRA doesn't fit the Spark**: ~130 GB with everything on the GPU (~56B parameters with the PLE table)
+  **[estimate, from Hugging Face's Qwen4 blog]**; train it on {{qwen4_rented}}, or use route `gguf` on the Spark.
+<!--end:qwen4-->
+<!--if:glm-->
+- **One Spark's memory**: the requantized checkpoint has to fit where the stock one did (~100 GiB in memory at 2.5
+  bpw, per your repo's README); keep `-b 2.5` and check the context `start.sh` settles on.
+<!--end:glm-->
+- **Thinking**: train with the thinking setting you serve with; the manifest records what the template did.
+
+## Sources
+
+- llama.cpp: `convert_lora_to_gguf.py`, `common/arg.cpp` (`--lora`, `--lora-scaled`), `tools/server` (`/lora-adapters`),
+  `gguf-py/gguf/constants.py` (`qwen4exp`, `attn_qkv_gate`, `glm5-next`), `conversion/glm.py` ("Unprocessed
+  experts"): https://github.com/ggml-org/llama.cpp
+- Unsloth's Qwen4 guide: https://unsloth.ai/docs/models/qwen4/train (couldn't be fetched where this recipe was made: its
+  figures here come from search results)
+<!--if:qwen4-->
+- Hugging Face's Qwen4 blog (Qwen4 35B-A3B's size: ~35B main parameters, ~3.8B active per token, ~20.5B PLE
+  parameters; the BF16 checkpoint served on one H200 141GB): https://github.com/huggingface/blog/blob/main/qwen4.md
+<!--end:qwen4-->
+<!--if:qwen4-->
+- Your Spark Swapper: README.md, swapper/catalog.json and swapper/config.py (gnubyte/dgx-spark-swapper)
+<!--end:qwen4-->
+<!--if:glm-->
+- exllamav3: https://github.com/turboderp-org/exllamav3 (README: supported models; doc/convert.md: the flags)
+- Your GLM repo: README.md and scripts/config.sh / scripts/prepare.sh (gnubyte/glm-5.3-flash-1210-dgx-spark)
+- transformers' `FineGrainedFP8Config(dequantize=True)` (for `--dequantize-fp8`): its quantization_config docs
+<!--end:glm-->

@@ -1,0 +1,47 @@
+{
+ "id": "jump_buffer_2d",
+ "title": "2D platformer: jump buffering before landing",
+ "pain_point": "A jump pressed a few frames before landing is lost (jump read only while is_on_floor()), or a buffer that never expires or refills while the key is held.",
+ "category": "game feel",
+ "script": "player.gd",
+ "base": "CharacterBody2D",
+ "actions": {
+  "move_left": "A",
+  "move_right": "D",
+  "jump": "Space"
+ },
+ "prompt": "Write `player.gd` for Godot 4 (GDScript 2.0), attached to a CharacterBody2D in a side-view 2D platformer:\n\nPlayer (CharacterBody2D) <- player.gd\n└─ CollisionShape2D\n\nThe level has a floor (a StaticBody2D) below the player. The Input Map has the actions move_left (A), move_right (D) and jump (Space).\n\nApply the project's gravity (get_gravity(), 980 pixels per second squared by default) while not on the floor. move_left and move_right run left and right at 200 pixels per second; with neither held, the player stops. Pressing jump while on the floor sets the vertical speed to 400 pixels per second upward (up is -Y in 2D). Add jump buffering: if jump is pressed while the player is in the air, remember the press for 0.1 s; if the player lands within that time, it jumps immediately on landing, even if the key was already released. A press more than 0.1 s before landing is forgotten. Holding jump down does not jump again on landing: every jump needs a new press. No jumping in mid-air. Count time in game time (the physics delta or a Timer), not frames or the wall clock, so the buffer lasts 0.1 s at any physics rate. Use move_and_slide(). Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "floor_jump",
+   "what": "Standing on the floor, pressing jump makes the player jump (at least 40 px up)."
+  },
+  {
+   "name": "buffered_jump",
+   "what": "Jump tapped 0.067 s before landing (4 physics frames at 60 Hz, 8 steps when physics runs at 120 ticks per second) and released before touching down makes the player jump on landing (moving up at 100 px/s or more within 0.1 s of landing), not in mid-air."
+  },
+  {
+   "name": "early_press_ignored",
+   "what": "Jump tapped 0.3 s before landing is forgotten, at 60 and at 120 physics ticks per second: the player lands and stays on the floor."
+  },
+  {
+   "name": "no_auto_bunny_hop",
+   "what": "Holding jump after a jump does not jump again on landing: every jump needs a new press."
+  }
+ ],
+ "max_frames": 1500,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Reads jump only when it is just pressed while is_on_floor(), so a press a few frames before landing is lost.",
+  "other_bad": {
+   "bad_never_expires.gd": "Queues a press made in the air until landing with no time limit, so a press long before landing still jumps.",
+   "bad_held.gd": "Fills the buffer while jump is held (is_action_pressed), so holding the key bunny-hops on every landing."
+  },
+  "alt_good": [
+   "alt_good.gd",
+   "alt_good2.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

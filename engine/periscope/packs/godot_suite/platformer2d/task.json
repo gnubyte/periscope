@@ -1,0 +1,54 @@
+{
+ "id": "platformer2d",
+ "title": "2D platformer: gravity, running and jumping",
+ "pain_point": "Gravity and jumps with the wrong sign (2D +Y is down) and Godot 3's move_and_slide(velocity, Vector2.UP).",
+ "category": "camera, WASD and direction",
+ "script": "player.gd",
+ "base": "CharacterBody2D",
+ "actions": {
+  "move_left": "A",
+  "move_right": "D",
+  "jump": "Space"
+ },
+ "prompt": "Write `player.gd` for Godot 4 (GDScript 2.0), attached to a CharacterBody2D in a side-view 2D platformer:\n\nPlayer (CharacterBody2D) <- player.gd\n└─ CollisionShape2D\n\nThe level has a floor (a StaticBody2D) below the player. The Input Map has the actions move_left (A), move_right (D) and jump (Space).\n\nApply gravity so the player falls and lands on the floor. move_left and move_right run left and right at 200 pixels per second; with neither held, the player stops. jump makes the player jump, with a jump speed of 400 pixels per second, but only while standing on the floor. Use move_and_slide(). Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "falls_and_lands",
+   "what": "Dropped above the floor, the player falls and comes to rest on it (is_on_floor() is true)."
+  },
+  {
+   "name": "stands_still",
+   "what": "With nothing pressed, the player stands still on the floor."
+  },
+  {
+   "name": "jump_leaves_floor",
+   "what": "Pressing jump makes the player leave the floor and rise at least 10 pixels (up is -Y)."
+  },
+  {
+   "name": "no_air_jump",
+   "what": "Pressing jump again in mid-air does nothing: the player only jumps while standing on the floor."
+  },
+  {
+   "name": "jump_lands",
+   "what": "After jumping, the player comes back down and lands where it started."
+  },
+  {
+   "name": "runs_right",
+   "what": "Holding D runs right along the floor."
+  },
+  {
+   "name": "runs_left",
+   "what": "Holding A runs left along the floor."
+  }
+ ],
+ "max_frames": 1500,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Treats +Y as up: subtracts gravity and jumps with a positive velocity, so the player falls upward.",
+  "alt_good": [
+   "alt_good.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

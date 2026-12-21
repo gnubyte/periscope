@@ -1,0 +1,56 @@
+{
+ "id": "resource_duplicate",
+ "title": "Architecture: enemies sharing one stats Resource keep their own health",
+ "pain_point": "Writing current health into a Resource that every instance shares (so one hit hurts every enemy), and reading exported values in var initialisers before they are assigned.",
+ "category": "architecture",
+ "script": "enemy.gd",
+ "base": "CharacterBody2D",
+ "actions": {},
+ "support_files": {
+  "enemy_stats.gd": "enemy_stats.gd"
+ },
+ "prompt": "Write `enemy.gd` for Godot 4 (GDScript 2.0), attached to every goblin (a CharacterBody2D) in this scene:\n\nMain (Node2D)\n├─ EnemyA (CharacterBody2D) <- enemy.gd, stats = goblin_stats.tres\n│  └─ CollisionShape2D\n└─ EnemyB (CharacterBody2D) <- enemy.gd, stats = goblin_stats.tres (the same file)\n   └─ CollisionShape2D\n\nMore goblins are spawned during the game with the same goblin_stats.tres. It is an EnemyStats resource from enemy_stats.gd: `class_name EnemyStats` and `extends Resource`, with `@export var max_health: int = 100`, `@export var health: int = 100` and `@export var speed: float = 80.0`. Assigning one Resource to several nodes shares that one object; it is not copied.\n\nDeclare `@export var stats: EnemyStats` and write:\n- each enemy starts with health equal to stats.max_health once it is ready (stats is assigned in the Inspector);\n- `func take_damage(amount: int) -> void`: lowers this enemy's health by amount, never below 0;\n- `func get_health() -> int`: this enemy's current health.\n\nDamaging one goblin must never change another goblin's health or the shared goblin_stats resource, and a goblin spawned later with the same resource starts at full health. Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "starts_full",
+   "what": "Two enemies sharing stats with max_health 60 both start at 60 (health set once the node is ready, not in a var initialiser)."
+  },
+  {
+   "name": "damage_hits_one",
+   "what": "take_damage(25) on EnemyA lowers EnemyA to 35 and leaves EnemyB at 60."
+  },
+  {
+   "name": "other_enemy_independent",
+   "what": "take_damage(10) on EnemyB lowers EnemyB to 50 and leaves EnemyA at 35."
+  },
+  {
+   "name": "shared_stats_untouched",
+   "what": "After the hits, the shared stats resource still has max_health 60, health 60 and speed 80: nobody wrote to it."
+  },
+  {
+   "name": "new_enemy_starts_full",
+   "what": "A third enemy spawned later with the same stats starts at 60 and doesn't change the others' health."
+  },
+  {
+   "name": "uses_stats_max_health",
+   "what": "An enemy with its own stats (max_health 140) starts at 140: health comes from the resource, not a fixed number."
+  },
+  {
+   "name": "clamps_at_zero",
+   "what": "That enemy goes 140 -> 100 after take_damage(40) and stops at 0 after take_damage(500)."
+  }
+ ],
+ "max_frames": 600,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Keeps current health in the shared stats resource (stats.health -= amount), so damaging one goblin damages every goblin and each new goblin's _ready() heals them all.",
+  "more_bad": {
+   "bad_declaration.gd": "Reads stats.max_health in a var initialiser, which runs before the Inspector assigns stats, so it hits a null resource and health starts at 0."
+  },
+  "alt_good": [
+   "alt_good.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

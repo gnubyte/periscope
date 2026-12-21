@@ -1,0 +1,56 @@
+{
+ "id": "framerate_independent_2d",
+ "title": "2D top-down: acceleration and friction that don't depend on the frame rate",
+ "pain_point": "Per-frame changes without delta (velocity += ACCEL, lerp(velocity, target, 0.2)), so the game plays differently at 30, 60 and 144 Hz.",
+ "category": "frame-rate independence",
+ "script": "player.gd",
+ "base": "CharacterBody2D",
+ "actions": {
+  "move_up": "W",
+  "move_down": "S",
+  "move_left": "A",
+  "move_right": "D"
+ },
+ "prompt": "Write `player.gd` for Godot 4 (GDScript 2.0), attached to a CharacterBody2D in a top-down 2D game (no gravity):\n\nPlayer (CharacterBody2D) <- player.gd\n└─ CollisionShape2D\n\nThe Input Map has the actions move_up (W), move_down (S), move_left (A) and move_right (D).\n\nThe player accelerates toward the input direction at 1200 pixels per second squared, up to a top speed of 300 pixels per second (full speed after 0.25 s). With no input it slows down at 1500 pixels per second squared until it stops (0.2 s from full speed). The movement must not depend on the frame rate: the game may run physics at 30, 60, 144 or any other number of ticks per second, and the player must speed up, cover distance and stop the same way at all of them, so scale every change by delta. Move the player in _physics_process(delta) with move_and_slide(). Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "top_speed_60hz",
+   "what": "At 60 physics ticks per second, holding D for 1 s moves the player straight right (up/down motion under 5% of its speed) at 300 px/s (285-315)."
+  },
+  {
+   "name": "acceleration_60hz",
+   "what": "At 60 Hz the player speeds up gradually: 95% of top speed takes 0.15-0.35 s (0.24 s at 1200 px/s²), not one frame."
+  },
+  {
+   "name": "friction_60hz",
+   "what": "At 60 Hz, after releasing D the player slides to a stop in 0.1-0.45 s (0.2 s at 1500 px/s²), not instantly."
+  },
+  {
+   "name": "same_speed",
+   "what": "At 30, 90 and 144 physics ticks per second the speed after 1/6 s, 0.5 s and 1.0 s of holding D is within 5% of the 60 Hz speed."
+  },
+  {
+   "name": "same_distance",
+   "what": "At 30, 90 and 144 Hz the distance covered after 0.5 s and 1.0 s of holding D is within 5% of the 60 Hz distance."
+  },
+  {
+   "name": "same_stop_time",
+   "what": "At 30, 90 and 144 Hz the player stops after releasing D within 0.07 s (or 15%) of the time it takes at 60 Hz."
+  }
+ ],
+ "max_frames": 4000,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Changes the velocity by a fixed amount every physics frame (velocity += ACCELERATION, no delta), so it is only right at 60 Hz.",
+  "other_bad": {
+   "bad_lerp.gd": "velocity.lerp(target, 0.2) every frame: speeding up and stopping get quicker as the physics rate rises.",
+   "bad_instant.gd": "Uses the per-second rates as per-frame amounts (move_toward(target, ACCELERATION) without delta): full speed and a dead stop in one frame."
+  },
+  "alt_good": [
+   "alt_good.gd",
+   "alt_good2.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

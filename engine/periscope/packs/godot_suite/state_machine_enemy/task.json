@@ -1,0 +1,77 @@
+{
+ "id": "state_machine_enemy",
+ "title": "Architecture: an enemy state machine with hysteresis (IDLE, CHASE, ATTACK, RETURN)",
+ "pain_point": "State picked from distance with an if/else chain every frame, or the same threshold to enter and leave a state, so the enemy flickers between CHASE and ATTACK at the boundary; state_changed emitted repeatedly.",
+ "category": "architecture",
+ "script": "enemy.gd",
+ "base": "CharacterBody3D",
+ "actions": {},
+ "prompt": "Write `enemy.gd` for Godot 4 (GDScript 2.0), attached to an enemy (CharacterBody3D) in a 3D level:\n\nMain (Node3D)\n├─ Enemy (CharacterBody3D) <- enemy.gd\n│  └─ CollisionShape3D\n└─ Player (Node3D): the target; other code moves it\n\nThe enemy has `@export var target: Node3D` (set to the Player before the enemy enters the tree). Write a state machine with `enum State { IDLE, CHASE, ATTACK, RETURN }`, a variable `var state: State = State.IDLE` and `signal state_changed(old_state: State, new_state: State)`, emitted exactly once for every change of state.\n\nDistances are measured on the ground (ignore y). Home is the enemy's global position when it is ready. Each boundary has hysteresis, so the state doesn't flicker when the target stands near a threshold:\n- IDLE -> CHASE when the target is closer than 8 m.\n- CHASE -> ATTACK when the target is closer than 1.5 m.\n- ATTACK -> CHASE only when the target is farther than 2.0 m (between 1.5 and 2.0 m it stays in ATTACK).\n- CHASE -> RETURN only when the target is farther than 12 m (between 8 and 12 m it keeps chasing).\n- RETURN -> IDLE when the enemy is back within 0.5 m of home.\n\nIn IDLE and ATTACK the enemy stands still. In CHASE it walks toward the target, and in RETURN toward home, at 4.0 m/s on the ground. Apply gravity when not on the floor and use move_and_slide(). Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "starts_idle",
+   "what": "With the target 20 m away the enemy stays IDLE and still, with no transitions."
+  },
+  {
+   "name": "idle_beyond_8m",
+   "what": "With the target 9 m away the enemy stays IDLE."
+  },
+  {
+   "name": "chase_within_8m",
+   "what": "With the target 7 m away the enemy goes IDLE -> CHASE, once, within 5 frames."
+  },
+  {
+   "name": "chases_toward_target",
+   "what": "In CHASE the enemy walks toward the target at 4.0 m/s (3.4-4.6 accepted)."
+  },
+  {
+   "name": "attack_within_1_5m",
+   "what": "Walking up to a target that stands still, the enemy goes CHASE -> ATTACK once, when closer than 1.5 m."
+  },
+  {
+   "name": "attack_stands_still",
+   "what": "In ATTACK the enemy stands still (no transitions, no movement) for 20 frames."
+  },
+  {
+   "name": "no_flicker_near_attack_range",
+   "what": "While the target sways between 1.45 m and 1.9 m the enemy stays in ATTACK with no transitions at all (hysteresis: it leaves ATTACK only beyond 2 m)."
+  },
+  {
+   "name": "chase_beyond_2m",
+   "what": "With the target 2.4 m away the enemy goes ATTACK -> CHASE, once."
+  },
+  {
+   "name": "keeps_chasing_8_to_12m",
+   "what": "With the target between 7.8 m and 11.5 m the enemy keeps chasing (it gives up only beyond 12 m)."
+  },
+  {
+   "name": "return_beyond_12m",
+   "what": "With the target 13 m away the enemy goes CHASE -> RETURN, once."
+  },
+  {
+   "name": "walks_home_then_idle",
+   "what": "In RETURN the enemy walks home at 4.0 m/s and goes RETURN -> IDLE within 0.5 m of home (0.6 m accepted)."
+  },
+  {
+   "name": "idle_at_home",
+   "what": "Back home the enemy stays IDLE and still for 20 frames."
+  },
+  {
+   "name": "each_transition_once",
+   "what": "state_changed fires exactly five times, in order: IDLE->CHASE, CHASE->ATTACK, ATTACK->CHASE, CHASE->RETURN, RETURN->IDLE, with (old_state, new_state)."
+  }
+ ],
+ "max_frames": 2000,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Uses the same 1.5 m distance to enter and to leave ATTACK (no hysteresis), so the enemy flips between CHASE and ATTACK when the player stands near 1.5 m.",
+  "more_bad": {
+   "bad_chain.gd": "Picks the state from the distance alone with an if/elif chain every frame: no hysteresis anywhere, so it flickers at 1.5 m and gives up at once between 8 and 12 m."
+  },
+  "alt_good": [
+   "alt_good.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}
