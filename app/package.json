@@ -1,7 +1,7 @@
 {
   "name": "periscope",
   "productName": "Periscope",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Open up an LLM: map, label, trace, freeze, edit and transplant its parts.",
   "main": "main.js",
   "scripts": {
@@ -14,6 +14,10 @@
   "build": {
     "appId": "dev.periscope.app",
     "productName": "Periscope",
+    "directories": {
+      "buildResources": "build",
+      "output": "dist"
+    },
     "files": [
       "main.js",
       "preload.js",
@@ -21,10 +25,17 @@
     ],
     "mac": {
       "target": [
-        "dmg"
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
       ],
       "category": "public.app-category.developer-tools",
-      "identity": null,
+      "icon": "build/icon.icns",
+      "identity": "-",
+      "hardenedRuntime": false,
       "extraResources": [
         {
           "from": "../engine/dist/periscope-engine",
@@ -35,7 +46,11 @@
         }
       ]
     },
+    "dmg": {
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
+    },
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         {
           "target": "nsis",
@@ -55,7 +70,9 @@
           "from": "../engine/periscope",
           "to": "engine-src/periscope",
           "filter": [
-            "**/*.py"
+            "**/*",
+            "!**/__pycache__/**",
+            "!**/*.pyc"
           ]
         },
         {
@@ -65,14 +82,17 @@
       ]
     },
     "nsis": {
+      "artifactName": "${productName}-${version}-win-setup.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "perMachine": false
-    }
+    },
+    "publish": null
   },
   "devDependencies": {
     "electron": "^39.0.0",
-    "electron-builder": "^26.0.0"
+    "electron-builder": "^26.0.0",
+    "playwright": "^1.63.0"
   },
   "author": "Periscope",
   "license": "Unlicense"

@@ -1,0 +1,5 @@
+/* Periscope's logo mark next to the app's name (index.html's title bar and setup.html's card).
+   Kept apart from style.css. The picture is assets/periscope-mark.png: the white tile with the magnifying glass,
+   made from the logo by app/scripts/make-icons.py. */
+.brand-mark{display:block;flex:none;width:18px;height:18px;filter:drop-shadow(0 1px 1.5px rgba(0,0,0,.45))}
+.setup-card .brand-mark{width:20px;height:20px}

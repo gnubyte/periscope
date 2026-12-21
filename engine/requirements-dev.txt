@@ -1,0 +1,14 @@
+# For the engine's tests only (CI's "engine" job), on top of requirements.txt:
+#
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu   # CPU-only torch is enough
+#   pip install -r requirements.txt -r requirements-dev.txt
+#
+# The LoRA tests need more: requirements-lora-dev.txt (CI's "lora" job).
+
+# cloud_hf_jobs_test.py drives the real huggingface_hub client against a local stand-in of the Hub (written against
+# 2.8.0). tokenizers usually brings it in already; this makes sure those tests run instead of being skipped.
+huggingface_hub>=2.8,<3
+
+# The local stand-in of Fireworks in cloud_fireworks_test.py reads file uploads as multipart forms, which Starlette
+# (under FastAPI) parses with python-multipart. The engine itself takes JSON only.
+python-multipart>=0.0.9

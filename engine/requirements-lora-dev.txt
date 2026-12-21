@@ -1,0 +1,14 @@
+# For the LoRA tests only (CI's "lora" job): lora_merge_test, train_export_test and lora_recipe_test train and merge
+# tiny models with these. The app doesn't need them.
+#
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu   # CPU-only torch is enough
+#   pip install -r requirements.txt -r requirements-lora-dev.txt
+#
+# Pinned to the versions Periscope's LoRA code was run with (see periscope/packs/lora_templates/requirements-spark.txt).
+transformers==5.27.1
+peft==0.22.0
+trl==1.20.0
+accelerate==1.16.0
+datasets==5.2.0
+safetensors==0.8.0
+sentencepiece==0.2.3

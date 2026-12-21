@@ -1,0 +1,365 @@
+name: Release
+
+# Builds the downloads and publishes the GitHub release for a version tag.
+#
+#   1. Set "version" in app/package.json (and app/package-lock.json) and write .github/release_notes.md.
+#   2. Merge to main, then: git tag v0.2.0 && git push origin v0.2.0
+#   3. This workflow checks that the tag matches the version, builds the Mac DMG (macos-15, Apple Silicon) and the
+#      Windows zip and installer, and creates the release with those files. RELEASING.md has the details.
+#
+# Re-run for a tag that already exists (after a failed run, or to rebuild): Actions > Release > Run workflow, and type
+# the tag. The release for that tag is deleted and created again; the tag itself is kept.
+#
+# Trial builds publish nothing. A pull request that changes how the downloads are built (the paths below) builds and
+# checks the Mac and Windows files the same way, without the tag check and without the publish job. So does Actions >
+# Release > Run workflow with the tag left empty (it builds the branch picked there) or with "Publish" unticked. The
+# files are kept under Actions > the run > Artifacts.
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/annotate-failure.sh
+      - app/package.json
+      - app/package-lock.json
+      - app/build/**
+      - app/scripts/**
+      - engine/periscope-engine.spec
+      - engine/requirements.txt
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'The tag to build, for example v0.2.0 (it must already exist). Leave it empty for a trial build of the branch picked above.'
+        required: false
+        type: string
+      publish:
+        description: 'Publish the release (only with a tag)'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}   # a newer push to the pull request replaces its trial
+
+defaults:
+  run:
+    shell: bash   # also on Windows (Git Bash): -eo pipefail, so `cmd | tee log` fails when cmd does
+
+env:
+  LOGS: ${{ github.workspace }}/ci-logs
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+
+jobs:
+  check:
+    name: Check the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.what.outputs.tag }}
+      ref: ${{ steps.what.outputs.ref }}
+      label: ${{ steps.what.outputs.label }}
+      publish: ${{ steps.what.outputs.publish }}
+    steps:
+      - name: Work out what to build
+        id: what
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          # A release builds a tag and publishes it. A trial build (a pull request, or a manual run without a tag or
+          # with "Publish" unticked) builds the same files and publishes nothing.
+          tag=
+          case "$GITHUB_EVENT_NAME" in
+            push) tag=$GITHUB_REF_NAME ;;
+            workflow_dispatch) tag=$INPUT_TAG ;;
+          esac
+          if [ -n "$tag" ]; then
+            ref="refs/tags/$tag"; label=$tag; publish=true
+            if [ "$INPUT_PUBLISH" = false ]; then publish=false; fi
+          else
+            ref=; label="trial-${GITHUB_SHA::7}"; publish=false
+          fi
+          {
+            echo "tag=$tag"
+            echo "ref=$ref"
+            echo "label=$label"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building ${tag:-a trial of $GITHUB_REF}. Artifacts end in -$label. Publish: $publish."
+
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.what.outputs.ref }}   # empty for a trial: the pull request or branch that started the run
+
+      - name: The version must match the tag, the lockfile and the notes
+        id: version
+        env:
+          TAG: ${{ steps.what.outputs.tag }}
+        run: |
+          version=$(node -p "require('./app/package.json').version")
+          lock=$(node -p "require('./app/package-lock.json').version")
+          if [ -n "$TAG" ] && [ "$TAG" != "v$version" ]; then
+            msg="The tag is $TAG but app/package.json says version $version. Either set \"version\" to ${TAG#v} in app/package.json and app/package-lock.json and tag again, or push the tag v$version."
+            echo "::error title=Tag and version differ::$msg"
+            exit 1
+          fi
+          if [ "$lock" != "$version" ]; then
+            echo "::error title=package-lock.json is out of date::app/package-lock.json says version $lock, app/package.json says $version. Set both to $version."
+            exit 1
+          fi
+          if ! grep -qF "$version" .github/release_notes.md; then
+            echo "::error title=Release notes not updated::.github/release_notes.md doesn't mention $version. Write this release's notes there, then tag again."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building Periscope $version from ${TAG:-$GITHUB_REF} ($(git rev-parse HEAD))"
+
+  mac:
+    name: Mac (Apple Silicon DMG)
+    needs: check
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: engine/requirements.txt
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: npm ci
+        working-directory: app
+        timeout-minutes: 15
+        run: |
+          mkdir -p "$LOGS"
+          npm ci 2>&1 | tee "$LOGS/npm-ci.log"
+
+      - name: Build the DMG (npm run dist:mac)
+        working-directory: app
+        timeout-minutes: 60
+        env:
+          # electron-builder skips signing in pull-request builds unless told otherwise. A trial build must be signed
+          # the way a release is, or the check below tests something the release never ships. Ad-hoc: no secrets.
+          CSC_FOR_PULL_REQUEST: 'true'
+        run: |
+          # Freezes the engine with PyInstaller (engine/.venv, engine/periscope-engine.spec), then builds the app and
+          # the DMG. The app is ad-hoc signed (package.json: mac.identity "-"), not notarized.
+          npm run dist:mac 2>&1 | tee "$LOGS/dist-mac.log"
+          ls -l dist
+
+      - name: Keep the DMG
+        # Kept before the checks below, so a DMG that fails them can still be looked at.
+        uses: actions/upload-artifact@v4
+        with:
+          name: Periscope-mac-${{ needs.check.outputs.label }}
+          path: app/dist/Periscope-${{ env.VERSION }}-arm64.dmg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ needs.check.outputs.publish == 'true' && 90 || 14 }}
+          overwrite: true   # "Re-run failed jobs" uploads it again under the same name
+
+      - name: Check the app and its engine
+        working-directory: app
+        timeout-minutes: 10
+        run: |
+          {
+            dmg="dist/Periscope-$VERSION-arm64.dmg"
+            app="dist/mac-arm64/Periscope.app"
+            test -f "$dmg" || { echo "No $dmg. Files in dist: $(ls dist)"; exit 1; }
+            ls -lh "$dmg"
+            file "$app/Contents/MacOS/Periscope"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            # Ad-hoc signed means no name or team inside the app. A real identity here would put the builder's name
+            # and team ID in the download.
+            sig=$(codesign -dv "$app" 2>&1 || true)
+            grep -E '^(Identifier|Format|Signature|TeamIdentifier|Authority)' <<< "$sig" || true
+            if ! grep -qx 'Signature=adhoc' <<< "$sig"; then
+              echo "The app is not ad-hoc signed (no 'Signature=adhoc' line above). Check build.mac.identity in app/package.json."
+              exit 1
+            fi
+            # The bundled engine must start and answer, as it does when the app opens.
+            eng="$app/Contents/Resources/engine/periscope-engine"
+            data="$RUNNER_TEMP/periscope-data"
+            mkdir -p "$data"
+            "$eng" --port 8979 --data "$data" > "$LOGS/engine-start.log" 2>&1 &
+            pid=$!
+            for _ in $(seq 1 180); do
+              grep -q PERISCOPE_ENGINE_READY "$LOGS/engine-start.log" && break
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 1
+            done
+            cat "$LOGS/engine-start.log"
+            curl -fsS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:8979/status
+            echo
+            kill "$pid"
+          } 2>&1 | tee "$LOGS/check-app.log"
+
+      - name: Show why it failed
+        if: failure() || cancelled()
+        run: bash .github/scripts/annotate-failure.sh mac "$LOGS" "${{ job.status }}"
+
+  windows:
+    name: Windows (zip and installer)
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      LOGS: ../ci-logs   # relative to app/: plain paths, no D:\ in Git Bash
+    defaults:
+      run:
+        working-directory: app
+        shell: bash   # Windows runners default to PowerShell; every step here is written for Git Bash
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.ref }}
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: npm ci
+        timeout-minutes: 15
+        run: |
+          mkdir -p "$LOGS"
+          npm ci 2>&1 | tee "$LOGS/npm-ci.log"
+
+      - name: Build the zip
+        timeout-minutes: 15
+        run: |
+          # The engine ships as Python source: on first launch the app makes a venv and installs PyTorch.
+          npx electron-builder --win zip --x64 2>&1 | tee "$LOGS/dist-win-zip.log"
+          test -f "dist/Periscope-$VERSION-win.zip"
+
+      - name: Build the installer
+        id: installer
+        continue-on-error: true   # the zip is the main download; a release still goes out without the installer
+        timeout-minutes: 15
+        run: |
+          # electron-builder writes a small placeholder .exe first and the real installer over it, so a failed build
+          # can leave a broken setup.exe behind. Delete it, so it is never uploaded or published.
+          setup="dist/Periscope-$VERSION-win-setup.exe"
+          if ! npx electron-builder --win nsis --x64 2>&1 | tee "$LOGS/dist-win-installer.log"; then
+            rm -f "$setup" "$setup.blockmap"
+            exit 1
+          fi
+          test -f "$setup"
+
+      - name: Say if the installer failed
+        if: steps.installer.outcome == 'failure'
+        run: |
+          rm -f "dist/Periscope-$VERSION-win-setup.exe" "dist/Periscope-$VERSION-win-setup.exe.blockmap"
+          echo "::warning title=No Windows installer::The NSIS installer didn't build, so the release will have only the zip. The next warning has the end of its log."
+          if [ -f "$LOGS/dist-win-installer.log" ]; then
+            bash ../.github/scripts/annotate-failure.sh "Windows installer" "$LOGS/dist-win-installer.log" warning
+          fi
+
+      - name: Keep the Windows files
+        uses: actions/upload-artifact@v4
+        with:
+          name: Periscope-windows-${{ needs.check.outputs.label }}
+          path: |
+            app/dist/Periscope-${{ env.VERSION }}-win.zip
+            app/dist/Periscope-${{ env.VERSION }}-win-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ needs.check.outputs.publish == 'true' && 90 || 14 }}
+          overwrite: true   # "Re-run failed jobs" uploads them again under the same name
+
+      - name: Show why it failed
+        if: failure() || cancelled()
+        run: bash ../.github/scripts/annotate-failure.sh windows "$LOGS" "${{ job.status }}"
+
+  release:
+    name: Publish the release
+    needs: [check, mac, windows]
+    if: needs.check.outputs.publish == 'true'   # not for trial builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write   # create the release and upload its files
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.ref }}
+          fetch-depth: 0   # the whole history and the tags, for "what changed since the last release"
+
+      - name: Get the built files
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Periscope-*-${{ needs.check.outputs.label }}
+          path: dist
+          merge-multiple: true
+
+      - name: Create the GitHub release
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p "$LOGS"
+          {
+            files=("dist/Periscope-$VERSION-arm64.dmg" "dist/Periscope-$VERSION-win.zip")
+            for f in "${files[@]}"; do test -f "$f" || { echo "Missing $f. Got: $(ls dist)"; exit 1; }; done
+            [ -f "dist/Periscope-$VERSION-win-setup.exe" ] && files+=("dist/Periscope-$VERSION-win-setup.exe")
+            ls -l dist
+
+            # The release API won't take a tag name as the target here, so give it the commit the tag points to.
+            target=$(git rev-parse "refs/tags/$TAG^{commit}")
+            # Title: the notes' first line may say <!-- title: ... -->; otherwise "Periscope <version>".
+            title=$(sed -n '1s/^<!-- *title: *\(.*[^ ]\) *-->$/\1/p' .github/release_notes.md)
+            [ -n "$title" ] || title="Periscope $VERSION"
+
+            notes="$RUNNER_TEMP/notes.md"
+            # Lines that are only an HTML comment (the title line, a placeholder such as <!-- helper-picker -->) are
+            # left out: GitHub doesn't show them, but one between two bullets splits the list in two.
+            grep -v '^ *<!--.*--> *$' .github/release_notes.md > "$notes"
+            # No installer this time: drop its line from the download table.
+            [ -f "dist/Periscope-$VERSION-win-setup.exe" ] || sed -i '/win-setup\.exe/d' "$notes"
+            prev=$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)
+            if [ -n "$prev" ]; then
+              {
+                printf '\n## What changed since %s\n\n' "$prev"
+                git log --no-merges --no-decorate --pretty='- %h %s' "$prev..$TAG"
+              } >> "$notes"
+            fi
+
+            # Re-runnable: drop a release that already exists for this tag (the tag stays).
+            gh release delete "$TAG" --yes 2>/dev/null || true
+            gh release create "$TAG" --title "$title" --target "$target" --notes-file "$notes" "${files[@]}"
+            gh release view "$TAG" --json url,assets --jq '.url, (.assets[] | "\(.name) \(.size)")'
+          } 2>&1 | tee "$LOGS/release.log"
+
+      - name: Show why it failed
+        if: failure() || cancelled()
+        run: bash .github/scripts/annotate-failure.sh release "$LOGS" "${{ job.status }}"

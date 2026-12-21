@@ -1,0 +1,297 @@
+name: CI
+
+# Runs the tests on pull requests and on pushes to main. To test a branch without a pull request: Actions > CI >
+# Run workflow, and pick the branch. Nothing is built or published here: release.yml does that when a v* tag is
+# pushed (a push filtered on branches never runs for a tag).
+#
+#   engine   the Python engine's tests (engine/tests/*_test.py) on CPU-only PyTorch, with a real Godot 4.8 for the
+#            Godot judge. The LoRA tests run in their own job, and the opt-in tests (real sshd, GitHub downloads)
+#            stay skipped.
+#   py310    the oldest Python the app accepts (3.10, app/main.js): the engine must compile and start on it, because
+#            the Windows download runs the engine from source on the user's own Python.
+#   lora     the LoRA tests, with transformers, peft and trl (engine/requirements-lora-dev.txt).
+#   app      the Workshop screen in headless Chromium against the stub engine (app/tests/workshop.test.js).
+#
+# When a job fails, times out or is cancelled, a step at its end prints the failing output as annotations (readable
+# on the run page and through the check-runs API), and the logs are kept as an artifact (Actions > the run >
+# Artifacts). The long steps have their own time limits, shorter than the job's, so a hang still leaves time for that.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to main or to the same pull request cancels the older run.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash   # -eo pipefail, so `cmd | tee log` fails when cmd does
+
+env:
+  GODOT_VERSION: 4.8-stable
+  TORCH_CPU_INDEX: https://download.pytorch.org/whl/cpu
+  PYTHONUNBUFFERED: '1'
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  LOGS: ${{ github.workspace }}/ci-logs
+
+jobs:
+  engine:
+    name: Engine tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            engine/requirements.txt
+            engine/requirements-dev.txt
+
+      - name: Install the engine's packages (CPU-only PyTorch)
+        timeout-minutes: 20
+        run: |
+          mkdir -p "$LOGS"
+          {
+            python -m pip install torch --index-url "$TORCH_CPU_INDEX"
+            python -m pip install -r engine/requirements.txt -r engine/requirements-dev.txt
+            python -m pip list
+          } 2>&1 | tee "$LOGS/install.log"
+
+      - name: Cache Godot
+        uses: actions/cache@v4
+        with:
+          path: ~/godot
+          key: godot-${{ env.GODOT_VERSION }}-linux.x86_64
+
+      - name: Get Godot ${{ env.GODOT_VERSION }}
+        timeout-minutes: 10
+        run: |
+          # The official build, from the same address `python -m periscope.packs godot install` uses.
+          bin="$HOME/godot/Godot_v${GODOT_VERSION}_linux.x86_64"
+          {
+            if [ ! -x "$bin" ]; then
+              mkdir -p "$HOME/godot"
+              curl -fsSL --retry 3 -o "$HOME/godot/godot.zip" \
+                "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+              unzip -q -o "$HOME/godot/godot.zip" -d "$HOME/godot"
+              rm "$HOME/godot/godot.zip"
+              chmod +x "$bin"
+            fi
+            "$bin" --headless --version
+          } 2>&1 | tee "$LOGS/godot.log"
+          echo "GODOT_BIN=$bin" >> "$GITHUB_ENV"
+
+      - name: Run the engine tests
+        working-directory: engine
+        timeout-minutes: 50   # about 20 minutes normally; each test file may take 15 (run-tests.sh)
+        run: |
+          # Every test file except the LoRA ones (the lora job runs those), one log per file.
+          files=()
+          for f in tests/*_test.py; do
+            case "$(basename "$f")" in
+              lora_fuse_test.py|lora_merge_test.py|lora_recipe_test.py|train_export_test.py) ;;
+              *) files+=("$f") ;;
+            esac
+          done
+          bash ../.github/scripts/run-tests.sh python "$LOGS/engine-tests" "${files[@]}"
+
+      - name: Show why it failed
+        if: failure() || cancelled()
+        run: bash .github/scripts/annotate-failure.sh engine "$LOGS" "${{ job.status }}"
+
+      - name: Keep the logs
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-test-logs
+          path: ci-logs/
+          if-no-files-found: ignore
+
+  py310:
+    name: Engine on Python 3.10
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: pip
+          cache-dependency-path: engine/requirements.txt
+
+      - name: Compile every engine file with Python 3.10
+        run: |
+          mkdir -p "$LOGS"
+          python -m compileall -q engine/periscope engine/run_engine.py 2>&1 | tee "$LOGS/compile.log"
+
+      - name: Install the engine's packages (CPU-only PyTorch)
+        timeout-minutes: 20
+        run: |
+          {
+            python -m pip install torch --index-url "$TORCH_CPU_INDEX"
+            python -m pip install -r engine/requirements.txt
+            python -m pip list
+          } 2>&1 | tee "$LOGS/install.log"
+
+      - name: Start the engine from source and ask for its status
+        working-directory: engine
+        timeout-minutes: 5
+        run: |
+          # The same command the app runs for the Windows download: python -m periscope --port P --data DIR
+          data="$RUNNER_TEMP/periscope-data"
+          mkdir -p "$data"
+          python -m periscope --port 8979 --data "$data" > "$LOGS/engine-start.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 1 120); do
+            grep -q PERISCOPE_ENGINE_READY "$LOGS/engine-start.log" && break
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          {
+            cat "$LOGS/engine-start.log"
+            curl -fsS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:8979/status
+            echo
+          } 2>&1 | tee "$LOGS/engine-status.log"
+          kill "$pid"
+
+      - name: Show why it failed
+        if: failure() || cancelled()
+        run: bash .github/scripts/annotate-failure.sh py310 "$LOGS" "${{ job.status }}"
+
+  lora:
+    name: LoRA tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            engine/requirements.txt
+            engine/requirements-lora-dev.txt
+
+      - name: Install the engine's packages and the LoRA stack (CPU-only PyTorch)
+        timeout-minutes: 20
+        run: |
+          mkdir -p "$LOGS"
+          {
+            python -m pip install torch --index-url "$TORCH_CPU_INDEX"
+            python -m pip install -r engine/requirements.txt -r engine/requirements-lora-dev.txt
+            python -m pip list
+          } 2>&1 | tee "$LOGS/install.log"
+
+      - name: Run the LoRA tests
+        working-directory: engine
+        timeout-minutes: 25   # about 3 minutes normally
+        env:
+          # No downloads: the tests build their tiny models themselves. The llama.cpp converter checks
+          # (PERISCOPE_LLAMA_CPP) are not set up here, so those parts skip or return early.
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          TOKENIZERS_PARALLELISM: 'false'
+        run: |
+          bash ../.github/scripts/run-tests.sh python "$LOGS/lora-tests" \
+            tests/lora_fuse_test.py tests/lora_merge_test.py tests/train_export_test.py tests/lora_recipe_test.py
+
+      - name: Show why it failed
+        if: failure() || cancelled()
+        run: bash .github/scripts/annotate-failure.sh lora "$LOGS" "${{ job.status }}"
+
+      - name: Keep the logs
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lora-test-logs
+          path: ci-logs/
+          if-no-files-found: ignore
+
+  app:
+    name: App tests (Workshop screen)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Set up Python 3.12
+        # The screen tests check the renderer's privacy rules against the engine's Python, and send the same requests
+        # to the stub engine and to the real one (FastAPI's TestClient), so the engine's packages are installed too.
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            engine/requirements.txt
+            engine/requirements-dev.txt
+
+      - name: Install the engine's packages (CPU-only PyTorch)
+        timeout-minutes: 20
+        run: |
+          mkdir -p "$LOGS"
+          {
+            python -m pip install torch --index-url "$TORCH_CPU_INDEX"
+            python -m pip install -r engine/requirements.txt -r engine/requirements-dev.txt
+          } 2>&1 | tee "$LOGS/install.log"
+
+      - name: npm ci
+        working-directory: app
+        timeout-minutes: 10
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'   # the tests don't start Electron
+        run: |
+          mkdir -p "$LOGS"
+          npm ci 2>&1 | tee "$LOGS/npm-ci.log"
+
+      - name: Install Chromium for Playwright
+        working-directory: app
+        timeout-minutes: 10
+        run: npx playwright install --with-deps chromium 2>&1 | tee "$LOGS/playwright-install.log"
+
+      - name: Run the Workshop screen tests
+        timeout-minutes: 10   # under a minute normally
+        run: |
+          PERISCOPE_PY="$(command -v python)" node --test app/tests/workshop.test.js 2>&1 | tee "$LOGS/workshop-test.log"
+          # Everything is installed here, so a skipped test means something didn't start: count it as a failure.
+          if ! grep -qx '# skipped 0' "$LOGS/workshop-test.log"; then
+            echo "Some tests were skipped:"; grep -n '# SKIP\|skipping' "$LOGS/workshop-test.log" || true
+            exit 1
+          fi
+
+      - name: Show why it failed
+        if: failure() || cancelled()
+        run: bash .github/scripts/annotate-failure.sh app "$LOGS" "${{ job.status }}"
+
+      - name: Keep the logs
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-test-logs
+          path: ci-logs/
+          if-no-files-found: ignore

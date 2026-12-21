@@ -168,10 +168,16 @@ ipcMain.handle('pick-strand-file', async () => {
   return r.canceled ? null : r.filePaths[0];
 });
 
+// The app's icon. A packaged Mac app takes its Dock icon from build/icon.icns and a Windows build its taskbar icon
+// from build/icon.ico; these PNGs cover the window icon on Windows and Linux, and the Dock icon under `npm start`.
+const ICON_MARK = path.join(__dirname, 'renderer', 'assets', 'periscope-mark.png');   // the tile, no margin
+const ICON_DOCK = path.join(__dirname, 'renderer', 'assets', 'periscope-icon.png');   // on Apple's icon grid
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1500, height: 940, minWidth: 1100, minHeight: 700,
     backgroundColor: '#0b0e14', title: 'Periscope',
+    ...(process.platform === 'darwin' ? {} : { icon: ICON_MARK }),
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
   });
@@ -186,6 +192,8 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
+  // In development the Dock would show Electron's own icon.
+  if (process.platform === 'darwin' && !app.isPackaged && app.dock) app.dock.setIcon(ICON_DOCK);
   await createWindow();
   try {
     await startEngine();
