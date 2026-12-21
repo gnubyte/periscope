@@ -5,8 +5,9 @@ to put it elsewhere): {"version": 1, "port", "pid", "started", "data_dir", "url"
 the running engine. It is removed when the engine exits cleanly. An engine that can't have its port stops without
 touching the file, and a file naming another engine that is still running is left alone.
 
-The knowledge-pack, teacher, model-inspection, Godot, variant, LoRA/cloud and /v1 routes refuse requests from web
-pages (see PRIVATE_PREFIXES) and take bodies only as JSON; so do the jobs they start (GET /jobs/{id})."""
+The knowledge-pack, teacher, helper and reader, model-inspection, Godot, variant, LoRA/cloud and /v1 routes refuse
+requests from web pages (see PRIVATE_PREFIXES) and take bodies only as JSON; so do the jobs they start (GET
+/jobs/{id})."""
 from __future__ import annotations
 
 import argparse
@@ -43,15 +44,39 @@ ERROR_STATUS = {"ConsentError": 403,        # cloud upload refused: no consent n
                 "ProviderUnavailable": 503}  # a provider whose optional package isn't installed here
 
 
+def _plain_status(exc: Exception) -> int | None:
+    """The HTTP status of an error the person can fix (a ValueError, or a class named in PLAIN_ERRORS or
+    ERROR_STATUS): 400 unless ERROR_STATUS gives another. None for anything else, which may be a bug."""
+    names = [c.__name__ for c in type(exc).__mro__]
+    if not (isinstance(exc, ValueError) or any(n in PLAIN_ERRORS or n in ERROR_STATUS for n in names)):
+        return None
+    return next((ERROR_STATUS[n] for n in names if n in ERROR_STATUS), 400)
+
+
+async def on_plain_error(request: Request, exc: Exception):
+    # A request the person can fix (a field of the wrong type, a refused book, no such variant...) is answered here,
+    # inside CORSMiddleware: the answer carries Access-Control-Allow-Origin, so the app's own pages (file://, a page
+    # on 127.0.0.1) can read the message, and nothing is logged. Starlette hands an Exception handler (on_error
+    # below) to the outermost middleware, outside CORS, which also logs the error as a crash after answering.
+    # Anything else is passed on to on_error.
+    status = _plain_status(exc)
+    if status is None:
+        raise exc
+    return JSONResponse({"error": str(exc)}, status_code=status)
+
+
+for _cls in (ValueError, RuntimeError, LookupError, PermissionError):     # every base of the plain errors
+    app.add_exception_handler(_cls, on_plain_error)
+
+
 @app.exception_handler(Exception)
 async def on_error(request: Request, exc: Exception):
-    # A request the person can fix (a field of the wrong type, a refused book, no such variant...) is a 400 with its
-    # message; only anything else, which may be a bug, gets its traceback in the engine's log.
-    names = [c.__name__ for c in type(exc).__mro__]
-    if not isinstance(exc, ValueError) and not any(n in PLAIN_ERRORS for n in names):
+    # Anything on_plain_error passed on, which may be a bug: a 400 with its message (or ERROR_STATUS's status), and
+    # its traceback in the engine's log.
+    status = _plain_status(exc)
+    if status is None:
         traceback.print_exc()
-    status = next((ERROR_STATUS[n] for n in names if n in ERROR_STATUS), 400)
-    return JSONResponse({"error": str(exc)}, status_code=status)
+    return JSONResponse({"error": str(exc)}, status_code=status or 400)
 
 
 def ok(x):
@@ -244,7 +269,8 @@ def strands_settings():
 
 @app.post("/strands/settings")
 async def strands_settings_set(req: Request):
-    return SJ.reader_settings(E, await req.json())
+    # a private route (it sets the reader books send pages to): its body only as JSON, like every other one
+    return SJ.reader_settings(E, await _body(req))
 
 
 @app.post("/strands/captures/import")
@@ -359,8 +385,11 @@ async def on_refused(request: Request, exc: Refused):
 # recipes, adapter evaluations and cloud training, including the route that saves cloud credentials. A request whose
 # Host header names a domain (anything with a dot that isn't an IP address, localhost or a host in
 # $PERISCOPE_ALLOWED_ORIGINS) is refused too: that is a page that pointed its own domain at 127.0.0.1 (DNS
-# rebinding), whose requests carry no Origin header (see host_allowed).
-PRIVATE_PREFIXES = ("/packs", "/teacher", "/fingerprint", "/engram", "/v1", "/variants", "/godot", "/lora")
+# rebinding), whose requests carry no Origin header (see host_allowed). /helpers and /reader are the Workshop's
+# helper picker (Periscope's teacher and reader, their keys, and listing a server's models with a saved key);
+# /strands/settings writes the same reader setting.
+PRIVATE_PREFIXES = ("/packs", "/teacher", "/fingerprint", "/engram", "/v1", "/variants", "/godot", "/lora",
+                    "/helpers", "/reader", "/strands/settings")
 
 
 def _is_private(path: str) -> bool:
@@ -510,7 +539,7 @@ def _flag(b: dict, key: str, default: bool) -> bool:
         return bool(v)
     if isinstance(v, str) and v.strip().lower() in ("true", "yes", "on", "1", "false", "no", "off", "0"):
         return v.strip().lower() in ("true", "yes", "on", "1")
-    raise ValueError(f'"{key}" must be true or false (got {v!r})')
+    raise ValueError(f'"{key}" must be true or false')      # the value isn't quoted: it may be a key pasted there
 
 
 def _teacher_for(pack, b: dict):
@@ -846,6 +875,97 @@ async def teacher_set(req: Request):
     return PJ.teacher_settings(E, await _body(req))
 
 
+# ---------------------------------------------------------------------------------------------- helpers
+# The Workshop's helper picker: the helper (Periscope's teacher: proposes facts, writes tests, explains plans,
+# judges), the reader (the vision model that reads PDF pages and photos of pages) and a pack's own pack.json
+# "teacher" and "reader". API keys are only ever shown masked; a key typed to list a server's models is used for that
+# one request and never stored or sent back.
+
+
+def _text_fields(b: dict, keys) -> dict:
+    """The fields of `b` named in `keys` that are present, each text or null (ValueError naming the field, never
+    echoing its value: it may be a key)."""
+    out = {}
+    for k in keys:
+        if k in b:
+            if b[k] is not None and not isinstance(b[k], str):
+                raise ValueError(f'"{k}" must be text')
+            out[k] = b[k]
+    return out
+
+
+@app.get("/helpers")
+def helpers_get(pack: str | None = None):
+    """Every helper at once, with where each runs (no network calls): {"vision_url", "teacher": {"base_url",
+    "model", "api_key" (masked), "api_key_env", "is_vision", "saved", "default_url", "privacy"}, "reader": {"saved",
+    "base_url", "model", "api_key" (masked), "api_key_env", "default_url", "privacy"}, "pack": null | {"slug",
+    "name", "personal_copy", "teacher", "reader", "book_readers"}}. ?pack=<slug> adds that pack's own helpers (404 for
+    no such pack). privacy: {"where": "this computer" | "your network" | "vision" | "hosted", "local", "host",
+    "warning", "via"} (jobs.helper_privacy, jobs.helpers_overview)."""
+    p = _pack(pack) if pack else None
+    return PJ.helpers_overview(E._settings(), p)
+
+
+@app.post("/helpers/models")
+async def helpers_models(req: Request):
+    """{"base_url" (required, http/https), "api_key_env"?, "api_key"? (typed: used for this one request, never stored
+    or sent back), "for"?: "teacher" | "reader"} -> {"base_url", "reachable", "error", "models": [ids] | null,
+    "routes": [{"id", "name", "main", "private"}] | null (Vision's routes)}. Lists the models a server offers without
+    saving anything. With no key given, "for" naming a saved helper on the same server uses that helper's saved key
+    or key variable, never on another server; with "for", that helper's own key variable sent along with another
+    server isn't used either (a form still holding it). A URL with user:password@, ?query or #fragment is a 400, and
+    no error quotes what was sent (jobs.list_models, jobs.check_base_url)."""
+    b = await _body(req)
+    f = _text_fields(b, ("base_url", "api_key", "api_key_env", "for"))
+    settings = E._settings()
+    return await run_in_threadpool(PJ.list_models, f.get("base_url"), f.get("api_key"), f.get("api_key_env"),
+                                   (f.get("for") or "").strip() or None, settings)
+
+
+@app.post("/reader")
+async def reader_set(req: Request):
+    """{"base_url", "model", "api_key"?, "api_key_env"?} or {"clear": true} -> Periscope's reader, as GET /helpers
+    shows it. Saved in settings.json "reader", the same setting the Strands screen uses, by POST /teacher's rules: the
+    URL must be http(s), the key is shown masked, a masked key sent back keeps the stored one, and another server
+    forgets the stored key and key variable unless new ones are sent (the one saved, sent again, isn't new). While
+    none is saved, a key or key variable alone is a 400. {"clear": true} removes it: books read pages with the helper
+    again, and the Strands screen shows its default (jobs.reader_settings)."""
+    b = await _body(req)
+    if _flag(b, "clear", False):
+        return PJ.reader_settings(E, clear=True)
+    fields = _text_fields(b, ("base_url", "model", "api_key", "api_key_env"))
+    if not fields:
+        raise ValueError('Send the reader as "base_url" and "model" (and "api_key_env", the name of an environment '
+                         'variable holding its key, if it needs one), or "clear": true to stop using one.')
+    return PJ.reader_settings(E, fields)
+
+
+@app.post("/packs/{key}/helpers")
+async def pack_helpers_set(key: str, req: Request):
+    """{"teacher": {"base_url", "model", "api_key_env"} | null, "reader": {...} | null} (a field left out is unchanged;
+    null removes it) -> the pack's helpers, as GET /helpers?pack= shows them. Writes pack.json's own "teacher" /
+    "reader" with only base_url, model and api_key_env, as a pack.json change (version + 1, a history line). An
+    "api_key" is refused with 400: pack.json goes with the pack when it is exported or backed up. So are a base_url
+    with user:password@, ?query or #fragment, and an api_key_env saved for another server (Periscope's helper or
+    reader, or this pack's own: jobs.set_pack_helpers). 404 for no such pack; 403 while a job is working on the pack
+    (its own later write of pack.json would undo the change). pack.json is read again once the pack's lock is held,
+    so what a job that just finished wrote is kept."""
+    b = await _body(req)
+    pack = _pack(key)
+    lock = PJ._pack_lock(pack)
+    if not lock.acquire(blocking=False):
+        raise Refused(f"A job is working on {pack.name!r} right now, so its helpers weren't changed. Try again when "
+                      f"the job has finished.")
+    try:
+        with _NotFoundAs404():
+            PJ._reload(pack)        # what a job that finished just now wrote, so this change doesn't undo it
+        settings = E._settings()
+        PJ.set_pack_helpers(pack, b, by=str(b.get("by") or "user"), settings=settings)
+    finally:
+        lock.release()
+    return PJ.pack_helpers(pack, settings)
+
+
 @app.get("/fingerprint")
 def fingerprint_get(path: str, against: str | None = None, full: bool = False, refresh: bool = False):
     try:
@@ -914,7 +1034,7 @@ def _text(b: dict, key: str, missing: str | None = None) -> str | None:
             raise ValueError(missing)
         return None
     if not isinstance(v, str):
-        raise ValueError(f'"{key}" must be text (got {type(v).__name__}: {v!r})')
+        raise ValueError(f'"{key}" must be text (got {type(v).__name__})')     # not the value: it may hold a key
     return v.strip()
 
 
@@ -1011,9 +1131,12 @@ async def pack_import_book(key: str, req: Request):
     "max_sections", "max_facts": 20, "use_vision": true, "verify": true}. A DRM-protected book is refused, and so is
     a reader or teacher outside the person's machines unless "allow_hosted" (only the person can agree to that); the
     job's error then says why ("Refusing to send book pages to the reader at <host>: ..."). With no reader or
-    teacher named, the first local one of the pack's reader, the pack's teacher and Periscope's teacher is used
-    (jobs.default_book_reader). "use_teacher": false proposes no facts and hands pages only to "reader" or the
-    pack's own reader, never to Periscope's teacher (photos of pages with no reader are then refused)."""
+    teacher named, the first local one of the pack's reader, Periscope's reader (only if one was saved: POST
+    /reader), the pack's teacher and Periscope's teacher reads the pages (jobs.default_book_reader). A teacher picked
+    so also proposes the facts; for a reader picked so, the first local teacher does (the pack's, then Periscope's;
+    jobs.default_book_teacher), and the reader only when neither may have the book's text. A "reader" named alone
+    proposes them too. "use_teacher": false proposes no facts and hands pages only to "reader", the pack's own reader
+    or Periscope's saved reader, never to Periscope's teacher (photos of pages with no reader are then refused)."""
     b = await _body(req)
     pack = _pack(key)
     paths = b.get("paths") if b.get("paths") is not None else ([b["path"]] if b.get("path") else [])
@@ -1064,6 +1187,8 @@ async def pack_delete(key: str, req: Request):
     if not lock.acquire(blocking=False):
         raise Refused(f"A job is working on {pack.name!r}, so it wasn't deleted.")
     try:
+        with _NotFoundAs404():
+            PJ._reload(pack)        # judged on what is there now: a job that finished just now may have added to it
         return PJ.delete_pack_if_empty(_pack_store(), pack)
     except PermissionError as e:
         raise Refused(str(e)) from None
@@ -1791,7 +1916,7 @@ async def lora_eval_route(req: Request):
     b = await _body(req)
     d: dict = {"url": _text(b, "url", 'Name the base model\'s endpoint: "url": "http://127.0.0.1:8080/v1"')}
     if not d["url"].startswith(("http://", "https://")):
-        raise ValueError(f'"url" must start with http:// or https:// (got {d["url"]!r})')
+        raise ValueError('"url" must start with http:// or https://')      # not quoted back: it may be a pasted key
     for k in _EVAL_TEXT:
         if _text(b, k) is not None:
             d[k] = _text(b, k)
@@ -1799,7 +1924,7 @@ async def lora_eval_route(req: Request):
         d["adapter_url"] = _text(b, "adapter_url")
     for k in ("adapter_url", "lora_url"):
         if d.get(k) and not d[k].startswith(("http://", "https://")):
-            raise ValueError(f'"{k}" must start with http:// or https:// (got {d[k]!r})')
+            raise ValueError(f'"{k}" must start with http:// or https://')
     for k in ("kind", "adapter_kind"):
         if d.get(k) and d[k] not in EV.KINDS:
             raise ValueError(f'"{k}" must be one of {", ".join(EV.KINDS)} (got {d[k]!r})')

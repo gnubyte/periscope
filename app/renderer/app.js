@@ -1142,7 +1142,7 @@ const strands = {
       </div></div>
       <div class="panel"><div class="panel-h"><span>2 · Documents (PDFs)</span><span class="r">${docs.length} set${docs.length === 1 ? '' : 's'}</span></div><div class="pb">
         ${docs.map((d) => `<label class="tgt ${pick.sources.has(d.id) ? 'on' : ''}" style="cursor:pointer"><input type="checkbox" data-src="${esc(d.id)}" ${pick.sources.has(d.id) ? 'checked' : ''} style="margin-right:8px"><div style="flex:1"><b>${esc(d.name)}</b><span>${d.pages} pages (${d.vision} read with vision) · ${d.qa} questions · ${ago(d.created)}</span></div><button class="btn sm" data-del-src="${esc(d.id)}">✕</button></label>`).join('')}
-        <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap"><button class="btn primary" id="addPdfs">Add PDFs…</button><span class="muted">Each page is read by <b>${esc(rd.model || 'no model')}</b> (vision), which also writes questions from it.</span></div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap"><button class="btn primary" id="addPdfs">Add PDFs…</button><span class="muted">${rd.saved === false ? 'No reader is set, so only the text in each PDF is used (scanned pages come out empty). Set a reader below, or in the Workshop’s Helpers.' : `Each page is read by <b>${esc(rd.model || 'no model')}</b> (vision), which also writes questions from it.`}</span></div>
         <details style="margin-top:10px"><summary class="muted" style="cursor:pointer">Reader model (any OpenAI-compatible server: Ollama, LM Studio, Spark Swapper…)</summary>
           <div style="display:grid;grid-template-columns:auto 1fr;gap:6px 8px;margin-top:8px;align-items:center">
             <span class="muted">Server</span><input class="inp" id="rdUrl" value="${esc(rd.base_url || '')}" placeholder="http://127.0.0.1:11434/v1">
@@ -1217,10 +1217,10 @@ const strands = {
 /* =================================================================== WORKSHOP (build your own variant from a model file) */
 // The front door for making a private variant: a model file on disk + knowledge packs -> a plan -> a build, kept as a
 // recipe that can be rebuilt on a newer model file. Works with no model open: it only talks to the engine's /packs,
-// /variants, /godot and /teacher routes. Typed values live in S.ws so a re-render (job progress, a reply arriving)
-// never loses them; parts of the screen are re-rendered on their own (wsPart) so focus and scroll stay put.
+// /variants, /godot, /teacher and /helpers routes. Typed values live in S.ws so a re-render (job progress, a reply
+// arriving) never loses them; parts of the screen are re-rendered on their own (wsPart) so focus and scroll stay put.
 const WS_SRC = { packs: '/packs', models: '/models', variants: '/variants', godot: '/godot', teacher: '/teacher', tasks: '/godot/tasks' };
-const WS_PARTS = ['model', 'packs', 'plan', 'lora', 'build', 'variants', 'bench'];
+const WS_PARTS = ['helpers', 'model', 'packs', 'plan', 'lora', 'build', 'variants', 'bench'];
 function wsLoadJSON(k, dflt) { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? dflt : v; } catch (_) { return dflt; } }
 // What localStorage holds may come from another version of the app, or be damaged: anything of the wrong shape is
 // ignored rather than allowed to stop the whole window from starting.
@@ -1229,6 +1229,13 @@ function wsInit() {
   return {
     loaded: false, loading: false, errs: {}, running: {}, picking: false,
     packs: null, roots: [], meta: {}, models: null, variants: null, godot: null, teacher: null, tasks: null,
+    // the helper models (GET /helpers): Periscope's helper and reader, each pack's own (hpack: GET /helpers?pack=
+    // per pack), and the Helpers panel (open: the two cards shown; form: the one being changed; pack: the pack
+    // "Only for this pack" saves to; busy: a save or clear on its way, so a second click sends nothing; routes: the
+    // last Vision listing's routes, with which ones Vision calls private). hpErr: why /helpers couldn't be read
+    // (hpOld: because the engine is older and has no such route; else a passing failure, and the last good answer
+    // stays on screen).
+    helpers: null, hpack: {}, hpErr: null, hpOld: false, hp: { open: false, form: null, pack: '', busy: '', routes: null },
     model: model && typeof model === 'object' && typeof model.path === 'string' && model.path
       ? { path: model.path, name: typeof model.name === 'string' && model.name ? model.name : model.path.split(/[\\/]/).pop() } : null,
     pathIn: '',
@@ -1283,10 +1290,11 @@ async function wsApi(path, body) {
   let j = null;
   try { j = await r.json(); } catch (_) { /* not JSON: handled below */ }
   const route = path.split('?')[0];
-  if (r.status === 404 && !(j && j.error)) throw new Error(`This Periscope engine doesn’t offer ${route} yet. Update the engine, then try again.`);
+  // e.missing: the engine has no such route (an older engine); e.status: the HTTP status of any other failure
+  if (r.status === 404 && !(j && j.error)) throw Object.assign(new Error(`This Periscope engine doesn’t offer ${route} yet. Update the engine, then try again.`), { missing: true, status: 404 });
   if (!r.ok || (j && j.error)) {
     const d = j && (j.error || j.detail);
-    throw new Error(typeof d === 'string' ? d : d ? JSON.stringify(d).slice(0, 300) : `${route}: ${r.status} ${r.statusText}`);
+    throw Object.assign(new Error(typeof d === 'string' ? d : d ? JSON.stringify(d).slice(0, 300) : `${route}: ${r.status} ${r.statusText}`), { status: r.status });
   }
   if (j === null) throw new Error(`${route} sent an answer Periscope can’t read.`);
   return j;
@@ -1444,13 +1452,26 @@ function wsLocalUrl(url) {
   return wsIPLocal(ip);
 }
 const wsIsLocalUrl = (url) => wsLocalUrl(url).local;
+// books._shown_url: a URL as it may be written down (evaluate.public_url: without user:password@, ?query or
+// #fragment, since a key can hide there); one that doesn't parse is "(an address that doesn't parse)".
+function wsShownUrl(url) {
+  const raw = String(url ?? '');
+  if (!raw) return '';
+  if (wsUrlSplit(raw).error) return '(an address that doesn\'t parse)';
+  let u = raw.replace(/^[\x00-\x20]+/, '').replace(/[\t\r\n]/g, ''), scheme = '', netloc = null;
+  const i = u.indexOf(':');
+  if (i > 0 && /^[A-Za-z][A-Za-z0-9+.-]*$/.test(u.slice(0, i))) { scheme = u.slice(0, i).toLowerCase(); u = u.slice(i + 1); }
+  if (u.slice(0, 2) === '//') { let end = u.length; for (const c of '/?#') { const k = u.indexOf(c, 2); if (k >= 0 && k < end) end = k; } netloc = u.slice(2, end); u = u.slice(end); }
+  const path = u.split('#')[0].split('?')[0];
+  return `${scheme ? scheme + ':' : ''}${netloc != null ? '//' + netloc.slice(netloc.lastIndexOf('@') + 1) : ''}${path}`;
+}
 // reader_privacy: {local, warning, host, url, model} like the engine's, plus vision (Vision's API server port) and
 // here (this computer rather than another machine on your network), used only for wording.
 function wsReaderPrivacy(rd) {
   if (!rd) return { local: true, warning: null, host: null, url: null, model: null, vision: false, here: true };
-  const url = String(rd.base_url || ''), model = String(rd.model || ''), sp = wsUrlSplit(url);
+  const raw = String(rd.base_url || ''), url = wsShownUrl(raw), model = String(rd.model || ''), sp = wsUrlSplit(raw);
   const bad = sp.error || Number.isNaN(sp.port), host = bad ? url : sp.hostname || url, port = bad ? null : sp.port;
-  const where = wsLocalUrl(url);
+  const where = wsLocalUrl(raw);
   const out = { local: true, warning: null, host, url, model, vision: false, here: where.here };
   if (!where.local) {
     out.local = false;
@@ -1507,14 +1528,21 @@ function wsStore(k, r) {
 }
 // GET /packs/{key} for each pack: its pack.json (licence, personal copies, its own reader and teacher), which the
 // list's summaries don't carry. A pack whose details can't be read is shown as such, not guessed.
+// Also GET /helpers?pack= for each pack (no network calls, so quick): its own helper and reader, and the order its
+// book pages would be offered to readers. An engine without /helpers leaves hpack empty: the screen then works the
+// order out from pack.json and /teacher as before. A passing failure (not a missing route, not a pack that's gone)
+// keeps the pack's last good answer.
 async function wsFetchMeta() {
-  const W = S.ws, ps = W.packs || [], meta = {};
+  const W = S.ws, ps = W.packs || [], meta = {}, hpack = {};
   await Promise.all(ps.map(async (p) => {
     const k = wsKey(p);
+    const hp = wsApi(`/helpers?pack=${wsEnc(k)}`).then((r) => { if (r && r.pack && typeof r.pack === 'object') hpack[k] = r.pack; },
+      (e) => { if (!e.missing && e.status !== 404 && W.hpack[k]) hpack[k] = W.hpack[k]; });
     try { const d = await wsApi(`/packs/${wsEnc(k)}`); meta[k] = d && typeof d.meta === 'object' && d.meta ? d.meta : {}; }
     catch (e) { meta[k] = { _error: e.message }; }
+    await hp;
   }));
-  W.meta = meta;
+  W.meta = meta; W.hpack = hpack;
 }
 async function wsFetch(k) {
   try { wsStore(k, await wsApi(WS_SRC[k])); delete S.ws.errs[k]; }
@@ -1526,7 +1554,7 @@ async function wsLoad() {
   const W = S.ws; if (W.loading) return;
   W.loading = true; W.lora._loaded = false;
   wsFetchExtra('reports').then(() => wsPart('bench'));
-  await Promise.all(Object.keys(WS_SRC).map(wsFetch));
+  await Promise.all([...Object.keys(WS_SRC).map(wsFetch), wsHelpersFetch()]);
   W.loading = false; W.loaded = true; W._open = S.struct ? S.struct.name : null;
   if (W.packs) { for (const k of [...W.picked]) if (!W.packs.some((p) => wsKey(p) === k)) W.picked.delete(k); wsSavePick(); }
   const bad = Object.keys(W.errs);
@@ -1540,6 +1568,7 @@ function wsPart(name) {
   const a = document.activeElement, id = a && el.contains(a) ? a.id : '';
   const sel = id && typeof a.selectionStart === 'number' ? [a.selectionStart, a.selectionEnd] : null;
   el.innerHTML = WS_HTML[name]();
+  if (name === 'helpers') wsHpRestore();
   if (id) { const b = document.getElementById(id); if (b) { b.focus(); if (sel && b.setSelectionRange) { try { b.setSelectionRange(sel[0], sel[1]); } catch (_) { /* not a text field */ } } } }
 }
 function wsRefresh() { if (S.view !== 'workshop') return; WS_PARTS.forEach(wsPart); const b = $('#jobBanner'); if (b) b.innerHTML = jobHtml(); }
@@ -1673,6 +1702,341 @@ function wsResultHtml(r) {
     ${lists.map(([k, v]) => wsListHtml(lab(k), v)).join('')}`;
 }
 
+/* ---- the helper models: Periscope's helper ("teacher") and the reader of pages */
+// The HELPER writes test questions, explains plans, judges answers Godot can't, and proposes facts from PDFs and books
+// (for books, when it runs on your machines: jobs.default_book_teacher); the READER reads book pages (EPUB, PDF, photos
+// of pages: jobs.default_book_reader) and proposes their facts only when no local helper may, and it is the Strands
+// screen's PDF reader
+// (settings.json "reader"). Neither is the model being edited (step 1). GET /helpers says which each is and where it
+// runs (P: {where, local, host, warning, via}); POST /teacher, /reader and /packs/{key}/helpers change them; POST
+// /helpers/models lists a server's models and saves nothing.
+// An API key typed in the form lives in wsHpTyped only while the form is open: never in S.ws, never written into the
+// page's HTML (the field's value is set from script after a redraw), sent with Save (or List models) and then
+// dropped. Only the masked copy the engine sends back is ever shown.
+let wsHpTyped = '';
+const wsHpRestore = () => { const k = document.getElementById('wsHpKey'); if (k && wsHpTyped) k.value = wsHpTyped; };
+const wsHpScrub = (s) => { let t = String(s ?? ''); if (wsHpTyped.trim()) t = t.split(wsHpTyped.trim()).join('••••'); return t; };
+const wsHpFocus = (id) => { if (S.view !== 'workshop') return; const el = document.getElementById(id); if (el && !el.disabled) el.focus(); };
+const wsSameUrl = (a, b) => String(a || '').replace(/\/+$/, '') === String(b || '').replace(/\/+$/, '');
+const wsVisionUrl = () => (S.ws.helpers && S.ws.helpers.vision_url) || (S.ws.teacher && S.ws.teacher.default_url) || 'http://127.0.0.1:8337/v1';
+// jobs.is_vision_url: Vision's local API server (this computer, port 8337); wsVisionPort: any host on Vision's port
+function wsIsVision(url) { if (wsSameUrl(url, wsVisionUrl())) return true; const sp = wsUrlSplit(url); return !sp.error && ['127.0.0.1', 'localhost', '::1'].includes(sp.hostname) && sp.port === WS_VISION_PORT; }
+const wsVisionPort = (url) => { const sp = wsUrlSplit(url); return !sp.error && sp.port === WS_VISION_PORT; };
+// Only a missing route means an older engine (the panel then says so, once, without an error). Any other failure
+// passes: the last good answer stays on screen, with a line saying it couldn't be read again and a Try again button.
+async function wsHelpersFetch() {
+  const W = S.ws;
+  try {
+    const r = await wsApi('/helpers');
+    if (!r || typeof r !== 'object' || !r.teacher || !r.reader) throw new Error('Periscope’s engine sent an answer about its helpers that this screen can’t read.');
+    W.helpers = r; W.hpErr = null; W.hpOld = false; W.book.consentFor = null; W.book.refused = null;   // the readers may have changed: ask again
+  } catch (e) {
+    W.hpErr = String(e.message).replace(/^\/helpers: (\d+)/, 'the engine answered HTTP $1');   // no route path on screen
+    W.hpOld = !!e.missing;
+    if (e.missing) W.helpers = null;
+  }
+}
+// The engine's P when it sent one, else the same answer from this screen's port of reader_privacy.
+function wsHpP(rd) {
+  if (rd && rd.privacy && typeof rd.privacy === 'object' && rd.privacy.where) return rd.privacy;
+  const pv = wsReaderPrivacy(rd || null);
+  return { where: !pv.local ? 'hosted' : pv.vision ? 'vision' : pv.here ? 'this computer' : 'your network', local: pv.local, host: pv.host, warning: pv.warning };
+}
+// What Vision's last listing (W.hp.routes) said of a route: {id, name, main, private}, or null. books.vision_route
+// matches the route's id or name; a model left empty is Vision's main model.
+function wsHpRoute(url, model) {
+  const rs = S.ws.hp.routes, m = String(model || '').trim().toLowerCase();
+  if (!url || !Array.isArray(rs) || !wsIsVision(url)) return null;
+  return rs.find((x) => (m && m !== 'default' ? String(x.id).toLowerCase() === m || String(x.name || '').toLowerCase() === m : x.main === true)) || null;
+}
+// P, with Vision's own word on a route: one its list calls hosted is shown as hosted, through Vision (the engine asks
+// Vision too, and won't send it book pages or questions without your OK).
+function wsHpPv(rd) {
+  const P = wsHpP(rd);
+  if (P.where !== 'vision') return P;
+  const r = wsHpRoute(rd && rd.base_url, rd && rd.model);
+  return r && r.private === false ? { ...P, where: 'hosted', local: false, via: 'vision', route: r } : P;
+}
+// A local gateway that forwards to a provider (Vision with a hosted route, a proxy on this computer) is "hosted,
+// through Vision", never "hosted at 127.0.0.1".
+const wsHpVia = (url) => (wsIsVision(url) || wsVisionPort(url) ? 'Vision' : wsHost(url));
+// P.via (the engine's): "vision" or "gateway" for a hosted model behind a server on your machines.
+const wsHpGate = (P, url) => (P.via === 'vision' ? 'Vision' : P.via === 'gateway' ? wsHost(url) : url && wsIsLocalUrl(url) ? wsHpVia(url) : '');
+function wsHpWhere(rd) {
+  const P = wsHpPv(rd), url = (rd && rd.base_url) || '', gate = wsHpGate(P, url);
+  if (P.where === 'this computer') return 'on this computer';
+  if (P.where === 'your network') return 'on your own network';
+  if (P.where === 'vision') return 'a Vision route';
+  return gate ? `hosted, through ${gate}` : `hosted at ${P.host || wsHost(url)}`;
+}
+// The pack line's shorter word: that line already says "at <host>" or "through Vision".
+function wsHpWhereShort(rd) {
+  const w = wsHpPv(rd).where;
+  return w === 'this computer' ? 'on this computer' : w === 'your network' ? 'on your own network' : w === 'vision' ? 'a Vision route' : 'hosted';
+}
+// "Runs on this computer" names the server, without claiming nothing leaves it: a server on this computer may itself
+// pass requests on (the engine calls a gateway with a hosted model's name hosted, but can't know every name).
+function wsHpPrivHtml(rd) {
+  const P = wsHpPv(rd), url = (rd && rd.base_url) || '';
+  if (P.where === 'this computer') return `<div class="ws-priv">Runs on this computer (<span class="mono">${esc(wsHost(url))}</span>).</div>`;
+  if (P.where === 'your network') return `<div class="ws-priv">Runs on your own network (<span class="mono">${esc(wsHost(url))}</span>).</div>`;
+  if (P.where === 'vision') return '<div class="ws-priv vision">A Vision route: book pages go there only if Vision says the route is private.</div>';
+  const gate = wsHpGate(P, url), name = (rd && rd.model) || (P.route ? P.route.id : '');
+  const who = gate ? `A hosted model${name ? ` (${esc(name)})` : ''} through ${esc(gate)}${P.route ? ' (Vision lists it as hosted)' : ''}` : `Hosted at ${esc(P.host || wsHost(url))}`;
+  return `<div class="ws-priv hosted">${who}: packs made from your books won’t send it pages or questions unless you allow it.</div>`;
+}
+const wsHpName = (rd) => (rd && rd.model ? rd.model : rd && rd.base_url && !wsIsVision(rd.base_url) ? 'the server’s default model' : 'Vision’s main model');
+function wsHpSumHtml(role) {
+  const H = S.ws.helpers, rd = role === 'teacher' ? H.teacher : H.reader;
+  if (role === 'reader' && !rd.saved) return '<b>uses the helper</b>';
+  return `<b class="${rd.model ? 'mono' : ''}">${esc(wsHpName(rd))}</b> · <span class="ws-hp-where">${esc(wsHpWhere(rd))}</span>`;
+}
+// The packs the panel speaks for: the pack a book is being added to, then the ticked ones.
+function wsHpPacks() {
+  const W = S.ws, out = (W.packs || []).map(wsKey).filter((k) => W.picked.has(k));
+  if (W.form === 'book') { const b = wsBookTarget(); if (b !== '__new') return [b, ...out.filter((k) => k !== b)]; }
+  return out;
+}
+function wsHpPack() { const ps = wsHpPacks(), sel = S.ws.hp.pack; return ps.includes(sel) ? sel : ps[0] || ''; }
+// What a pack names itself in pack.json: from GET /helpers?pack=, else from its meta.
+function wsHpOwn(k) {
+  const hp = S.ws.hpack[k], m = S.ws.meta[k] || {}, src = hp || m;
+  const pick = (x) => (x && typeof x === 'object' && (x.base_url || x.model) ? x : null);
+  return { teacher: pick(src.teacher), reader: pick(src.reader) };
+}
+// A pack's teacher may name only a model (on Periscope's helper's server): "effective" is what it resolves to.
+const wsHpShown = (x) => (x && x.effective && typeof x.effective === 'object' && x.effective.base_url ? { ...x, base_url: x.effective.base_url, model: x.effective.model || '' } : x);
+function wsHpPackLines() {
+  const busy = S.ws.hp.busy;
+  return wsHpPacks().map((k) => {
+    const o = wsHpOwn(k);
+    return ['teacher', 'reader'].filter((r) => o[r]).map((r) => {
+      const x = wsHpShown(o[r]), P = x.base_url ? wsHpPv(x) : null;
+      const at = !x.base_url ? (r === 'teacher' ? 'on your helper’s server' : 'with no server address, so books skip it') : wsIsVision(x.base_url) ? 'through Vision' : `at ${esc(wsHost(x.base_url))}`;
+      const where = P ? ` · <span class="ws-hp-where${P.local ? '' : ' hosted'}">${esc(wsHpWhereShort(x))}</span>` : '';
+      return `<div class="ws-hp-pack"><span>This pack (${esc(wsPackName(k))}) uses its own ${r === 'teacher' ? 'helper' : 'reader'}: <b class="${x.model ? 'mono' : ''}">${esc(wsHpName(x))}</b> ${at}${where}</span>
+        <button class="btn sm" data-ws="hpPackClear" data-pack="${esc(k)}" data-for="${r}" ${busy ? 'disabled' : ''}>${busy === `clear:${k}:${r}` ? '<span class="spin"></span> ' : ''}Use Periscope’s for this pack</button></div>`;
+    }).join('');
+  }).join('');
+}
+// The URL the form points at, its saved counterpart, and the listing for that URL. F.lists keeps one listing per URL
+// asked and F.asking the URLs a listing is on its way for, so a slow answer is shown for its own URL only.
+const wsHpFormUrl = (F) => (F.src === 'vision' ? wsVisionUrl() : F.url.trim());
+const wsHpUrlKey = (u) => String(u || '').trim().replace(/\/+$/, '');
+function wsHpSaved(role) { const H = S.ws.helpers; return !H ? null : role === 'teacher' ? H.teacher : H.reader.saved ? H.reader : null; }
+const wsHpList = (F) => F.lists[wsHpUrlKey(wsHpFormUrl(F))] || null;
+const wsHpListing = (F) => !!F.asking[wsHpUrlKey(wsHpFormUrl(F))];
+// POST /helpers/models. Like wsApi, except that its answer carries "error" (why the server didn't list its models)
+// in a successful reply: {base_url, reachable, error, models}.
+async function wsHpAsk(body) {
+  let r, j = null;
+  try { r = await fetch(API + '/helpers/models', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); }
+  catch (_) { throw new Error('Periscope’s engine isn’t answering. Is it still running?'); }
+  try { j = await r.json(); } catch (_) { /* not JSON: handled below */ }
+  if (r.ok && j && typeof j === 'object' && 'reachable' in j) return j;
+  if (r.status === 404 && !(j && j.error)) throw new Error('This Periscope engine can’t list a server’s models yet. Update the engine, then try again.');
+  const d = j && (j.error || j.detail);
+  throw new Error(typeof d === 'string' ? d : `Periscope’s engine couldn’t list the models (HTTP ${r.status} ${r.statusText}).`);
+}
+// The engine words "nothing answered" in full (jobs.list_models); a bare reason ("connection refused") is put in a
+// sentence here.
+function wsHpUnreachable(url, why) {
+  const w = String(why || '').trim();
+  if (/[.?!)]$/.test(w) && w.includes(' ')) return w;
+  if (wsIsVision(url)) return `Vision isn’t answering at ${wsHost(url)}: is it running with the Local API server on?${w ? ` (${w})` : ''}`;
+  return `Nothing answered at ${wsHost(url)}${w ? ` (${w})` : ''}. Is the server running, and is the URL right (it usually ends in /v1)?`;
+}
+function wsHpListHtml(F) {
+  const url = wsHpFormUrl(F), L = wsHpList(F);
+  if (wsHpListing(F)) return `<span class="dim"><span class="spin"></span> ${F.src === 'vision' ? 'Asking Vision for its routes…' : `Asking ${esc(wsHost(url))} for its models…`}</span>`;
+  if (!L) return '';
+  if (L.err) return `<div class="ws-err">${esc(L.err)}</div>`;
+  if (!L.reachable) return `<div class="ws-err">${esc(wsHpUnreachable(url, L.error))}</div>`;
+  if (L.error) return `<div class="ws-err">${esc(L.error)}</div>`;
+  const n = (L.models || []).length;
+  return `<span class="ws-hp-ok">${F.src === 'vision' ? `Vision answers: ${n} route${n === 1 ? '' : 's'}` : `${esc(wsHost(url))} answers: ${n} model${n === 1 ? '' : 's'}${n ? ' (suggested in the Model box)' : ''}`}</span>`;
+}
+// What the form would run once saved. A pack's own helper is layered over Periscope's (jobs.resolve_teacher): on the
+// same server, a model left empty is the model Periscope's helper names there. `clash` is set when the person chose
+// the server's default ("Vision's main model") for a pack but would get Periscope's helper's model instead: the form
+// says so and won't save it (pick the route by name).
+function wsHpTarget(F) {
+  const url = wsHpFormUrl(F), model = F.src === 'vision' ? F.route : F.model.trim(), pk = F.only ? wsHpPack() : '';
+  const base = S.ws.helpers && S.ws.helpers.teacher;
+  if (pk && F.role === 'teacher' && !model && base && base.model && wsSameUrl(base.base_url, url)) return { base_url: url, model: base.model, clash: base.model };
+  return { base_url: url, model };
+}
+function wsHpClashText(F, T) {
+  if (F.src !== 'vision') return `Periscope’s helper uses ${T.clash} on this server, so with no model named this pack would use ${T.clash} too. Name the model.`;
+  const main = wsHpRoute(T.base_url, '');
+  return `Periscope’s helper uses the Vision route ${T.clash}, so this pack would use ${T.clash} too, not Vision’s main model. Pick the route by name${main ? ` (Vision’s main model is ${main.id} now)` : ''}.`;
+}
+// Where what the form holds would run, before it is saved (this screen's port of reader_privacy, with what Vision's
+// list says of a route), or why it can't be saved as it is.
+function wsHpPreviewHtml(F) {
+  const T = wsHpTarget(F), pk = F.only ? wsHpPack() : '';
+  if (!T.base_url || !/^https?:\/\//i.test(T.base_url)) return '';
+  if (T.clash) return `<div class="ws-err">${esc(wsHpClashText(F, T))}</div>`;
+  const now = pk ? wsHpOwn(pk)[F.role] : wsHpSaved(F.role);   // the card above already says where the saved one runs
+  if (now && wsSameUrl(now.base_url, T.base_url) && String(now.model || '') === T.model) return '';
+  return `<div class="ws-hp-sub">If you save this, it runs:</div>
+    ${wsHpPrivHtml(T)}`;
+}
+// A pack's key variable that is the one saved for another server, with the pack's own helper of that role or with
+// Periscope's (jobs._carried_key_env: the engine refuses it, since that key is for that server): why, or ''.
+function wsHpCarried(F, pk, url, env) {
+  if (!pk || !env || !/^https?:\/\//i.test(url)) return '';
+  const what = F.role === 'teacher' ? 'helper' : 'reader', H = S.ws.helpers, own = wsHpOwn(pk)[F.role];
+  const peri = !H ? null : F.role === 'teacher' ? H.teacher : H.reader.saved ? H.reader : null;
+  for (const [whose, sv] of [[`this pack’s ${what}`, own], [`Periscope’s ${what}`, peri]]) {
+    if (sv && String(sv.api_key_env || '').trim() === env && sv.base_url && !wsSameUrl(sv.base_url, url)) {
+      return `The key variable ${env} is the one saved for ${whose} at ${wsHost(sv.base_url)}, so Periscope won’t send its key to this server. Name the variable that holds this server’s key, or leave it empty.`;
+    }
+  }
+  return '';
+}
+// What happens to a saved key. On the same server: it is kept (and may be forgotten). On another server, or a Vision
+// route: the engine forgets the key and the key variable saved for the old one (jobs._patched); a variable is kept
+// only when a different one comes with the save, since the same name is the form still holding what it was filled
+// with. The form says so before Save. For a pack: a key variable saved for another server, which the engine refuses.
+function wsHpKeyNoteHtml(F) {
+  const sv = wsHpSaved(F.role), url = wsHpFormUrl(F), env = F.src === 'other' ? F.keyEnv.trim() : '', pk = F.only ? wsHpPack() : '';
+  if (pk) { const c = wsHpCarried(F, pk, url, env); return c ? `<div class="ws-err">${esc(c)}</div>` : ''; }
+  if (!sv || !(sv.api_key || sv.api_key_env)) return '';
+  if (wsSameUrl(sv.base_url, url)) return F.src === 'other' && sv.api_key ? `<label class="muted"><input type="checkbox" id="wsHpForget" ${F.forget ? 'checked' : ''}> Forget the saved key <span class="mono">${esc(sv.api_key)}</span></label>` : '';
+  if (!/^https?:\/\//i.test(url)) return '';
+  const lose = !!sv.api_key_env && (!env || env === sv.api_key_env);
+  const what = [sv.api_key ? `the key <span class="mono">${esc(sv.api_key)}</span>` : '', lose ? `the key variable <span class="mono">${esc(sv.api_key_env)}</span>` : ''].filter(Boolean).join(' and ');
+  const again = lose && env ? ` To use ${esc(env)} with this server too, give it again after saving.` : '';
+  return what ? `<div class="ws-rules ws-hp-forgets">Saving this forgets ${what} saved for ${esc(wsHost(sv.base_url))}: a key is only ever sent to the server it was saved for.${again}</div>` : '';
+}
+// A key variable's name is checked when it is used (List, Save) or left (focusout), never while drawing, so
+// a redraw doesn't wipe a half-typed name. One that isn't a name is cleared at once, from the field and the state:
+// it may be a pasted key. Returns true when it was refused (F.keyEnvWhy says why). F.envHold: the next List or Save
+// stops to say so (a click on Save is what made the field lose focus), rather than going ahead without a variable.
+// Nothing is added to the page here: a line appearing above the buttons as the mouse goes down on Save would move
+// Save from under it. The field's placeholder says it was cleared; List or Save then explains, and the form shows why.
+function wsHpEnvRefused(F) {
+  const v = F.keyEnv.trim();
+  if (!wsBadKeyEnv(v)) return false;
+  F.envHold = true;
+  const nameLike = v.length <= 48 && /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(v) && !/^(sk|pk|rk|hf|gsk|xai|fw|tgp|nvapi|ak)[-_]/i.test(v);
+  F.keyEnvWhy = nameLike ? 'A variable’s name uses only letters, digits and _ (like MOONSHOT_API_KEY). What was typed there was cleared.'
+    : `${WS_KEY_ENV_WHY}. What was typed there was cleared, so it never shows on screen: ${F.only && wsHpPack() ? 'a pack can’t keep a key.' : 'a key goes in the Key box.'}`;
+  F.keyEnv = '';
+  const el = document.getElementById('wsHpKeyEnv'); if (el) { el.value = ''; el.placeholder = 'cleared: that wasn’t a variable’s name'; }
+  return true;
+}
+// The form's fields from a helper's settings (Periscope's, or a pack's own): a Vision route, or another server's URL,
+// model and key variable. The other source's fields are left as they were.
+function wsHpFill(F, cur) {
+  const vis = !!cur && wsIsVision(cur.base_url);
+  if (vis) Object.assign(F, { src: 'vision', route: cur.model || '' });
+  else Object.assign(F, { src: 'other', url: (cur && cur.base_url) || '', model: (cur && cur.model) || '', keyEnv: (cur && cur.api_key_env) || '' });
+  F.keyEnvWhy = ''; F.envHold = false; F.forget = false;
+}
+const wsHpStart = (role) => { const H = S.ws.helpers; return H ? (role === 'teacher' ? H.teacher : H.reader) : null; };
+// "Only for this pack" ticked, or another pack chosen while it is: the form shows that pack's own helper (or reader)
+// when it has one. Unticked, a form that showed a pack's goes back to Periscope's own.
+function wsHpScope(F) {
+  const pk = F.only ? wsHpPack() : '', own = pk ? wsHpOwn(pk)[F.role] : null;
+  if (own) { wsHpFill(F, own); F.from = `pack:${pk}`; }
+  else if (F.from) { wsHpFill(F, wsHpStart(F.role)); F.from = ''; }
+}
+function wsHpFormHtml() {
+  const W = S.ws, F = W.hp.form, role = F.role, name = role === 'teacher' ? 'helper' : 'reader';
+  const ps = wsHpPacks(), pk = wsHpPack();
+  if (F.only && !pk) { F.only = false; if (F.from) { wsHpFill(F, wsHpStart(role)); F.from = ''; } }   // no pack in focus any more
+  const sv = wsHpSaved(role), L = wsHpList(F), listing = wsHpListing(F), only = F.only, held = F.saving || !!W.hp.busy;
+  const models = L && Array.isArray(L.models) ? [...new Set(L.models.filter((x) => x && typeof x === 'string'))] : [];
+  // Vision's list says which route is its main model and which are private (on your hardware) or hosted
+  const rinfo = new Map((L && Array.isArray(L.routes) ? L.routes : []).filter((x) => x && typeof x.id === 'string').map((x) => [x.id, x]));
+  const main = [...rinfo.values()].find((x) => x.main === true);
+  const rlabel = (id) => { const x = rinfo.get(id); return `${id}${x && x.name && x.name !== id ? ` (${x.name})` : ''}${x && x.private === true ? ' · private' : x && x.private === false ? ' · hosted' : ''}`; };
+  const routes = models.filter((x) => x !== F.route);
+  const src = (v, label) => `<label for="wsHpSrc-${v}"><input type="radio" name="wsHpSrc" id="wsHpSrc-${v}" value="${v}" ${F.src === v ? 'checked' : ''}> ${label}</label>`;
+  const keyNote = `<div id="wsHpKeyNote">${wsHpKeyNoteHtml(F)}</div>`;
+  const body = F.src === 'vision'
+    ? `<div class="grid"><label class="muted" for="wsHpRoute">Route</label><select id="wsHpRoute"><option value="" ${F.route ? '' : 'selected'}>Vision’s main model${main ? ` (${esc(main.id)})` : ''}</option>${F.route ? `<option value="${esc(F.route)}" selected>${esc(rlabel(F.route))}</option>` : ''}${routes.map((x) => `<option value="${esc(x)}">${esc(rlabel(x))}</option>`).join('')}</select></div>
+      <div class="ws-rules">Vision’s Local API server (<span class="mono">${esc(wsHost(wsVisionUrl()))}</span>) lists every route you set up in Vision, cloud ones too. Turn it on in Vision ▸ Settings ▸ General ▸ Local API server.</div>
+      ${keyNote}`
+    : `<div class="grid">
+        <label class="muted" for="wsHpUrl">Server URL</label><input class="inp mono" id="wsHpUrl" value="${esc(F.url)}" placeholder="http://spark.local:8000/v1" spellcheck="false">
+        <label class="muted" for="wsHpModel">Model</label><span><input class="inp mono" id="wsHpModel" list="wsHpModels" value="${esc(F.model)}" placeholder="the model’s name on that server" spellcheck="false"><datalist id="wsHpModels">${models.map((x) => `<option value="${esc(x)}"></option>`).join('')}</datalist></span>
+        <label class="muted" for="wsHpKeyEnv">Key’s variable name</label><input class="inp mono" id="wsHpKeyEnv" value="${esc(F.keyEnv)}" placeholder="e.g. MOONSHOT_API_KEY" title="The name of an environment variable that holds the key, not the key itself" spellcheck="false" autocomplete="off">
+        ${only ? '' : `<label class="muted" for="wsHpKey">Key</label><input class="inp mono" id="wsHpKey" type="password" autocomplete="off" spellcheck="false" placeholder="${sv && sv.api_key && wsSameUrl(sv.base_url, F.url.trim()) ? `saved: ${esc(sv.api_key)} (type to replace it)` : 'optional'}">`}
+      </div>
+      <div id="wsHpEnvWhy">${F.keyEnvWhy ? `<div class="ws-err">${esc(F.keyEnvWhy)}</div>` : ''}</div>
+      <div class="ws-rules">${only ? 'Keys aren’t saved in a pack: its settings go with it when you export or back it up. Give the name of the environment variable that holds the key, or set the key in Periscope’s own helper (untick “Only for this pack”).'
+        : 'Safer: give the name of an environment variable that holds the key; Periscope then never stores the key itself. A key typed here is saved in Periscope’s settings on this computer, and is only ever sent to this server.'}</div>
+      ${keyNote}`;
+  const scope = !ps.length ? '' : `<div class="ws-row"><label class="muted" for="wsHpOnly"><input type="checkbox" id="wsHpOnly" ${only ? 'checked' : ''}> Only for this pack${ps.length === 1 ? ` (${esc(wsPackName(pk))})` : ''}</label>${ps.length > 1 ? `<select id="wsHpPackSel" aria-label="The pack">${ps.map((k) => `<option value="${esc(k)}" ${k === pk ? 'selected' : ''}>${esc(wsPackName(k))}</option>`).join('')}</select>` : ''}</div>`;
+  const clear = role === 'reader' && !only && sv ? `<button class="btn" data-ws="hpUseHelper">${W.hp.busy === 'useHelper' ? '<span class="spin"></span> ' : ''}Use the helper to read pages</button>` : '';
+  // while a save is on its way nothing in the form can change (a fieldset disables every field and button in it)
+  return `<div class="ws-hp-form" data-role="${role}"><h4>Change the ${name}</h4>
+    <fieldset class="ws-hp-fs" ${held ? 'disabled' : ''}>
+    <fieldset class="ws-row ws-hp-src"><legend class="muted">Source</legend>${src('vision', 'A Vision route')}${src('other', 'Another server')}</fieldset>
+    ${body}
+    <div class="ws-hp-listrow"><button class="btn sm" data-ws="hpList" ${listing ? 'disabled' : ''}>${F.src === 'vision' ? 'Ask Vision again' : 'Test and list models'}</button><div id="wsHpListOut" role="status">${wsHpListHtml(F)}</div></div>
+    ${scope}
+    <div id="wsHpPriv">${wsHpPreviewHtml(F)}</div>
+    <div class="ws-row"><button class="btn primary" data-ws="hpSave" id="wsHpSave">${F.saving ? '<span class="spin"></span> Saving…' : only ? `Save for ${esc(wsPackName(pk))}` : 'Save'}</button>${clear}<button class="btn" data-ws="hpCancel" id="wsHpCancel">Cancel</button></div>
+    </fieldset>
+  </div>`;
+}
+function wsHpCardHtml(role) {
+  const W = S.ws, H = W.helpers, F = W.hp.form, rd = role === 'teacher' ? H.teacher : H.reader, busy = W.hp.busy;
+  // once a reader is saved, books send it their pages (jobs.default_book_reader); their facts come from the first
+  // helper on your machines, and from the reader only when there is none (jobs.default_book_teacher)
+  const what = role === 'teacher'
+    ? PT('Proposes facts from PDFs and books (from books only when it runs on your machines), writes test questions, explains plans, and judges answers Godot can’t check.', 'teacher: fact proposals (PDFs; books when local), probes, plan explanations, judging')
+    : PT('Reads book pages (EPUB, PDF, photos of pages), so it must be a model that can see images. The helper proposes the book’s facts when it runs on your machines; otherwise the reader does. It is also the Strands screen’s PDF reader.', 'settings.json "reader": reads book pages (facts from a local teacher first: default_book_teacher); also the Strands PDF reader');
+  const priv = role === 'reader' && !rd.saved
+    ? '<div class="ws-rules">Not set: books use the helper to read pages and propose their facts, and the Strands screen reads only the text in a PDF (no page images, no questions) until you set one.</div>'
+    : wsHpPrivHtml(rd) + (role === 'reader' && rd.privacy && ['hosted', 'vision'].includes(rd.privacy.where)
+      ? '<div class="ws-rules">The Strands screen sends its PDF pages to this reader without asking first.</div>' : '');
+  const keyed = role === 'teacher' || rd.saved;   // only the engine's masked copy of a key is ever shown
+  const key = keyed && (rd.api_key || rd.api_key_env) ? `<div class="ws-rules">${rd.api_key ? `Key <span class="mono">${esc(rd.api_key)}</span>, saved in Periscope’s settings on this computer` : ''}${rd.api_key && rd.api_key_env ? '; ' : ''}${rd.api_key_env ? `${rd.api_key ? 'k' : 'K'}ey variable <span class="mono">${esc(rd.api_key_env)}</span>` : ''}. Sent only to ${esc(wsHost(rd.base_url))}.</div>` : '';
+  const btns = F && F.role === role ? wsHpFormHtml()
+    : `<div class="ws-row"><button class="btn sm" id="wsHpChange-${role}" data-ws="hpForm" data-for="${role}" ${busy ? 'disabled' : ''}>Change the ${role === 'teacher' ? 'helper' : 'reader'}</button>${role === 'reader' && rd.saved ? `<button class="btn sm" data-ws="hpUseHelper" ${busy ? 'disabled' : ''}>${busy === 'useHelper' ? '<span class="spin"></span> ' : ''}Use the helper to read pages</button>` : ''}</div>`;
+  return `<div class="ws-hp-card"><div class="ws-hp-h"><b>${role === 'teacher' ? PT('Helper', 'Teacher') : 'Reader'}</b> <span>${wsHpSumHtml(role)}</span></div>
+    <div class="ws-rules">${what}</div>${priv}${key}${btns}</div>`;
+}
+function wsHelpersHtml() {
+  const W = S.ws, H = W.helpers, hp = W.hp, retry = '<button class="btn sm" data-ws="hpRetry">Try again</button>';
+  if (!H) {
+    const t = W.teacher;
+    if (!W.hpErr) return '<div class="ws-hp-line dim"><span class="spin"></span> Reading which helper models Periscope uses…</div>';
+    const helper = `<span class="ws-hp-k">${PT('Helper', 'Teacher')}:</span> ${t ? `<b class="${t.model ? 'mono' : ''}">${esc(wsHpName(t))}</b> · ${esc(wsHpWhere(t))}` : '<span class="dim">unknown</span>'}`;
+    if (W.hpOld) return `<div class="ws-hp-line">${helper} <span class="dim">To change it here, update Periscope’s engine.</span></div>`;
+    return `<div class="ws-hp-line">${helper} <span class="ws-hp-bad">Couldn’t read the helpers: ${esc(W.hpErr)}</span> ${retry}</div>`;
+  }
+  return `<div class="ws-hp-line">
+      <span class="ws-hp-k">${PT('Helper', 'Teacher')}:</span> <span class="ws-hp-v" id="wsHpHelper">${wsHpSumHtml('teacher')}</span>
+      <span class="ws-hp-k">Reader:</span> <span class="ws-hp-v" id="wsHpReader">${wsHpSumHtml('reader')}</span>
+      <button class="btn sm" id="wsHpToggle" data-ws="hpToggle" ${hp.busy ? 'disabled' : ''}>${hp.open ? 'Done' : 'Change'}</button>
+    </div>
+    ${W.hpErr ? `<div class="ws-hp-stale"><span>Couldn’t read the helpers again (${esc(W.hpErr)}), so this is what they were last time.</span> ${retry}</div>` : ''}
+    ${wsHpPackLines()}
+    ${hp.open ? `<div class="ws-hp-cards">${wsHpCardHtml('teacher')}${wsHpCardHtml('reader')}</div>` : ''}`;
+}
+// After a change: read the helpers, the teacher (used by "Explain" and the writer default) and the packs (their own
+// helpers, and the order their book pages go to readers) again.
+async function wsHpReload(msg) {
+  await Promise.all([wsFetch('teacher'), wsHelpersFetch(), wsFetch('packs')]);
+  wsRefresh(); if (msg) toast(msg);
+}
+// What the engine says it saved: POST /teacher and /reader answer with the helper; POST /packs/{key}/helpers with the
+// pack, whose teacher's "effective" is what commands will run (a model left empty on Periscope's helper's server is
+// Periscope's model). Null when the answer doesn't say.
+function wsHpSavedAs(r, role, pk) {
+  const x = r && typeof r === 'object' ? (pk ? r[role] : r) : null;
+  if (!x || typeof x !== 'object') return null;
+  const e = pk && role === 'teacher' && x.effective && typeof x.effective === 'object' && x.effective.base_url ? x.effective : x;
+  return typeof e.base_url === 'string' && e.base_url ? { base_url: e.base_url, model: String(e.model || '') } : null;
+}
+const wsHpSaidWhere = (b) => (wsIsVision(b.base_url) ? `${b.model || 'Vision’s main model'} through Vision` : `${b.model || 'the default model'} at ${wsHost(b.base_url)}`);
+
 /* ---- 1. the model file */
 function wsModelInfo() { const W = S.ws; return W.model ? (W.models || []).find((m) => m.path === W.model.path) || null : null; }
 function wsTrainHtml() {
@@ -1718,11 +2082,25 @@ function wsLayer(base, layer) {
   if (L.base_url && String(L.base_url).replace(/\/+$/, '') !== String((base && base.base_url) || '').replace(/\/+$/, '')) return { ...L };
   return { ...(base || {}), ...L };
 }
-// The servers that may read the pages of a book added to pack `key` ('__new': a pack made for it): the pack's own
-// "reader", the teacher the engine resolves for that pack (Periscope's setting under the pack's "teacher"), and a
-// separate reader the engine's /teacher names. Each with reader_privacy; de-duplicated.
+// The engine's labels for the book readers (jobs._book_reader_candidates; "role" names them), in this screen's words.
+const WS_READER_ROLE = { pack_reader: 'this pack’s reader', reader: 'your reader', pack_teacher: 'this pack’s helper', teacher: 'your helper' };
+function wsReaderFrom(label, role) {
+  const l = String(label || '');
+  if (!S.plain) return l;
+  if (WS_READER_ROLE[role]) return WS_READER_ROLE[role];
+  if (/pack.s reader/i.test(l)) return 'this pack’s reader';
+  if (/pack.s (teacher|helper)/i.test(l)) return 'this pack’s helper';
+  if (/(periscope|your).s? reader/i.test(l) || /^your reader$/i.test(l)) return 'your reader';
+  if (/(periscope.s|your) (teacher|helper)/i.test(l)) return 'your helper';
+  return l;
+}
+// The servers that may read the pages of a book added to pack `key` ('__new': a pack made for it), in the order the
+// engine offers them (jobs.default_book_reader): the pack's own "reader", Periscope's reader (only when one was
+// saved), the pack's "teacher" (over Periscope's), Periscope's teacher. GET /helpers?pack= sends that list
+// (book_readers); for a new pack, or an engine without /helpers, the same order is worked out here from pack.json,
+// /helpers and /teacher. Each with reader_privacy; de-duplicated.
 function wsBookReaders(key) {
-  const W = S.ws, m = (key && key !== '__new' && W.meta[key]) || {}, t = W.teacher;
+  const W = S.ws, H = W.helpers, hp = key && key !== '__new' ? W.hpack[key] : null, m = (key && key !== '__new' && W.meta[key]) || {}, t = W.teacher;
   const out = [], seen = new Set();
   const add = (rd, from) => {
     if (!rd || !rd.base_url) return;
@@ -1730,22 +2108,31 @@ function wsBookReaders(key) {
     if (seen.has(sig)) return; seen.add(sig);
     out.push({ base_url: String(rd.base_url), model: String(rd.model || ''), from, sig, pv: wsReaderPrivacy(rd) });
   };
-  if (m.reader && typeof m.reader === 'object') add(m.reader, 'this pack’s reader');
-  if (t) add(wsLayer({ base_url: t.base_url, model: t.model }, m.teacher), m.teacher && (m.teacher.base_url || m.teacher.model) ? 'this pack’s teacher' : 'your teacher');
-  if (t && t.reader && t.reader.base_url) add(t.reader, 'your reader');
+  if (hp && Array.isArray(hp.book_readers)) { hp.book_readers.forEach((r) => r && typeof r === 'object' && add(r, wsReaderFrom(r.label, r.role))); return out; }
+  if (m.reader && typeof m.reader === 'object') add(m.reader, wsReaderFrom('the pack’s reader'));
+  if (H && H.reader && H.reader.saved) add(H.reader, wsReaderFrom('your reader'));
+  const base = (H && H.teacher) || t;
+  if (base) {
+    const own = m.teacher && (m.teacher.base_url || m.teacher.model);
+    if (own) add(wsLayer({ base_url: base.base_url, model: base.model }, m.teacher), wsReaderFrom('the pack’s teacher'));
+    add({ base_url: base.base_url, model: base.model }, wsReaderFrom('Periscope’s teacher'));
+  }
   return out;
 }
 // One answer for the note, the checkbox and the Import button: which hosted servers would get the pages, and the
-// signature a consent is tied to (target pack + those servers). A refusal from the engine for this same signature
-// adds the host it named.
+// signature a consent is tied to (target pack + those servers). Only the readers offered before the first local one
+// count: the engine hands the pages to the first one it may (a local one), or with your OK to the first of all, so
+// a hosted helper after a local reader never sees them. `reads`: the local reader that reads them. A refusal from
+// the engine for this same signature adds the host it named.
 function wsBookPrivacy(key) {
-  const W = S.ws, readers = wsBookReaders(key), hosted = readers.filter((r) => !r.pv.local);
+  const W = S.ws, readers = wsBookReaders(key), first = readers.findIndex((r) => r.pv.local);
+  const hosted = first < 0 ? readers : readers.slice(0, first), reads = first < 0 ? null : readers[first];
   const base = `${key}#${hosted.map((r) => r.sig).join(',')}`, R = W.book.refused;
   const refused = R && R.sig === base ? R : null;
   // who would get the pages, as the consent names them: the model too when a local gateway forwards to a provider
   const who = (r) => (r.model && wsIsLocalUrl(r.base_url) ? `${r.model} via ${wsHost(r.base_url)}` : r.pv.host || r.base_url);
   const hosts = [...new Set([...hosted.map(who), ...(refused && refused.host ? [refused.host] : [])])];
-  return { readers, hosted, refused, hosts, needs: hosted.length > 0 || !!refused, sig: base + (refused ? `+${refused.host || '?'}` : '') };
+  return { readers, hosted, reads, refused, hosts, needs: hosted.length > 0 || !!refused, sig: base + (refused ? `+${refused.host || '?'}` : '') };
 }
 // Books go into their own pack by default (an existing personal-copy pack, else a new one), so a shareable pack such as
 // the official docs never picks up the personal-copy licence by accident. The licence lives in pack.json (W.meta);
@@ -1765,18 +2152,21 @@ function wsTeachTarget() { const W = S.ws, ks = (W.packs || []).map(wsKey); retu
 function wsPrivacyHtml(key) {
   const W = S.ws, P_ = wsBookPrivacy(key);
   if (!P_.readers.length && !P_.refused) return `<div class="ws-priv vision">Periscope couldn’t read which model reads the pages${W.errs.teacher ? ` (${esc(W.errs.teacher)})` : ''}. The engine refuses to send book pages to a hosted service unless you allow it.</div>`;
-  const line = (r) => `<b>${esc(r.model || 'the default model')}</b> at ${esc(wsHost(r.base_url))} <span class="dim">(${esc(r.from)})</span>`;
+  const line = (r) => `<b>${esc(wsHpName(r))}</b> at ${esc(wsHost(r.base_url))} <span class="dim">(${esc(r.from)})</span>`;
   if (P_.needs) {
     const why = [...P_.hosted.map((r) => `${line(r)}: ${esc(r.pv.warning || '')}`), ...(P_.refused ? [`The engine refused: ${esc(P_.refused.text)}`] : [])];
     const hosts = P_.hosts.map((h) => `<b>${esc(h)}</b>`).join(', ') || 'that server';
     return `<div class="ws-priv hosted">These pages would leave your machines. ${why.map((x) => `<div>${x}</div>`).join('')}
-      Periscope won’t send book pages there unless you allow it here. Better: point the reader at a model on this computer or your network.
+      Periscope won’t send book pages there unless you allow it here. Better: choose a reader on this computer or your network (Helpers, at the top of this screen).
       <label style="display:block;margin-top:6px"><input type="checkbox" id="wsAllowHosted" data-sig="${esc(P_.sig)}" ${W.book.consentFor === P_.sig ? 'checked' : ''}> I understand: send the pages of these books to ${hosts}</label></div>`;
   }
-  const vis = P_.readers.filter((r) => r.pv.warning);
-  if (vis.length) return `<div class="ws-priv vision">${vis.map((r) => `Pages are read by ${line(r)}. ${esc(r.pv.warning)}`).join('<br>')} If that route is a hosted model in Vision, its provider sees the pages: pick a local model for books.</div>`;
+  const r = P_.reads;
+  // a Vision route: the engine asks Vision before any page goes there (books._privacy) and stops without your OK
+  // when Vision says the route is hosted or can't say
+  if (r.pv.vision) return `<div class="ws-priv vision">Pages are read by ${line(r)}, a Vision route. Periscope asks Vision first: if Vision says this route is hosted, or can’t say, the import stops and asks you here.</div>`;
+  if (r.pv.warning) return `<div class="ws-priv vision">Pages are read by ${line(r)}. ${esc(r.pv.warning)}</div>`;
   const unread = key !== '__new' && (W.meta[key] || {})._error;
-  return `<div class="ws-priv">${P_.readers.map((r) => `Pages are read by ${line(r)}, ${r.pv.here ? 'on this computer' : 'on your own network'}.`).join('<br>')} They don’t leave your machines.${unread ? ` <span class="dim">(This pack’s own reader settings couldn’t be read: ${esc(unread)}. If it names a hosted one, the engine refuses it and asks you here.)</span>` : ''}</div>`;
+  return `<div class="ws-priv">Pages are read by ${line(r)}, ${r.pv.here ? 'on this computer' : 'on your own network'}.${unread ? ` <span class="dim">(This pack’s own reader settings couldn’t be read: ${esc(unread)}. If it names a hosted one, the engine refuses it and asks you here.)</span>` : ''}</div>`;
 }
 // What adding a book does to the chosen pack's licence (books.mark_personal_copy): say it before it happens.
 function wsLicenceNoteHtml(key) {
@@ -1814,7 +2204,7 @@ function wsTeachFormHtml() {
       <span class="muted">${PT('Writer model', 'generator model')}</span><input class="inp mono" id="wsGenModel" value="${esc(T.model || t.model || '')}" placeholder="the model that writes the scripts">
       <span class="muted">Into pack</span>${(W.packs || []).length ? `<select id="wsTeachTarget">${W.packs.map((p) => `<option value="${esc(wsKey(p))}" ${wsKey(p) === tgt ? 'selected' : ''}>${esc(p.name || wsKey(p))}</option>`).join('')}</select>` : '<span class="dim">Make a pack first (add the Godot docs or a book).</span>'}
     </div>
-    <div class="ws-row"><button class="btn primary" data-ws="runLoop" data-wsjob="loop" data-busy="Teaching" ${busy || !tasks.length || !tgt ? 'disabled' : ''}>${busy ? '<span class="spin"></span> Teaching…' : 'Start'}</button><button class="btn" data-ws="closeForm">Cancel</button><span class="dim">The writer defaults to your teacher; any OpenAI-style server works (your DGX Spark, Ollama, Vision).</span></div>
+    <div class="ws-row"><button class="btn primary" data-ws="runLoop" data-wsjob="loop" data-busy="Teaching" ${busy || !tasks.length || !tgt ? 'disabled' : ''}>${busy ? '<span class="spin"></span> Teaching…' : 'Start'}</button><button class="btn" data-ws="closeForm">Cancel</button><span class="dim">The writer defaults to your helper; any OpenAI-style server works (your DGX Spark, Ollama, Vision).</span></div>
   </div>`;
 }
 function wsGodotHtml() {
@@ -1879,7 +2269,7 @@ function wsPlanHtml() {
     ${steps.length ? `<ol class="ws-steps">${steps.map((s) => `<li class="${s.can_run_now ? 'ready' : ''}"><div class="ws-step-h"><b>${esc(s.what || s.id || '')}</b><span class="badge ${s.can_run_now ? 'ok' : ''}" ${s.blocked_by || s.needs ? `title="${esc([].concat(s.blocked_by || s.needs).join(', '))}"` : ''}>${s.can_run_now ? PT('can run now', 'can_run_now') : PT('not yet', 'blocked')}</span></div>
       ${s.why ? `<div class="muted">${esc(s.why)}</div>` : ''}
       ${s.command ? `<div class="ws-cmd"><code>${esc(s.command)}</code><button class="btn sm" data-copy="${esc(s.command)}">Copy</button></div>` : ''}</li>`).join('')}</ol>` : '<div class="dim">The plan has no steps.</div>'}
-    ${W.explain != null ? `<div class="ws-explain">${mdLite(W.explain) || '<span class="dim">The teacher sent an empty answer.</span>'}</div>` : `<div class="dim" style="margin-top:8px;font-size:11px">${PT('“Explain with AI” asks your teacher', 'explain → teacher')}${t.model ? ` (<span class="mono">${esc(t.model)}</span> at ${esc(wsHost(t.base_url))})` : ''} ${PT('to turn this plan into friendly step-by-step instructions.', '')}</div>`}
+    ${W.explain != null ? `<div class="ws-explain">${mdLite(W.explain) || '<span class="dim">The teacher sent an empty answer.</span>'}</div>` : `<div class="dim" style="margin-top:8px;font-size:11px">${PT('“Explain with AI” asks your helper', 'explain → teacher')}${t.model ? ` (<span class="mono">${esc(t.model)}</span> at ${esc(wsHost(t.base_url))})` : ''} ${PT('to turn this plan into friendly step-by-step instructions.', '')}</div>`}
   </div>`;
 }
 
@@ -2623,7 +3013,7 @@ function wsCjobPoll() {
   }, 5000);
 }
 
-const WS_HTML = { model: wsModelHtml, packs: wsPacksHtml, plan: wsPlanHtml, lora: wsLoraHtml, build: wsBuildHtml, variants: wsVariantsHtml, bench: wsBenchHtml };
+const WS_HTML = { helpers: wsHelpersHtml, model: wsModelHtml, packs: wsPacksHtml, plan: wsPlanHtml, lora: wsLoraHtml, build: wsBuildHtml, variants: wsVariantsHtml, bench: wsBenchHtml };
 
 function wsAsideHtml() {
   return `<div class="in-sec"><h4>${PT('How a variant is made', 'Pipeline')}</h4><div class="plainsum">${PT(
@@ -2639,7 +3029,7 @@ function wsAsideHtml() {
       'The Godot benchmark asks any model on any OpenAI-style server to write scripts for the Godot tasks, on its own and with help, and Godot judges every one. Run it before and after a variant or a LoRA, then compare the two reports.',
       'godot_bench.run: tasks × {closed, rules, retrieval, rules+retrieval} × n; compare(a, b) per task and condition.')}</div></div>
     <div class="in-sec"><h4>${PT('Your books stay private', 'Privacy')}</h4><div class="muted">${PT(
-      'Book pages go to your reader model. Point it at a model on this computer or your own network and nothing leaves your machines; a hosted reader needs your explicit OK. DRM-protected ebooks are refused (Periscope never removes DRM), and packs made from your own copies are marked “personal copy” and won’t export or share unless you force it.',
+      'Book pages go to your reader (or your helper, if you set no reader: see Helpers at the top). Point it at a model on this computer or your own network and nothing leaves your machines; a hosted reader needs your explicit OK. DRM-protected ebooks are refused (Periscope never removes DRM), and packs made from your own copies are marked “personal copy” and won’t export or share unless you force it.',
       'Reader defaults to a local/LAN teacher; hosted needs allow_hosted. Encrypted EPUBs refused. licence=personal-copy packs refuse export without force.')}</div></div>
     <div class="in-sec"><h4>${PT('Prefer a terminal?', 'CLI')}</h4><div class="muted">${PT('Every plan step shows its command, with a Copy button. The same work runs from Python in Periscope’s engine folder:', 'Same operations:')} <code>python -m periscope.packs …</code></div></div>`;
 }
@@ -2758,6 +3148,94 @@ async function wsCloudSubmitted(rec) {
   if (L.job) { await wsCjobStatus(L.job, true); wsCjobPoll(); }
 }
 const WS_ACTIONS = {
+  /* The helper models. W.hp.busy is set while a save or clear is on its way: the buttons that would start another
+     are drawn disabled and their actions return, so a double click sends one request. */
+  hpToggle() { const hp = S.ws.hp; if (hp.busy) return; hp.open = !hp.open; if (!hp.open) { hp.form = null; wsHpTyped = ''; } wsPart('helpers'); },
+  hpForm(b) {
+    const W = S.ws, H = W.helpers, role = b.dataset.for === 'reader' ? 'reader' : 'teacher'; if (!H || W.hp.busy) return;
+    wsHpTyped = '';
+    W.hp.open = true;
+    const F = { role, src: 'other', route: '', url: '', model: '', keyEnv: '', keyEnvWhy: '', envHold: false, only: false, from: '', forget: false, lists: {}, asking: {}, saving: false };
+    wsHpFill(F, role === 'teacher' ? H.teacher : H.reader);
+    W.hp.form = F;
+    wsPart('helpers');
+    wsHpFocus(F.src === 'vision' ? 'wsHpRoute' : 'wsHpUrl');
+    if (F.src === 'vision') return WS_ACTIONS.hpList();
+  },
+  hpCancel() { const F = S.ws.hp.form; if (!F || F.saving) return; S.ws.hp.form = null; wsHpTyped = ''; wsPart('helpers'); wsHpFocus(`wsHpChange-${F.role}`); },
+  async hpRetry() { await wsHpReload(); },
+  // POST /helpers/models: what the server offers, saving nothing. A typed key goes with this one request only. The
+  // answer is kept for the URL it was asked for (another may be asked meanwhile); when it arrives and the form now
+  // points at Vision with no list yet, Vision is asked.
+  async hpList() {
+    const W = S.ws, F = W.hp.form; if (!F || F.saving) return;
+    const url = wsHpFormUrl(F), k = wsHpUrlKey(url);
+    if (!url) { toast('Type the server’s URL first, like http://spark.local:8000/v1', true); return; }
+    if (F.asking[k]) return;
+    if (F.src === 'other' && (wsHpEnvRefused(F) || F.envHold)) { F.envHold = false; toast(F.keyEnvWhy, true); wsPart('helpers'); return; }
+    const env = F.src === 'other' ? F.keyEnv.trim() : '', body = { base_url: url, for: F.role };
+    if (env) body.api_key_env = env;
+    if (F.src === 'other' && !(F.only && wsHpPack()) && wsHpTyped.trim()) body.api_key = wsHpTyped.trim();
+    F.asking[k] = true; wsPart('helpers');
+    let r = null, err = null;
+    try { r = await wsHpAsk(body); } catch (e) { err = wsHpScrub(e.message); }
+    delete F.asking[k];
+    const routes = r && Array.isArray(r.routes) ? r.routes.filter((x) => x && typeof x.id === 'string').map((x) => ({ id: x.id, name: typeof x.name === 'string' ? x.name : '', main: x.main === true, private: typeof x.private === 'boolean' ? x.private : null })) : null;
+    if (routes && wsIsVision(url)) W.hp.routes = routes;   // what Vision says of its routes, for the lines that say where each runs
+    if (W.hp.form !== F) return;   // the form was closed meanwhile
+    F.lists[k] = err ? { base_url: url, err } : { base_url: url, reachable: !!r.reachable, error: r.error ? wsHpScrub(r.error) : null, models: Array.isArray(r.models) ? r.models : null, routes };
+    wsPart('helpers');
+    if (F.src === 'vision' && !wsHpList(F) && !wsHpListing(F)) return WS_ACTIONS.hpList();
+  },
+  async hpSave() {
+    const W = S.ws, F = W.hp.form; if (!F || F.saving || W.hp.busy) return;
+    const role = F.role, pk = F.only ? wsHpPack() : '', name = role === 'teacher' ? 'helper' : 'reader';
+    let b;
+    if (F.src === 'vision') b = { base_url: wsVisionUrl(), model: F.route || '' };
+    else {
+      const url = F.url.trim(), model = F.model.trim(), sv = wsHpSaved(role);
+      if (!url) { toast('Type the server’s URL, like http://spark.local:8000/v1', true); return; }
+      if (!/^https?:\/\//i.test(url)) { toast('The server’s URL must start with http:// or https://', true); return; }
+      if (wsHpEnvRefused(F) || F.envHold) { F.envHold = false; toast(F.keyEnvWhy, true); wsPart('helpers'); return; }
+      // Ollama, OpenAI and most hosted servers refuse a request that names no model
+      if (!model) { toast('Name the model to use on that server: “Test and list models” shows the ones it offers.', true); wsHpFocus('wsHpModel'); return; }
+      b = { base_url: url, model, api_key_env: F.keyEnv.trim() };
+      const carried = wsHpCarried(F, pk, url, b.api_key_env);
+      if (carried) { toast(carried, true); return; }
+      // a key only when one was typed (or the saved one is to be forgotten): a key variable alone sends no key
+      if (!pk && wsHpTyped.trim()) b.api_key = wsHpTyped.trim();
+      else if (!pk && F.forget && sv && sv.api_key && wsSameUrl(sv.base_url, url)) b.api_key = '';
+    }
+    const T = wsHpTarget(F);
+    if (T.clash) { toast(wsHpClashText(F, T), true); return; }
+    F.saving = true; W.hp.busy = 'save'; wsPart('helpers');
+    let r;
+    try { r = pk ? await wsApi(`/packs/${wsEnc(pk)}/helpers`, { [role]: b }) : await wsApi(role === 'teacher' ? '/teacher' : '/reader', b); }
+    catch (e) { F.saving = false; W.hp.busy = ''; wsPart('helpers'); toast(`Couldn’t save the ${name}: ${wsHpScrub(e.message)}`, true); return; }
+    F.saving = false; W.hp.busy = '';
+    const mine = W.hp.form === F;   // only this form closes, and only its typed key is dropped
+    if (mine) { wsHpTyped = ''; W.hp.form = null; }
+    // the toast says what the engine will run, from its answer
+    const got = wsHpSavedAs(r, role, pk) || b;
+    await wsHpReload(pk ? `${wsPackName(pk)} now uses its own ${name}: ${wsHpSaidWhere(got)}` : `The ${name} is now ${wsHpSaidWhere(got)}`);
+    if (mine) wsHpFocus(`wsHpChange-${role}`);
+  },
+  async hpUseHelper() {
+    const W = S.ws, F = W.hp.form; if (W.hp.busy || (F && F.saving)) return;
+    W.hp.busy = 'useHelper'; wsPart('helpers');
+    try { await wsApi('/reader', { clear: true }); } catch (e) { W.hp.busy = ''; wsPart('helpers'); toast(`Couldn’t change the reader: ${e.message}`, true); return; }
+    W.hp.busy = '';
+    if (W.hp.form === F) { wsHpTyped = ''; W.hp.form = null; }
+    await wsHpReload('Books now use the helper to read pages');
+    wsHpFocus('wsHpChange-reader');
+  },
+  async hpPackClear(b) {
+    const W = S.ws, k = b.dataset.pack, role = b.dataset.for === 'reader' ? 'reader' : 'teacher'; if (W.hp.busy) return;
+    W.hp.busy = `clear:${k}:${role}`; wsPart('helpers');
+    try { await wsApi(`/packs/${wsEnc(k)}/helpers`, { [role]: null }); } catch (e) { W.hp.busy = ''; wsPart('helpers'); toast(`Couldn’t change ${wsPackName(k)}: ${e.message}`, true); return; }
+    W.hp.busy = '';
+    await wsHpReload(`${wsPackName(k)} now uses Periscope’s ${role === 'teacher' ? 'helper' : 'reader'}`);
+  },
   /* More Godot knowledge */
   seedManual() {
     const W = S.ws; if (wsBusy('manual')) return;
@@ -3009,8 +3487,8 @@ async function wsAction(a, b) {
       wsTickResultPack(j.result, /godot 4\.8/i);
     });
   }
-  if (a === 'bookForm' || a === 'teachForm' || a === 'moreForm' || a === 'checkForm') { W.form = W.form === a.replace('Form', '') ? null : a.replace('Form', ''); W.book.consentFor = null; return wsPart('packs'); }
-  if (a === 'closeForm') { W.form = null; W.book.consentFor = null; return wsPart('packs'); }
+  if (a === 'bookForm' || a === 'teachForm' || a === 'moreForm' || a === 'checkForm') { W.form = W.form === a.replace('Form', '') ? null : a.replace('Form', ''); W.book.consentFor = null; wsPart('helpers'); return wsPart('packs'); }
+  if (a === 'closeForm') { W.form = null; W.book.consentFor = null; wsPart('helpers'); return wsPart('packs'); }
   if (a === 'clearLast') { W.last = null; return wsPart('packs'); }
   if (a === 'installGodot') return wsBusy('godot') ? undefined : wsJob(wsApi('/godot/install', {}), 'Installing Godot 4.8', 'godot', async (j) => { W.last = { title: 'Godot installed', result: j.result }; await wsFetch('godot'); });
   if (a === 'verify') {
@@ -3120,6 +3598,7 @@ const workshop = {
       <div class="tools"><button class="btn" data-ws="refresh">Refresh</button></div></div>
     <div id="jobBanner" class="jobline">${jobHtml()}</div>
     ${W.loaded ? '' : '<div class="jobline"><span class="spin"></span> Reading your packs, model files and variants…</div>'}
+    <div class="panel ws-hp" id="ws-helpers">${wsHelpersHtml()}</div>
     <div class="ws-grid"><div class="panel" id="ws-model">${wsModelHtml()}</div><div class="panel" id="ws-packs">${wsPacksHtml()}</div></div>
     <div class="panel" id="ws-plan">${wsPlanHtml()}</div>
     <div class="panel" id="ws-lora">${wsLoraHtml()}</div>
@@ -3129,26 +3608,35 @@ const workshop = {
   },
   mount() {
     const W = S.ws;
+    wsHpRestore();
     $('#main').onclick = async (e) => {
       const t = e.target;
       if (t.closest('a[href="#"]')) e.preventDefault();
       const cp = t.closest('[data-copy]'); if (cp) return copyText(cp.dataset.copy);
       const rv = t.closest('[data-reveal]'); if (rv) { if (wsNative('revealPath')) window.periscope.revealPath(rv.dataset.reveal); return; }
       const fl = t.closest('[data-wsline]'); if (fl) { wsShowLine(+fl.dataset.wsline); return; }
-      const b = t.closest('[data-ws]'); if (!b || b.disabled) return;
+      const b = t.closest('[data-ws]'); if (!b || b.disabled || b.matches(':disabled')) return;   // :disabled: also a button in a disabled fieldset
       try { await wsAction(b.dataset.ws, b); } catch (er) { toast(er.message, true); }
     };
     $('#main').onchange = (e) => {
       const t = e.target;
-      if (t.dataset.wspack != null) { const k = t.dataset.wspack; t.checked ? W.picked.add(k) : W.picked.delete(k); wsSavePick(); ['packs', 'build', 'lora', 'bench'].forEach(wsPart); wsSchedulePlan(); return; }
+      if (t.dataset.wspack != null) { const k = t.dataset.wspack; t.checked ? W.picked.add(k) : W.picked.delete(k); wsSavePick(); ['helpers', 'packs', 'build', 'lora', 'bench'].forEach(wsPart); wsSchedulePlan(); return; }
       if (t.id === 'wsModelSel') { if (t.value) wsSetModel(t.value, t.selectedOptions[0] && t.selectedOptions[0].dataset.name); return; }
       if (t.id === 'wsReg') { W.register = t.checked; localStorage.setItem('periscope.ws.register', t.checked ? '1' : '0'); return; }
       if (t.id === 'wsForce') { W.force = t.checked; return; }
-      if (t.id === 'wsBookTarget') { W.book.target = t.value; W.book.consentFor = null; W.book.refused = null; wsPart('packs'); return; }
+      if (t.id === 'wsBookTarget') { W.book.target = t.value; W.book.consentFor = null; W.book.refused = null; wsPart('packs'); wsPart('helpers'); return; }
       // the tick is for the servers named next to it (data-sig): another reader or target needs a new tick
       if (t.id === 'wsAllowHosted') { W.book.consentFor = t.checked ? t.dataset.sig || null : null; return; }
       if (t.id === 'wsTask') { W.teach.task = t.value; return; }
       if (t.id === 'wsTeachTarget') { W.teach.target = t.value; return; }
+      // the Helpers panel's form
+      const HF = W.hp.form;
+      if (t.name === 'wsHpSrc' && HF) { HF.src = t.value; HF.keyEnvWhy = ''; HF.envHold = false; wsPart('helpers'); if (HF.src === 'vision' && !wsHpList(HF) && !wsHpListing(HF)) WS_ACTIONS.hpList(); return; }
+      if (t.id === 'wsHpRoute' && HF) { HF.route = t.value; const el = $('#wsHpPriv'); if (el) el.innerHTML = wsHpPreviewHtml(HF); return; }
+      // ticked: a key typed for Periscope's own helper goes nowhere; the form shows the pack's own one, if it has one
+      if (t.id === 'wsHpOnly' && HF) { HF.only = t.checked; if (t.checked) wsHpTyped = ''; wsHpScope(HF); wsPart('helpers'); if (HF.src === 'vision' && !wsHpList(HF) && !wsHpListing(HF)) WS_ACTIONS.hpList(); return; }
+      if (t.id === 'wsHpPackSel') { W.hp.pack = t.value; if (HF && HF.only) wsHpScope(HF); wsPart('helpers'); if (HF && HF.src === 'vision' && !wsHpList(HF) && !wsHpListing(HF)) WS_ACTIONS.hpList(); return; }
+      if (t.id === 'wsHpForget' && HF) { HF.forget = t.checked; return; }
       // More Godot knowledge
       const M = W.more, C = W.check, B = W.bench, L = W.lora, J = L.judge;
       if (t.id === 'wsDemos') { M.demos = t.value; return; }
@@ -3210,14 +3698,47 @@ const workshop = {
       else if (t.id === 'wsJudgeN') { W.lora.judge.n = t.value; const el = $('#wsJudgeCount'), N = wsCount('judge', t.value); if (el) el.innerHTML = N.why ? `<span class="ws-bad">${esc(N.why)}</span>` : ''; }
       else if (t.id === 'wsJudgeKey') W.lora.judge.keyEnv = t.value;
       else if (t.id === 'wsJudgeAKey') W.lora.judge.akeyEnv = t.value;
+      else if (t.id === 'wsHpKey') wsHpTyped = t.value;   // never into S.ws
+      else if (W.hp.form && (t.id === 'wsHpUrl' || t.id === 'wsHpModel' || t.id === 'wsHpKeyEnv')) {
+        const F = W.hp.form; F[{ wsHpUrl: 'url', wsHpModel: 'model', wsHpKeyEnv: 'keyEnv' }[t.id]] = t.value;
+        if (t.id === 'wsHpKeyEnv' && (F.keyEnvWhy || F.envHold)) { F.keyEnvWhy = ''; F.envHold = false; const w = $('#wsHpEnvWhy'); if (w) w.innerHTML = ''; }
+        // where it would run, the saved key's note and the listing (one for another URL is stale) follow the URL
+        const pv = $('#wsHpPriv'), kn = $('#wsHpKeyNote'), lo = $('#wsHpListOut');
+        if (pv) pv.innerHTML = wsHpPreviewHtml(F);
+        if (t.id !== 'wsHpModel' && kn) kn.innerHTML = wsHpKeyNoteHtml(F);
+        if (t.id === 'wsHpUrl') {
+          if (lo) lo.innerHTML = wsHpListHtml(F);
+          const lb = $('#ws-helpers [data-ws="hpList"]'); if (lb) lb.disabled = wsHpListing(F);   // a listing is on its way for this URL, or not
+        }
+      }
       // where book text would go may have changed: redraw just that note (and its box)
       if (t.id === 'wsBenchUrl' || t.id === 'wsBenchModel') { const el = $('#wsBenchPriv'); if (el) el.innerHTML = wsHostedHtml(wsBenchHosted(), 'their facts', 'wsBenchAllow', W.bench.allowFor); }
       if (['wsJudgeUrl', 'wsJudgeModel', 'wsJudgeAUrl', 'wsJudgeAModel'].includes(t.id)) { const el = $('#wsJudgePriv'); if (el) el.innerHTML = wsHostedHtml(wsJudgeHosted(), 'their test questions and facts', 'wsJudgeAllow', W.lora.judge.allowFor); }
     };
+    // a key variable's name is checked once it is left (or used), not while it is typed, nor when a redraw replaces
+    // the field: the browser says the old field lost focus while it is being removed, so the check waits for the
+    // script that redraws to finish, and skips a field no longer on the page. Nothing is redrawn here, so neither
+    // the focus moving on nor a click is disturbed. (There is no onfocusout property: the listener is kept on #main
+    // so that mounting again replaces it.)
+    const main = $('#main');
+    if (main._wsFocusOut) main.removeEventListener('focusout', main._wsFocusOut);
+    main._wsFocusOut = (e) => {
+      const el = e.target;
+      if (S.view !== 'workshop' || el.id !== 'wsHpKeyEnv') return;
+      queueMicrotask(() => { const HF = W.hp.form; if (el.isConnected && HF) wsHpEnvRefused(HF); });
+    };
+    main.addEventListener('focusout', main._wsFocusOut);
     $('#main').onkeydown = (e) => {
-      if (S.view !== 'workshop' || e.key !== 'Enter') return;
-      if (e.target.id === 'wsPath') { e.preventDefault(); wsAction('usePath'); }
-      else if (e.target.id === 'wsName' && !$('#wsBuildBtn').disabled) { e.preventDefault(); wsAction('build'); }
+      if (S.view !== 'workshop') return;
+      const id = e.target.id, HF = W.hp.form, inForm = !!(HF && e.target.closest && e.target.closest('.ws-hp-form'));
+      const act = (a) => { e.preventDefault(); Promise.resolve(wsAction(a)).catch((er) => toast(er.message, true)); };
+      // the Helpers form: Escape cancels it; Enter in the URL or key-variable box lists the models, in Model or Key saves
+      if (e.key === 'Escape' && inForm && !HF.saving) { act('hpCancel'); return; }
+      if (e.key !== 'Enter' || e.isComposing) return;
+      if (id === 'wsPath') act('usePath');
+      else if (id === 'wsName' && !$('#wsBuildBtn').disabled) act('build');
+      else if (inForm && (id === 'wsHpUrl' || id === 'wsHpKeyEnv')) act('hpList');
+      else if (inForm && (id === 'wsHpModel' || id === 'wsHpKey')) act('hpSave');
     };
   },
 };

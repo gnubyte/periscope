@@ -19,6 +19,17 @@
 //   _refuse_hosted). Vision's API server (port 8337) passes there and is refused by the job unless
 //   `state.visionPrivate` is true, as books._privacy does when Vision doesn't vouch for the route.
 //
+// - The helper routes (GET /helpers, POST /helpers/models, /teacher, /reader, /packs/{key}/helpers) follow the
+//   contract the engine is built from: keys are kept raw in `state` and only ever answered masked (jobs.mask_key);
+//   a masked key sent back keeps the stored one, and pointing a helper at another server forgets its key and key
+//   variable unless new ones are sent (jobs.teacher_settings); a pack's own helper or reader never holds a key (400);
+//   listing a server's models saves nothing and never echoes a key. `state.reader` is settings.json "reader" (null:
+//   nobody saved one, so the Strands default is shown and books use the helper), `state.visionUp` whether Vision's
+//   Local API server answers, `state.listed` how each listing was authorised ("typed", "variable", "saved", "none").
+//   For the screen's timing and failure tests: `state.visionExtra` more Vision routes, `state.helperDelayMs` how long
+//   a POST to a helper route takes, `state.helpersFail` an HTTP status GET /helpers fails with (a plain-text body,
+//   as an unhandled error in the engine), and SERVERS' slow.local, which takes its time to list its models.
+//
 // Everything is in-process: a test changes `engine.state` directly (teacher, what the import route should do...)
 // and reads `engine.state.log` to see what the screen sent.
 'use strict';
@@ -65,6 +76,10 @@ function initialState() {
     // the newer routes: saved benchmark reports, LoRA recipes, saved cloud credentials (names only), cloud jobs, and
     // what Vision says about its routes (true: private; anything else: the job refuses book text)
     reports: [], recipes: [], creds: {}, cloudJobs: [], visionPrivate: null,
+    // the helper settings: settings.json "reader" (null until someone saves one), whether settings.json names a
+    // teacher (teacherSaved false: `teacher` is Vision's default), whether Vision answers, listings; helpersRoute
+    // false: an older engine with only /teacher (no /helpers, /reader, /helpers/models, /packs/{key}/helpers)
+    reader: null, teacherSaved: true, visionUp: true, listed: [], helpersRoute: true, visionExtra: [], helperDelayMs: 0, helpersFail: 0,
     jobs: {}, nextId: 1, log: [],
   };
 }
@@ -271,6 +286,211 @@ function newerRoutes(st, method, p, u, b, job, pack) {
 
 function isVisionUrl(u) { try { const x = new URL(u); return ['127.0.0.1', 'localhost'].includes(x.hostname) && x.port === '8337'; } catch (_) { return false; } }
 
+/* ------------------------------------------------------------------ the helper models */
+const VISION_URL = 'http://127.0.0.1:8337/v1';                                        // jobs.VISION_URL
+const STRANDS_READER = { base_url: 'http://127.0.0.1:11434/v1', model: 'gemma3:4b' };  // strand_jobs.reader_settings' default
+// what Vision's /v1/models lists (its routes: jobs.list_models' "routes"), and what other servers answer when asked
+const VISION_ROUTES = [{ id: 'kimi-for-coding', name: 'Kimi for Coding', main: false, private: false }, { id: 'qwen4-35b-a3b', name: 'qwen4-35b-a3b', main: true, private: true },
+  { id: 'claude-sonnet-4-5', name: 'claude-sonnet-4-5', main: false, private: false }, { id: 'gemma3:27b', name: 'gemma3:27b', main: false, private: true }];
+const SERVERS = {
+  'http://spark.local:8000/v1': { models: ['qwen4-35b-a3b', 'glm-5.3-flash'] },
+  'https://api.moonshot.ai/v1': { models: ['kimi-k2.5', 'kimi-k2-thinking'], key: true },
+  'http://127.0.0.1:11434/v1': { models: ['gemma3:27b', 'gemma3:4b', 'qwen2.5vl:7b'] },
+  'http://slow.local:8000/v1': { models: ['slow-model'], delayMs: 900 },
+};
+const mask = (k) => (k ? '•'.repeat(8) + String(k).slice(-4) : '');   // jobs.mask_key
+const sameUrl = (a, b) => String(a || '').replace(/\/+$/, '') === String(b || '').replace(/\/+$/, '');
+const HOSTED_MODEL = /(^|[/:\s])(claude|anthropic|gpt-(?!oss)|chatgpt|openai|o[1345](-|$)|gemini|grok|kimi|moonshot|sonnet|opus|haiku|command-r|mistral-(large|medium)|deepseek-(chat|reasoner)|sonar|perplexity)/i;
+// The contract's P (jobs.helper_privacy), from books.reader_privacy: "vision" for Vision's API server with a
+// non-hosted model name, "hosted" for anything reader_privacy calls not local ("via": "vision" or "gateway" when that
+// is a hosted model behind a server on your machines).
+// Python's repr() of a string, as the engine's f-strings quote it ({x!r})
+const pyRepr = (s) => { const v = String(s); return v.includes("'") && !v.includes('"') ? `"${v}"` : `'${v.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`; };
+// books.url_location, for the hosts this stub knows
+const urlLocation = (url) => { const h = hostOf(url); return h === 'localhost' || /^127\./.test(h) ? 'on this computer' : /^(10\.|192\.168\.)/.test(h) ? 'on your local network' : 'on your own network'; };
+function privacyP(url, model) {
+  const host = hostOf(url);
+  if (!localish(url)) return { where: 'hosted', local: false, host, warning: `Book pages would be sent to ${host} (${url}), which is not on this computer or your local network.`, via: null };
+  let port = ''; try { port = new URL(url).port; } catch (_) { /* not a URL */ }
+  const via = port === '8337' ? "Vision's local API server" : `the server at ${url}`;
+  if (model && HOSTED_MODEL.test(model)) return { where: 'hosted', local: false, host, warning: `${url} is ${urlLocation(url)}, but the model ${pyRepr(model)} looks like a hosted model: ${via} would forward book pages to its provider. Use a model that runs on your own hardware (your Spark, Ollama…).`, via: port === '8337' ? 'vision' : 'gateway' };
+  if (port === '8337') return { where: 'vision', local: true, host, warning: `${url} is Vision's local API server: book pages go wherever the route ${pyRepr(model || '(Vision main model)')} sends them. Make sure that route runs on your own hardware, not a hosted provider.`, via: null };
+  return { where: urlLocation(url) === 'on this computer' ? 'this computer' : 'your network', local: true, host, warning: null, via: null };
+}
+// GET /teacher and POST /teacher (jobs.teacher_settings); GET /helpers' "teacher" adds "saved" and "privacy" (jobs.teacher_view)
+const teacherSettings = (st) => { const t = st.teacher; return { base_url: t.base_url, model: t.model || '', api_key: mask(t.api_key), api_key_env: t.api_key_env || '', is_vision: isVisionUrl(t.base_url), default_url: VISION_URL }; };
+const teacherShape = (st) => { const t = st.teacher; return { saved: st.teacherSaved !== false, ...teacherSettings(st), privacy: privacyP(t.base_url, t.model || '') }; };
+// jobs.reader_view
+const readerShape = (st) => { const r = st.reader || STRANDS_READER; return { saved: !!st.reader, base_url: r.base_url, model: r.model || '', api_key: mask(r.api_key), api_key_env: r.api_key_env || '', default_url: STRANDS_READER.base_url, privacy: privacyP(r.base_url, r.model || '') }; };
+const noPack = (k) => [404, { error: `No knowledge pack ${pyRepr(k)} under /home/me/KnowledgePacks` }];   // PackStore.get
+const ENV_WHY = 'must be the name of an environment variable (letters, digits and _, such as OPENAI_API_KEY), not the key itself.';
+// server.py _text_fields: each named field present is text or null (a 400 names the field, never its value)
+const notText = (b, keys) => keys.find((k) => k in b && b[k] != null && typeof b[k] !== 'string');
+// GET /helpers' "pack": the pack's own pack.json layers, and the order book pages would be offered (jobs.default_book_reader)
+function packHelpers(st, pk) {
+  const m = pk.meta || {}, t = st.teacher;
+  const raw = (x) => (x && typeof x === 'object' ? { base_url: x.base_url || '', model: x.model || '', api_key_env: x.api_key_env || '' } : null);
+  // resolve_teacher: a layer naming another server starts afresh, else it overrides the setting field by field
+  const over = (x) => (x.base_url && !sameUrl(x.base_url, t.base_url) ? { base_url: x.base_url, model: x.model || '' } : { base_url: t.base_url, model: x.model || t.model || '' });
+  const own = { teacher: raw(m.teacher), reader: raw(m.reader) };
+  if (own.teacher) { own.teacher.effective = over(m.teacher); own.teacher.privacy = privacyP(own.teacher.effective.base_url, own.teacher.effective.model); }
+  if (own.reader) own.reader.privacy = own.reader.base_url ? privacyP(own.reader.base_url, own.reader.model) : null;
+  const ROLE = { "the pack's reader": 'pack_reader', "Periscope's reader": 'reader', "the pack's teacher": 'pack_teacher', "Periscope's teacher": 'teacher' };
+  const cands = [];
+  if (m.reader && m.reader.base_url) cands.push(["the pack's reader", m.reader]);
+  if (st.reader) cands.push(["Periscope's reader", st.reader]);
+  if (m.teacher && typeof m.teacher === 'object') cands.push(["the pack's teacher", over(m.teacher)]);
+  cands.push(["Periscope's teacher", t]);
+  const seen = new Set(), book_readers = [];
+  for (const [label, x] of cands) {
+    const k = `${String(x.base_url).replace(/\/+$/, '')}|${x.model || ''}`;
+    if (!seen.has(k)) { seen.add(k); book_readers.push({ label, role: ROLE[label], base_url: x.base_url, model: x.model || '', privacy: privacyP(x.base_url, x.model || '') }); }
+  }
+  return { slug: pk.slug, name: pk.name, personal_copy: !!(m.license === 'personal-copy' || m.contains_personal_copies), ...own, book_readers };
+}
+// jobs.URL_MAX, MODEL_MAX, ENV_MAX, KEY_MAX
+const URL_MAX = 2048, MODEL_MAX = 512, ENV_MAX = 256, KEY_MAX = 8192;
+const netlocOf = (url) => String(url || '').replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//, '').split(/[/?#]/)[0];
+// jobs.check_base_url: an error in plain words starting with `what`, or null. The value is never quoted back (a key
+// pasted into the wrong box must not come back in an error).
+function urlRefusal(url, what) {
+  const v = String(url || '').trim();
+  if (!/^https?:\/\//.test(v)) return `${what} must start with http:// or https://`;
+  if (v.length > URL_MAX) return `${what} is too long (at most ${URL_MAX} characters).`;
+  if (/[\x00-\x20\x7f-\x9f]/.test(v)) return `${what} can't have spaces or line breaks in it.`;
+  let u; try { u = new URL(v); } catch (_) { return `${what} isn't an address that works: check the host name and the port.`; }
+  if (netlocOf(v).includes('@')) return `${what} can't hold a user name or password (user:password@): it would be shown and stored as plain text. Give the key's environment variable as "api_key_env" instead.`;
+  if (v.includes('?') || v.includes('#')) return `${what} can't have a ?query or #fragment: a key in it would be shown and stored as plain text. Give just the server's address, such as http://127.0.0.1:11434/v1, and the key's environment variable as "api_key_env".`;
+  if (!u.hostname) return `${what} has no host name, such as 127.0.0.1 or spark.local.`;
+  return null;
+}
+// jobs._checked: a non-empty helper field from a request (never quoting it), an error or null
+function fieldRefusal(k, v, what) {
+  if (k === 'base_url') return urlRefusal(v, `The ${what}'s URL`);
+  if (k === 'model' && (v.length > MODEL_MAX || /[\x00-\x1f\x7f-\x9f]/.test(v))) return `The ${what}'s model name must be one line of at most ${MODEL_MAX} characters.`;
+  if (k === 'api_key_env' && (v.length > ENV_MAX || !ENV_NAME.test(v))) return `The ${what}'s key variable ${ENV_WHY}`;
+  if (k === 'api_key' && (v.length > KEY_MAX || !/^[\x21-\x7e]+$/.test(v))) return `The ${what}'s API key can only hold letters, digits and punctuation, with no spaces (at most ${KEY_MAX} characters). Was something else pasted into it?`;
+  return null;
+}
+// jobs._patched, the rules Periscope's teacher and reader share: {t} or {err}. An api_key starting with "•" is the
+// masked one shown: it keeps the stored key. Another server forgets the stored key, and the key variable unless a
+// different one is sent with it (the same name is a form still holding what it was filled with).
+function patchHelper(cur, b, what, dflt) {
+  const t = { base_url: cur.base_url || dflt, model: cur.model || '', api_key: cur.api_key || '', api_key_env: cur.api_key_env || '' }, old = t.base_url, oldEnv = t.api_key_env;
+  for (const k of ['base_url', 'model', 'api_key', 'api_key_env']) {
+    if (!(k in b)) continue;
+    if (b[k] != null && typeof b[k] !== 'string') return { err: `"${k}" must be text` };
+    const v = String(b[k] ?? '').trim();
+    if (k === 'api_key' && v.startsWith('•')) continue;
+    const no = v ? fieldRefusal(k, v, what) : null; if (no) return { err: no };
+    t[k] = v;
+  }
+  t.base_url = t.base_url || dflt;
+  if (!sameUrl(t.base_url, old)) {
+    const sent = String(b.api_key || '').trim(), sentEnv = String(b.api_key_env || '').trim();
+    if (!sent || sent.startsWith('•')) t.api_key = '';
+    if (!sentEnv || sentEnv === oldEnv) t.api_key_env = '';
+  }
+  return { t };
+}
+function helperRoutes(st, method, p, u, b, pack) {
+  let m;
+  if (!st.helpersRoute && (/^\/helpers(\/|$)/.test(p) || p === '/reader' || /^\/packs\/[^/]+\/helpers$/.test(p))) return [404, { detail: 'Not Found' }];
+  if (method === 'GET') {
+    if (p !== '/helpers') return null;
+    const out = { vision_url: VISION_URL, teacher: teacherShape(st), reader: readerShape(st), pack: null };
+    const k = u.searchParams.get('pack');
+    if (k) { const pk = pack(k); if (!pk) return noPack(k); out.pack = packHelpers(st, pk); }
+    return [200, out];
+  }
+  if (p === '/teacher') {
+    const r = patchHelper(st.teacher, b, 'teacher', VISION_URL); if (r.err) return bad(r.err);
+    st.teacher = r.t; st.teacherSaved = true;
+    return [200, teacherSettings(st)];
+  }
+  if (p === '/reader') {
+    if (b.clear === true) { st.reader = null; return [200, readerShape(st)]; }
+    const nt = notText(b, ['base_url', 'model', 'api_key', 'api_key_env']); if (nt) return bad(`"${nt}" must be text`);
+    if (!['base_url', 'model', 'api_key', 'api_key_env'].some((k) => k in b)) return bad('Send the reader as "base_url" and "model" (and "api_key_env", the name of an environment variable holding its key, if it needs one), or "clear": true to stop using one.');
+    const r = patchHelper(st.reader || STRANDS_READER, b, 'reader', STRANDS_READER.base_url); if (r.err) return bad(r.err);
+    st.reader = r.t;
+    return [200, readerShape(st)];
+  }
+  if (p === '/helpers/models') {
+    // jobs.list_models' checks and answers, word for word
+    const nt = notText(b, ['base_url', 'api_key', 'api_key_env', 'for']); if (nt) return bad(`"${nt}" must be text`);
+    const url = String(b.base_url || '').trim(), role = { helper: 'teacher' }[String(b.for || '').trim()] || String(b.for || '').trim();
+    if (!url) return bad('Give the server\'s address ("base_url"), such as http://127.0.0.1:11434/v1');
+    const nu = urlRefusal(url, "The server's address"); if (nu) return bad(nu);
+    if (!['', 'teacher', 'reader'].includes(role)) return bad('"for" must be "teacher" (the helper) or "reader"');
+    let env = String(b.api_key_env || '').trim();
+    if (env && (env.length > ENV_MAX || !ENV_NAME.test(env))) return bad(`The key variable ${ENV_WHY}`);
+    const typed = String(b.api_key || '').trim();
+    if (typed && !typed.startsWith('•') && (typed.length > KEY_MAX || !/^[\x21-\x7e]+$/.test(typed))) return bad(`An API key can only hold letters, digits and punctuation, with no spaces (at most ${KEY_MAX} characters). Was something else pasted into it?`);
+    const saved = role === 'teacher' ? st.teacher : role === 'reader' ? st.reader : null;
+    const same = !!saved && sameUrl(saved.base_url, url);
+    // the saved helper's key variable sent along with another server: not used for it
+    const carried = env && saved && !same && env === String(saved.api_key_env || '').trim() ? netlocOf(saved.base_url) || 'another server' : null;
+    if (carried) env = '';
+    const auth = typed && !typed.startsWith('•') ? 'typed' : env ? 'variable' : same && (saved.api_key || saved.api_key_env) ? 'saved' : 'none';
+    st.listed.push({ base_url: url, for: role || null, auth });
+    if (sameUrl(url, VISION_URL)) {
+      const routes = [...VISION_ROUTES, ...(st.visionExtra || [])];
+      return [200, st.visionUp ? { base_url: url, reachable: true, error: null, models: routes.map((r) => r.id), routes }
+        : { base_url: url, reachable: false, error: "Vision isn't answering at 127.0.0.1:8337 (connection refused). Is it running, with the Local API server on (Vision ▸ Settings ▸ General ▸ Local API server)?", models: null, routes: null }];
+    }
+    const s = SERVERS[url.replace(/\/+$/, '')];
+    if (!s) return [200, { base_url: url, reachable: false, error: `Nothing is answering at ${url} (connection refused). Is the server running, and is the address right? It usually ends in /v1.`, models: null, routes: null }];
+    if (s.key && auth === 'none') {
+      const more = carried ? ` The key variable given is the one saved for the ${role === 'teacher' ? 'helper' : role} at ${carried}, so it wasn't sent to this server: name the variable that holds this server's key.` : ' Give the name of the environment variable that holds its key, or type the key.';
+      return [200, { base_url: url, reachable: true, error: `The server at ${url} wants an API key, or didn't accept the one given (HTTP 401).${more}`, models: null, routes: null }];
+    }
+    return [200, { base_url: url, reachable: true, error: null, models: s.models, routes: null }];
+  }
+  if ((m = /^\/packs\/([^/]+)\/helpers$/.exec(p))) {
+    // jobs.set_pack_helpers / _pack_helper: both fields checked before either is written; only base_url, model and
+    // api_key_env are kept; a change bumps the version, a request that changes nothing writes nothing
+    const k = decodeURIComponent(m[1]), pk = pack(k);
+    if (!pk) return noPack(k);
+    if (!('teacher' in b) && !('reader' in b)) return bad('Send "teacher" and/or "reader": an object such as {"base_url": "...", "model": "..."}, or null to stop using the pack\'s own one');
+    const wanted = {};
+    for (const role of ['teacher', 'reader']) {
+      if (!(role in b)) continue;
+      const x = b[role], what = role === 'teacher' ? 'helper' : 'reader';
+      if (x === null) { wanted[role] = null; continue; }
+      if (typeof x !== 'object' || Array.isArray(x)) return bad(`"${role}" must be an object such as {"base_url": "${VISION_URL}", "model": ""}, or null to stop using the pack's own ${what}`);
+      if (x.api_key != null && x.api_key !== '') return bad(`A pack can't keep an API key: pack.json goes with the pack when it's exported or backed up. Give the name of an environment variable that holds the key instead ("api_key_env"), or set the key on Periscope's own ${what}, which keeps it in Periscope's settings on this computer.`);
+      const nt = ['base_url', 'model', 'api_key_env'].filter((f) => x[f] != null && typeof x[f] !== 'string');
+      if (nt.length) return bad(`"${role}": ${nt.join(', ')} must be text`);
+      const url = String(x.base_url || '').trim(), env = String(x.api_key_env || '').trim(), model = String(x.model || '').trim();
+      if (!url) return bad(`"${role}" needs a base_url: the server's address, such as "${VISION_URL}" for Vision`);
+      const nu = urlRefusal(url, `"${role}": the base_url`); if (nu) return bad(nu);
+      if (model.length > MODEL_MAX || /[\x00-\x1f\x7f-\x9f]/.test(model)) return bad(`"${role}": the model name must be one line of at most ${MODEL_MAX} characters.`);
+      if (env && (env.length > ENV_MAX || !ENV_NAME.test(env))) return bad(`"${role}": api_key_env ${ENV_WHY}`);
+      wanted[role] = { base_url: url, model, api_key_env: env };
+    }
+    // jobs._carried_key_env: a key variable saved for another server (the pack's own, or Periscope's) is refused
+    for (const [role, v] of Object.entries(wanted)) {
+      if (!v || !v.api_key_env) continue;
+      const what = role === 'teacher' ? 'helper' : 'reader', own = (pk.meta && pk.meta[role]) || {}, peri = (role === 'teacher' ? st.teacher : st.reader) || {};
+      for (const [whose, sv] of [[`this pack's ${what}`, own], [`Periscope's ${what}`, peri]]) {
+        if (String(sv.api_key_env || '').trim() === v.api_key_env && sv.base_url && !sameUrl(sv.base_url, v.base_url)) {
+          return bad(`"${role}": that key variable is the one saved for ${whose} at ${netlocOf(sv.base_url) || 'another server'}. A key is for the server it was given for, so it isn't used for ${netlocOf(v.base_url)}: name the environment variable that holds this server's key, or leave "api_key_env" empty.`);
+        }
+      }
+    }
+    pk.meta = pk.meta || {};
+    let changed = false;
+    for (const [role, v] of Object.entries(wanted)) {
+      if (v === null) { if (role in pk.meta) { delete pk.meta[role]; changed = true; } }
+      else if (JSON.stringify(pk.meta[role]) !== JSON.stringify(v)) { pk.meta[role] = v; changed = true; }
+    }
+    if (changed) pk.version = (pk.version || 1) + 1;
+    return [200, packHelpers(st, pk)];
+  }
+  return null;
+}
+
 function start(st) {
   const job = (kind, result, error = null) => {
     const id = `j${st.nextId++}`;
@@ -300,6 +520,9 @@ function start(st) {
     }
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     let m;
+    if (req.method === 'GET' && p === '/helpers' && st.helpersFail) return send(st.helpersFail, 'Internal Server Error', 'text/plain');
+    if (req.method === 'POST' && st.helperDelayMs && (p === '/teacher' || p === '/reader' || /^\/packs\/[^/]+\/helpers$/.test(p))) await wait(st.helperDelayMs);
+    if (req.method === 'POST' && p === '/helpers/models') { const sv = SERVERS[String(b.base_url || '').trim().replace(/\/+$/, '')]; if (sv && sv.delayMs) await wait(sv.delayMs); }
     if (req.method === 'GET') {
       if (p === '/status') return send(200, { state: 'idle', msg: 'No model loaded', progress: 0, model: null });
       if (p === '/structure') return send(400, { error: 'No model loaded' });
@@ -309,7 +532,8 @@ function start(st) {
       if (p === '/variants') return send(200, { variants: st.variants });
       if (p === '/godot') return send(200, { available: true, binary: '/home/me/.periscope/godot/Godot_v4.8-stable_linux.x86_64', version: '4.8.stable' });
       if (p === '/godot/tasks') return send(200, { tasks: TASKS });
-      if (p === '/teacher') return send(200, { base_url: st.teacher.base_url, model: st.teacher.model || '', api_key: '', api_key_env: '', is_vision: isVisionUrl(st.teacher.base_url), default_url: 'http://127.0.0.1:8337/v1' });
+      if (p === '/teacher') return send(200, teacherSettings(st));
+      const rh = helperRoutes(st, 'GET', p, u, null, pack); if (rh) return send(...rh);
       if ((m = /^\/packs\/([^/]+)$/.exec(p))) {
         const pk = pack(decodeURIComponent(m[1]));
         return pk ? send(200, { ...summary(pk), meta: { name: pk.name, ...(pk.meta || {}) }, compiled_detail: [] }) : send(404, { error: `No pack ${m[1]}` });
@@ -327,6 +551,7 @@ function start(st) {
       return send(404, { detail: 'Not Found' });
     }
     const r3 = newerRoutes(st, 'POST', p, u, b, job, pack); if (r3) return send(...r3);
+    const rh = helperRoutes(st, 'POST', p, u, b, pack); if (rh) return send(...rh);
     if (p === '/variants/plan') return b.model_path ? send(200, plan(st, b)) : send(400, { error: 'model_path is required' });
     if (p === '/variants/explain') {
       await wait(st.explainDelayMs);

@@ -1588,6 +1588,132 @@ class ImportTest(BooksCase):
         self.assertFalse((pack.path / "samples.jsonl").exists())
 
 
+class DefaultReaderOrderTest(BooksCase):
+    """Who reads a book's pages when the import names no reader (jobs.default_book_reader): the pack's reader, then
+    Periscope's reader (only when someone saved one in settings.json), then the pack's teacher, then Periscope's
+    teacher, each under the same privacy rule. No network: none of these URLs is Vision's port."""
+
+    LOCAL_TEACHER = {"base_url": "http://127.0.0.1:9101/v1", "model": "spark"}
+    SETTINGS_TEACHER = {"base_url": "http://127.0.0.1:9102/v1", "model": "setting"}
+    SAVED_READER = {"base_url": "http://127.0.0.1:9103/v1", "model": "qwen2.5vl:7b", "api_key": "",
+                    "api_key_env": "READER_KEY_VAR"}
+
+    def order(self, pack, settings, use_teacher=True):
+        from periscope.packs import jobs
+        cands, _ = jobs._book_reader_candidates(pack, settings, use_teacher)
+        return [(label, t.base_url, t.model) for label, t in cands]
+
+    def test_nothing_saved_is_the_order_it_always_was(self):
+        pack = self.store.create("Books", teacher=self.LOCAL_TEACHER,
+                                 reader={"base_url": "http://127.0.0.1:9104/v1", "model": "vl"})
+        settings = {"teacher": self.SETTINGS_TEACHER, "capture_folders": [], "model_folders": []}
+        want = [("the pack's reader", "http://127.0.0.1:9104/v1", "vl"),
+                ("the pack's teacher", "http://127.0.0.1:9101/v1", "spark"),
+                ("Periscope's teacher", "http://127.0.0.1:9102/v1", "setting")]
+        self.assertEqual(self.order(pack, settings), want)
+        self.assertEqual(self.order(pack, {**settings, "reader": {}}), want, "an empty reader isn't a saved one")
+        self.assertEqual(self.order(pack, settings, use_teacher=False), want[:1])
+
+    def test_a_saved_reader_comes_before_the_packs_teacher(self):
+        from periscope.packs import jobs
+        pack = self.store.create("Books", teacher=self.LOCAL_TEACHER)
+        settings = {"teacher": self.SETTINGS_TEACHER, "reader": self.SAVED_READER}
+        self.assertEqual([x[0] for x in self.order(pack, settings)],
+                         ["Periscope's reader", "the pack's teacher", "Periscope's teacher"])
+        reader, why = jobs.default_book_reader(pack, settings)
+        self.assertEqual((reader.base_url, reader.model, reader.api_key_env),
+                         ("http://127.0.0.1:9103/v1", "qwen2.5vl:7b", "READER_KEY_VAR"))
+        self.assertIsNone(why)
+        # the pack's own reader still comes first; --no-teacher keeps both readers, never a teacher
+        pack.set_meta(reader={"base_url": "http://127.0.0.1:9104/v1", "model": "vl"})
+        self.assertEqual([x[0] for x in self.order(pack, settings)],
+                         ["the pack's reader", "Periscope's reader", "the pack's teacher", "Periscope's teacher"])
+        self.assertEqual([x[0] for x in self.order(pack, settings, use_teacher=False)],
+                         ["the pack's reader", "Periscope's reader"])
+        # the same server and model as the pack's teacher is offered once
+        pack.meta.pop("reader")
+        same = {**self.SAVED_READER, **self.LOCAL_TEACHER}
+        self.assertEqual([x[0] for x in self.order(pack, {**settings, "reader": same})],
+                         ["Periscope's reader", "Periscope's teacher"])
+
+    def test_a_hosted_saved_reader_is_skipped_under_the_same_rule(self):
+        from periscope.packs import jobs
+        pack = self.store.create("Books", teacher=self.LOCAL_TEACHER)
+        settings = {"teacher": self.SETTINGS_TEACHER,
+                    "reader": {"base_url": "https://api.example.com/v1", "model": "vision-pro"}}
+        reader, why = jobs.default_book_reader(pack, settings)
+        self.assertEqual(reader.base_url, self.LOCAL_TEACHER["base_url"])
+        self.assertIn("Periscope's reader (vision-pro at https://api.example.com/v1) wasn't given the book's pages", why)
+        self.assertIn("Using the pack's teacher", why)
+        reader, _ = jobs.default_book_reader(pack, settings, allow_hosted=True)
+        self.assertEqual(reader.base_url, "https://api.example.com/v1", "allow_hosted: the first one at all")
+
+    def test_import_books_reads_with_the_saved_reader(self):
+        from periscope.packs import jobs
+        epub = make_epub(self.tmp / "godot.epub")
+        hosted = {"base_url": "https://api.example.com/v1", "model": "big"}
+        with StubOpenAI(teacher_reply) as srv:
+            pack = self.store.create("Books", teacher=hosted)
+            settings = {"teacher": hosted, "reader": {"base_url": srv.url, "model": "local-vl"}}
+            res = jobs.import_books(pack, epub, settings=settings)
+            self.assertGreater(res["facts_added"], 0, "the saved reader read the book and proposed its facts")
+            self.assertEqual(res["teacher"], f"local-vl at {srv.url}")
+            self.assertTrue(srv.requests)
+            # with nothing saved, the hosted teachers are skipped as before and nothing is sent anywhere
+            n = len(srv.requests)
+            pack2 = self.store.create("Books two", teacher=hosted)
+            res = jobs.import_books(pack2, epub, settings={"teacher": hosted})
+        self.assertEqual((res["facts_added"], len(srv.requests)), (0, n))
+        self.assertTrue(any("wasn't given the book's pages" in w for w in res["warnings"]), res["warnings"])
+
+    def test_a_reader_reads_and_a_local_teacher_proposes_the_facts(self):
+        """A saved reader (a small vision model, say the Strands screen's gemma3:4b) reads pages; the facts are the
+        teacher's job, so a local teacher still proposes them, also for an EPUB that needs no reader at all."""
+        from periscope.packs import jobs
+        epub = make_epub(self.tmp / "godot.epub")
+        with StubOpenAI(teacher_reply) as rd, StubOpenAI(teacher_reply) as te:
+            pack = self.store.create("Books")
+            settings = {"teacher": {"base_url": te.url, "model": "teacher"},
+                        "reader": {"base_url": rd.url, "model": "gemma3:4b"}}
+            res = jobs.import_books(pack, epub, settings=settings)
+            self.assertGreater(res["facts_added"], 0)
+            self.assertEqual(res["teacher"], f"teacher at {te.url}")
+            self.assertTrue(te.requests)
+            self.assertEqual(rd.requests, [], "an EPUB has no pages to read, and the reader writes no facts")
+            # the pack's own reader likewise leaves the facts to the pack's own (local) teacher
+            pack2 = self.store.create("Books two", reader={"base_url": rd.url, "model": "vl"},
+                                      teacher={"base_url": te.url, "model": "pack-teacher"})
+            res = jobs.import_books(pack2, epub, settings={})
+            self.assertEqual(res["teacher"], f"pack-teacher at {te.url}")
+            self.assertEqual(rd.requests, [])
+            # a book's text goes to no teacher off your machines: then the reader proposes them, as it always did
+            n = len(te.requests)
+            hosted = {"base_url": "https://api.example.com/v1", "model": "big"}
+            pack3 = self.store.create("Books three", teacher=hosted)
+            res = jobs.import_books(pack3, epub, settings={"teacher": hosted, "reader": settings["reader"]})
+            self.assertEqual(res["teacher"], f"gemma3:4b at {rd.url}")
+            self.assertTrue(any("wasn't given the book's text" in w and "proposes the facts too" in w
+                                for w in res["warnings"]), res["warnings"])
+            # allow_hosted lets a hosted reader be used; it never adds a second, hosted model for the facts
+            pack4 = self.store.create("Books four", teacher=hosted)
+            res = jobs.import_books(pack4, epub, settings={"teacher": hosted, "reader": settings["reader"]},
+                                    allow_hosted=True)
+            self.assertEqual(res["teacher"], f"gemma3:4b at {rd.url}")
+            # --no-teacher: no teacher, no facts
+            res = jobs.import_books(pack, epub, settings=settings, use_teacher=False)
+            self.assertIsNone(res["teacher"])
+            self.assertEqual(len(te.requests), n)
+
+    def test_a_named_reader_still_proposes_the_facts(self):
+        from periscope.packs import jobs
+        epub = make_epub(self.tmp / "godot.epub")
+        with StubOpenAI(teacher_reply) as rd, StubOpenAI(teacher_reply) as te:
+            pack = self.store.create("Books", teacher={"base_url": te.url, "model": "teacher"})
+            res = jobs.import_books(pack, epub, reader={"base_url": rd.url, "model": "vl"}, settings={})
+        self.assertEqual(res["teacher"], f"vl at {rd.url}", "a reader named alone proposes the facts, as before")
+        self.assertEqual(te.requests, [])
+
+
 # ====================================================================================== safety limits
 
 

@@ -255,7 +255,7 @@ describe('Workshop screen', { skip: pw ? false : 'Playwright is not installed (n
     await setTeacher('http://spark.tail1234.ts.net:8337/v1', 'qwen4-35b');
     await bookForm();
     assert.equal(await hasBox(), false);
-    assert.ok((await text('.ws-form .ws-priv')).includes('Vision’s local API server'));
+    assert.ok((await text('.ws-form .ws-priv')).includes('a Vision route. Periscope asks Vision first: if Vision says this route is hosted, or can’t say, the import stops and asks you here.'));
     await importBook('/home/me/books/a.epub');
     await page.waitForFunction(() => S.ws.last && /Read into/.test(S.ws.last.title));
     assert.equal(bookPosts().length, 1);
@@ -275,16 +275,16 @@ describe('Workshop screen', { skip: pw ? false : 'Playwright is not installed (n
     assert.deepEqual(bookPosts().map((x) => x.body.allow_hosted), [false, true]);
   });
 
-  test('the pack’s own teacher is the reader that counts', async (t) => {
+  test('the pack’s own helper (its teacher) is the reader that counts', async (t) => {
     engine.state.packs[1].meta.teacher = { base_url: 'https://hosted.example.com/v1', model: 'big' };
     if (!(await workshop(t))) return;
     await bookForm();
     assert.equal(await page.$eval('#wsBookTarget', (e) => e.value), 'my-godot-book');
     assert.ok(await hasBox());
     const note = await text('.ws-form .ws-priv.hosted');
-    assert.ok(note.includes('hosted.example.com') && note.includes('this pack’s teacher'), note);
+    assert.ok(note.includes('hosted.example.com') && note.includes('this pack’s helper'), note);
     await page.selectOption('#wsBookTarget', '__new');
-    assert.equal(await hasBox(), false, 'a new pack is read by your (local) teacher');
+    assert.equal(await hasBox(), false, 'a new pack is read by your (local) helper');
   });
 
   test('a double click starts one pack and one import, with typed paths or the native picker', async (t) => {
@@ -658,6 +658,582 @@ describe('Workshop screen', { skip: pw ? false : 'Playwright is not installed (n
     assert.ok((await toasts()).some((x) => /Saved HF_TOKEN for Hugging Face Jobs/.test(x)));
   });
 
+  /* ---- the Helpers panel: which helper ("teacher") and reader Periscope uses, and the forms that change them */
+  const VISION = 'http://127.0.0.1:8337/v1';
+  const hpLine = () => text('#ws-helpers .ws-hp-line');
+  const hpCard = (i) => page.$$eval('#ws-helpers .ws-hp-card', (cs, n) => cs[n].textContent.replace(/\s+/g, ' ').trim(), i);
+  async function hpRefresh(check) { await page.click('[data-ws="refresh"]'); await page.waitForFunction(check); }
+  async function hpForm(role) {
+    if (!(await page.$('#ws-helpers .ws-hp-cards'))) await page.click('[data-ws="hpToggle"]');
+    await page.click(`#ws-helpers [data-ws="hpForm"][data-for="${role}"]`);
+    await page.waitForSelector(`.ws-hp-form[data-role="${role}"]`);
+  }
+  // the form's listing for the URL it points at (wsHpList), once nothing is on its way for that URL
+  const hpListed = () => page.waitForFunction(() => S.ws.hp.form && wsHpList(S.ws.hp.form) && !wsHpListing(S.ws.hp.form));
+  const hpL = (fn) => page.waitForFunction(fn);
+  async function hpSave(re) {
+    const n = posts(re).length;
+    await page.click('[data-ws="hpSave"]');
+    assert.ok(await until(() => posts(re).length > n), 'nothing was saved');
+    await page.waitForFunction(() => !S.ws.hp.form && !document.querySelector('.ws-hp-form') && S.ws.loaded);
+    assert.equal(posts(re).length, n + 1);
+    return lastBody(re);
+  }
+  // every request body the engine got that holds `s`
+  const sentWith = (s) => engine.state.log.filter((x) => JSON.stringify(x.body).includes(s));
+
+  test('the Helpers panel says which helper and reader Periscope uses, and where each runs', async (t) => {
+    if (!(await workshop(t))) return;
+    assert.equal(await hpLine(), 'Helper: gemma3:27b · on this computer Reader: uses the helper Change');
+    assert.equal(await page.$('#ws-helpers .ws-hp-pack'), null, 'no pack ticked: no pack line');
+    Object.assign(engine.state, { teacher: { base_url: VISION, model: '' }, reader: { base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5vl:7b' } });
+    await hpRefresh(() => S.ws.loaded && S.ws.helpers.reader.saved);
+    assert.equal(await hpLine(), 'Helper: Vision’s main model · a Vision route Reader: qwen2.5vl:7b · on this computer Change');
+    // a cloud route set up in Vision, and a reader on another machine of yours
+    Object.assign(engine.state, { teacher: { base_url: VISION, model: 'kimi-for-coding' }, reader: { base_url: 'http://spark.local:8000/v1', model: 'qwen4-35b-a3b' } });
+    await hpRefresh(() => S.ws.loaded && S.ws.helpers.teacher.model === 'kimi-for-coding');
+    assert.equal(await hpLine(), 'Helper: kimi-for-coding · hosted, through Vision Reader: qwen4-35b-a3b · on your own network Change');
+    await page.click('[data-ws="hpToggle"]');
+    assert.equal(await text('[data-ws="hpToggle"]'), 'Done');
+    const helper = await hpCard(0), reader = await hpCard(1);
+    assert.ok(helper.includes('Proposes facts from PDFs and books (from books only when it runs on your machines), writes test questions, explains plans, and judges answers Godot can’t check.'), helper);
+    assert.ok(helper.includes('A hosted model (kimi-for-coding) through Vision: packs made from your books won’t send it pages or questions unless you allow it.'), helper);
+    assert.ok(reader.includes('Runs on your own network (spark.local:8000).') && reader.includes('Strands screen'), reader);
+    assert.ok(reader.includes('Reads book pages (EPUB, PDF, photos of pages), so it must be a model that can see images. The helper proposes the book’s facts when it runs on your machines; otherwise the reader does.'), 'the reader reads; a local helper proposes the facts');
+    // Vision's main model: the route decides, and Vision is asked before book pages go there
+    engine.state.teacher = { base_url: VISION, model: '' };
+    await hpRefresh(() => S.ws.loaded && S.ws.helpers.teacher.model === '');
+    assert.ok((await hpCard(0)).includes('A Vision route: book pages go there only if Vision says the route is private.'));
+    // a hosted reader: the Strands screen doesn't ask before sending it PDF pages, so the card says so
+    engine.state.reader = { base_url: 'https://api.example.com/v1', model: 'some-vision-model' };
+    await hpRefresh(() => S.ws.loaded && S.ws.helpers.reader.base_url === 'https://api.example.com/v1');
+    assert.ok((await hpCard(1)).includes('The Strands screen sends its PDF pages to this reader without asking first.'), await hpCard(1));
+  });
+
+  test('picking a Vision route saves it as the helper: POST /teacher {base_url: Vision’s server, model}', async (t) => {
+    if (!(await workshop(t))) return;
+    await hpForm('teacher');
+    assert.equal(await page.$eval('input[name="wsHpSrc"]:checked', (e) => e.value), 'other', 'the helper is on another server: the form starts there');
+    await page.check('input[name="wsHpSrc"][value="vision"]');
+    await hpListed();
+    assert.deepEqual(await page.$$eval('#wsHpRoute option', (os) => os.map((o) => [o.value, o.textContent])),
+      [['', 'Vision’s main model (qwen4-35b-a3b)'], ['kimi-for-coding', 'kimi-for-coding (Kimi for Coding) · hosted'], ['qwen4-35b-a3b', 'qwen4-35b-a3b · private'],
+        ['claude-sonnet-4-5', 'claude-sonnet-4-5 · hosted'], ['gemma3:27b', 'gemma3:27b · private']], 'Vision’s routes, with what Vision says of each');
+    assert.deepEqual(engine.state.listed.at(-1), { base_url: VISION, for: 'teacher', auth: 'none' });
+    assert.ok((await text('#wsHpListOut')).includes('Vision answers: 4 routes'));
+    assert.equal(posts(/^\/teacher$/).length, 0, 'listing saves nothing');
+    await page.selectOption('#wsHpRoute', 'kimi-for-coding');
+    assert.ok((await text('#wsHpPriv')).includes('A hosted model (kimi-for-coding) through Vision: packs made from your books won’t send it pages or questions unless you allow it.'));
+    assert.deepEqual(await hpSave(/^\/teacher$/), { base_url: VISION, model: 'kimi-for-coding' });
+    assert.ok(await shows('#ws-helpers .ws-hp-line', 'Helper: kimi-for-coding · hosted, through Vision'));
+    assert.equal(await page.evaluate(() => S.ws.teacher.model), 'kimi-for-coding', '“Explain” and the writer use the new helper');
+    assert.ok((await toasts()).includes('The helper is now kimi-for-coding through Vision'));
+    // opened again, the form starts on that route; Vision's main model is the first choice
+    await hpForm('teacher');
+    await hpListed();
+    assert.equal(await page.$eval('#wsHpRoute', (e) => e.value), 'kimi-for-coding');
+    await page.selectOption('#wsHpRoute', '');
+    assert.deepEqual(await hpSave(/^\/teacher$/), { base_url: VISION, model: '' });
+    assert.ok(await shows('#ws-helpers .ws-hp-line', 'Helper: Vision’s main model · a Vision route'));
+  });
+
+  test('another server with a key variable: base_url, model and api_key_env are saved, and no key is sent', async (t) => {
+    if (!(await workshop(t))) return;
+    await hpForm('teacher');
+    await page.fill('#wsHpUrl', 'https://api.moonshot.ai/v1');
+    await page.click('[data-ws="hpList"]');
+    await hpListed();
+    assert.equal(await text('#wsHpListOut'), "The server at https://api.moonshot.ai/v1 wants an API key, or didn't accept the one given (HTTP 401). Give the name of the environment variable that holds its key, or type the key.");
+    await page.fill('#wsHpKeyEnv', 'MOONSHOT_API_KEY');
+    await page.click('[data-ws="hpList"]');
+    await hpL(() => (wsHpList(S.ws.hp.form) || {}).models);
+    assert.deepEqual(engine.state.listed.at(-1), { base_url: 'https://api.moonshot.ai/v1', for: 'teacher', auth: 'variable' });
+    assert.deepEqual(await page.$$eval('#wsHpModels option', (os) => os.map((o) => o.value)), ['kimi-k2.5', 'kimi-k2-thinking'], 'the models are suggested');
+    assert.ok((await text('#wsHpListOut')).includes('api.moonshot.ai answers: 2 models'));
+    await page.fill('#wsHpModel', 'kimi-k2.5');
+    // where it would run, before it is saved: the hosted line, in the screen's words
+    assert.equal(await text('#wsHpPriv'), 'If you save this, it runs: Hosted at api.moonshot.ai: packs made from your books won’t send it pages or questions unless you allow it.');
+    const body = await hpSave(/^\/teacher$/);
+    assert.deepEqual(body, { base_url: 'https://api.moonshot.ai/v1', model: 'kimi-k2.5', api_key_env: 'MOONSHOT_API_KEY' });
+    assert.ok(!('api_key' in body), 'a key variable alone sends no key');
+    assert.ok(!posts(/^\/helpers\/models$/).some((x) => 'api_key' in x.body), 'nor does listing');
+    assert.ok(await shows('#ws-helpers .ws-hp-line', 'Helper: kimi-k2.5 · hosted at api.moonshot.ai'));
+    const card = await hpCard(0);
+    assert.ok(card.includes('Hosted at api.moonshot.ai: packs made from your books won’t send it pages or questions unless you allow it.'), card);
+    assert.ok(card.includes('Key variable MOONSHOT_API_KEY. Sent only to api.moonshot.ai.'), card);
+    // a key pasted in the variable box is refused, never sent
+    await hpForm('teacher');
+    const n = engine.state.log.length;
+    await page.fill('#wsHpKeyEnv', 'sk-live-abc123');
+    await page.click('[data-ws="hpSave"]');
+    await page.waitForTimeout(200);
+    assert.equal(engine.state.log.length, n, 'nothing was sent');
+    assert.ok((await toasts()).some((x) => x.startsWith('The API key variable is the NAME of an environment variable')), JSON.stringify(await toasts()));
+  });
+
+  test('a typed key is sent once, with Save; afterwards only the engine’s masked copy is on screen', async (t) => {
+    if (!(await workshop(t))) return;
+    const secret = 'sk-TEST_ONLY_moonshot_9f3e';
+    await hpForm('teacher');
+    assert.equal(await page.$eval('#wsHpKey', (e) => e.type), 'password');
+    assert.equal(await page.$eval('#wsHpKey', (e) => e.autocomplete), 'off');
+    assert.ok((await text('.ws-hp-form')).includes('A key typed here is saved in Periscope’s settings on this computer'));
+    await page.fill('#wsHpUrl', 'https://api.moonshot.ai/v1');
+    await page.fill('#wsHpModel', 'kimi-k2.5');
+    await page.fill('#wsHpKey', secret);
+    // a redraw of the form (Vision and back) keeps what was typed, without writing it into the page or the state
+    await page.check('input[name="wsHpSrc"][value="vision"]');
+    await hpListed();
+    await page.check('input[name="wsHpSrc"][value="other"]');
+    assert.equal(await page.$eval('#wsHpKey', (e) => e.value), secret);
+    assert.ok(!(await page.content()).includes(secret), 'not in the page’s HTML');
+    assert.ok(!(await page.evaluate(() => JSON.stringify(S.ws, (k, v) => (v instanceof Set ? [...v] : v)))).includes(secret), 'not in the screen’s state');
+    const body = await hpSave(/^\/teacher$/);
+    assert.deepEqual(body, { base_url: 'https://api.moonshot.ai/v1', model: 'kimi-k2.5', api_key_env: '', api_key: secret });
+    assert.deepEqual(sentWith(secret).map((x) => x.path), ['/teacher'], 'sent once, with Save');
+    assert.equal(engine.state.teacher.api_key, secret);
+    await page.waitForFunction(() => S.ws.helpers.teacher.api_key);
+    assert.ok((await hpCard(0)).includes('Key ••••••••9f3e, saved in Periscope’s settings on this computer'));
+    assert.ok(!(await page.content()).includes(secret), 'gone from the page');
+    assert.ok(!(await page.evaluate(() => JSON.stringify(S.ws, (k, v) => (v instanceof Set ? [...v] : v)) + wsHpTyped)).includes(secret), 'gone from the screen');
+    assert.ok(!(await page.evaluate(() => JSON.stringify(localStorage))).includes(secret), 'never saved in the window');
+    // opened again: the field is empty, the saved key shows masked; another model keeps it (no key sent)
+    await hpForm('teacher');
+    assert.equal(await page.$eval('#wsHpKey', (e) => e.value), '');
+    assert.ok((await page.$eval('#wsHpKey', (e) => e.placeholder)).includes('saved: ••••••••9f3e'));
+    await page.fill('#wsHpModel', 'kimi-k2-thinking');
+    const again = await hpSave(/^\/teacher$/);
+    assert.ok(!('api_key' in again), JSON.stringify(again));
+    assert.equal(engine.state.teacher.api_key, secret, 'the saved key is kept');
+    assert.equal(sentWith(secret).length, 1);
+  });
+
+  test('a listing that fails says so plainly: Vision off, a server that isn’t there, a bad URL', async (t) => {
+    engine.state.visionUp = false;
+    if (!(await workshop(t))) return;
+    await hpForm('teacher');
+    await page.check('input[name="wsHpSrc"][value="vision"]');
+    await hpListed();
+    // the engine's own sentence (jobs.list_models); a bare reason is put in one by the screen
+    assert.equal(await text('#wsHpListOut'), "Vision isn't answering at 127.0.0.1:8337 (connection refused). Is it running, with the Local API server on (Vision ▸ Settings ▸ General ▸ Local API server)?");
+    assert.equal(await page.evaluate(() => wsHpUnreachable('http://127.0.0.1:8337/v1', 'connection refused')), 'Vision isn’t answering at 127.0.0.1:8337: is it running with the Local API server on? (connection refused)');
+    assert.equal(await page.evaluate(() => wsHpUnreachable('http://spark.local:8000/v1', 'timed out')), 'Nothing answered at spark.local:8000 (timed out). Is the server running, and is the URL right (it usually ends in /v1)?');
+    assert.deepEqual(await page.$$eval('#wsHpRoute option', (os) => os.map((o) => o.textContent)), ['Vision’s main model'], 'Vision’s main model can still be chosen');
+    engine.state.visionUp = true;
+    await page.click('[data-ws="hpList"]');
+    await hpL(() => (wsHpList(S.ws.hp.form) || {}).reachable);
+    assert.ok((await text('#wsHpListOut')).includes('Vision answers: 4 routes'));
+    await page.check('input[name="wsHpSrc"][value="other"]');
+    await page.fill('#wsHpUrl', 'http://nowhere.local:9999/v1');
+    await page.click('[data-ws="hpList"]');
+    await hpL(() => String((wsHpList(S.ws.hp.form) || {}).base_url || '').includes('nowhere'));
+    assert.equal(await text('#wsHpListOut'), "Nothing is answering at http://nowhere.local:9999/v1 (connection refused). Is the server running, and is the address right? It usually ends in /v1.");
+    const [bb, ob, rb] = await Promise.all(['[data-ws="hpList"]', '#wsHpListOut', '.ws-hp-listrow'].map((sel) => page.$eval(sel, (e) => e.getBoundingClientRect().toJSON())));
+    assert.ok(ob.top >= bb.bottom - 1 && ob.width >= rb.width - 1, `the error has a row of its own, under the button (${JSON.stringify([bb, ob, rb])})`);
+    await page.fill('#wsHpUrl', 'ftp://files.local/v1');
+    assert.equal(await text('#wsHpListOut'), '', 'a listing for another URL is not shown');
+    await page.click('[data-ws="hpList"]');
+    await hpL(() => (wsHpList(S.ws.hp.form) || {}).err);
+    assert.equal(await text('#wsHpListOut'), "The server's address must start with http:// or https://", 'the engine’s words, which never quote what was typed');
+    assert.equal(posts(/^\/teacher$/).length, 0);
+  });
+
+  test('the reader: saved with POST /reader, and “Use the helper to read pages” clears it', async (t) => {
+    if (!(await workshop(t))) return;
+    await page.click('[data-ws="hpToggle"]');
+    const before = await hpCard(1);
+    assert.ok(before.includes('Not set: books use the helper to read pages and propose their facts, and the Strands screen reads only the text in a PDF (no page images, no questions) until you set one.'), before);
+    assert.equal(await page.$('[data-ws="hpUseHelper"]'), null, 'nothing to clear yet');
+    await hpForm('reader');
+    assert.equal(await page.$eval('#wsHpUrl', (e) => e.value), 'http://127.0.0.1:11434/v1');
+    await page.click('[data-ws="hpList"]');
+    await hpListed();
+    assert.deepEqual(engine.state.listed.at(-1), { base_url: 'http://127.0.0.1:11434/v1', for: 'reader', auth: 'none' });
+    await page.fill('#wsHpModel', 'qwen2.5vl:7b');
+    assert.deepEqual(await hpSave(/^\/reader$/), { base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5vl:7b', api_key_env: '' });
+    assert.ok(await shows('#ws-helpers .ws-hp-line', 'Reader: qwen2.5vl:7b · on this computer'));
+    assert.equal(posts(/^\/teacher$/).length, 0, 'the helper is left alone');
+    assert.ok((await hpCard(1)).includes('Runs on this computer (127.0.0.1:11434).'));
+    // a Vision route as the reader
+    await hpForm('reader');
+    await page.check('input[name="wsHpSrc"][value="vision"]');
+    await hpListed();
+    await page.selectOption('#wsHpRoute', 'qwen4-35b-a3b');
+    assert.deepEqual(await hpSave(/^\/reader$/), { base_url: VISION, model: 'qwen4-35b-a3b' });
+    assert.ok(await shows('#ws-helpers .ws-hp-line', 'Reader: qwen4-35b-a3b · a Vision route'));
+    // back to the helper
+    await page.click('#ws-helpers .ws-hp-card [data-ws="hpUseHelper"]');
+    assert.ok(await until(() => posts(/^\/reader$/).length === 3));
+    assert.deepEqual(lastBody(/^\/reader$/), { clear: true });
+    assert.ok(await shows('#ws-helpers .ws-hp-line', 'Reader: uses the helper'));
+    assert.equal(engine.state.reader, null);
+  });
+
+  test('only for this pack: POST /packs/{key}/helpers with no key, and “Use Periscope’s for this pack” sends null', async (t) => {
+    if (!(await workshop(t))) return;
+    await page.check('[data-wspack="my-godot-book"]');
+    await hpForm('teacher');
+    assert.equal(await text('label:has(#wsHpOnly)'), 'Only for this pack (My Godot book)');
+    await page.fill('#wsHpUrl', 'http://spark.local:8000/v1');
+    await page.fill('#wsHpModel', 'qwen4-35b-a3b');
+    await page.fill('#wsHpKeyEnv', 'SPARK_API_KEY');
+    await page.fill('#wsHpKey', 'sk-TEST_ONLY_never_in_a_pack');
+    await page.check('#wsHpOnly');
+    assert.equal(await page.$('#wsHpKey'), null, 'no key box for a pack: only a key variable');
+    assert.ok((await text('.ws-hp-form')).includes('Keys aren’t saved in a pack'));
+    assert.equal(await text('[data-ws="hpSave"]'), 'Save for My Godot book');
+    const body = await hpSave(/^\/packs\/my-godot-book\/helpers$/);
+    assert.deepEqual(body, { teacher: { base_url: 'http://spark.local:8000/v1', model: 'qwen4-35b-a3b', api_key_env: 'SPARK_API_KEY' } });
+    assert.ok(!('api_key' in body.teacher));
+    assert.deepEqual(sentWith('never_in_a_pack'), [], 'the key typed before ticking the box went nowhere');
+    assert.equal(posts(/^\/teacher$/).length, 0, 'Periscope’s helper is left alone');
+    assert.deepEqual(engine.state.packs[1].meta.teacher, { base_url: 'http://spark.local:8000/v1', model: 'qwen4-35b-a3b', api_key_env: 'SPARK_API_KEY' });
+    assert.ok(await shows('#ws-helpers', 'This pack (My Godot book) uses its own helper: qwen4-35b-a3b at spark.local:8000'));
+    assert.ok((await hpLine()).startsWith('Helper: gemma3:27b · on this computer'), 'the Periscope-wide helper is unchanged');
+    // its own reader, a Vision route
+    await hpForm('reader');
+    await page.check('input[name="wsHpSrc"][value="vision"]');
+    await hpListed();
+    await page.selectOption('#wsHpRoute', 'qwen4-35b-a3b');
+    await page.check('#wsHpOnly');
+    assert.deepEqual(await hpSave(/^\/packs\/my-godot-book\/helpers$/), { reader: { base_url: VISION, model: 'qwen4-35b-a3b' } });
+    assert.ok(await shows('#ws-helpers', 'This pack (My Godot book) uses its own reader: qwen4-35b-a3b through Vision'));
+    // back to Periscope's, one at a time
+    await page.click('#ws-helpers [data-ws="hpPackClear"][data-for="teacher"]');
+    assert.ok(await until(() => posts(/^\/packs\/my-godot-book\/helpers$/).length === 3));
+    assert.deepEqual(lastBody(/^\/packs\/my-godot-book\/helpers$/), { teacher: null });
+    await page.waitForFunction(() => !document.querySelector('#ws-helpers [data-ws="hpPackClear"][data-for="teacher"]'));
+    assert.equal(engine.state.packs[1].meta.teacher, undefined);
+    assert.ok(await shows('#ws-helpers', 'uses its own reader'), 'its reader stays');
+    await page.click('#ws-helpers [data-ws="hpPackClear"][data-for="reader"]');
+    assert.ok(await until(() => posts(/^\/packs\/my-godot-book\/helpers$/).length === 4));
+    assert.deepEqual(lastBody(/^\/packs\/my-godot-book\/helpers$/), { reader: null });
+    await page.waitForFunction(() => !document.querySelector('#ws-helpers .ws-hp-pack'));
+  });
+
+  test('the book-import note names Periscope’s saved reader when there is one, ahead of a hosted helper', async (t) => {
+    engine.state.teacher = { base_url: VISION, model: 'kimi-for-coding' };   // a cloud route set up in Vision
+    if (!(await workshop(t))) return;
+    await bookForm();
+    assert.equal(await page.$eval('#wsBookTarget', (e) => e.value), 'my-godot-book');
+    assert.ok(await hasBox(), 'with no reader, the hosted helper would read the pages');
+    assert.ok((await text('.ws-form .ws-priv.hosted')).includes('kimi-for-coding at 127.0.0.1:8337 (your helper)'));
+    await hpForm('reader');
+    await page.fill('#wsHpModel', 'qwen2.5vl:7b');
+    await hpSave(/^\/reader$/);
+    await page.waitForFunction(() => S.ws.helpers.reader.saved && !document.querySelector('#wsAllowHosted'));
+    assert.equal(await text('.ws-form .ws-priv'), 'Pages are read by qwen2.5vl:7b at 127.0.0.1:11434 (your reader), on this computer.');
+    await page.selectOption('#wsBookTarget', '__new');
+    assert.ok((await text('.ws-form .ws-priv')).startsWith('Pages are read by qwen2.5vl:7b at 127.0.0.1:11434 (your reader)'), 'a new pack too');
+    await page.selectOption('#wsBookTarget', 'my-godot-book');
+    await importBook('/home/me/books/a.epub');
+    await page.waitForFunction(() => S.ws.last && /Read into/.test(S.ws.last.title));
+    assert.equal(bookPosts().at(-1).body.allow_hosted, false);
+    // the pack's own reader comes first
+    engine.state.packs[1].meta.reader = { base_url: 'http://spark.local:8000/v1', model: 'qwen2.5vl:72b' };
+    await hpRefresh(() => S.ws.loaded && S.ws.hpack['my-godot-book'].reader);
+    await bookForm();
+    assert.equal(await text('.ws-form .ws-priv'), 'Pages are read by qwen2.5vl:72b at spark.local:8000 (this pack’s reader), on your own network.');
+  });
+
+  test('an engine without the helper routes: the helper is still shown, and the book note still works', async (t) => {
+    engine.state.helpersRoute = false;
+    engine.state.packs[1].meta.teacher = { base_url: 'https://hosted.example.com/v1', model: 'big' };
+    if (!(await workshop(t))) return;
+    const line = await hpLine();
+    assert.ok(line.startsWith('Helper: gemma3:27b · on this computer') && line.includes('To change it here, update Periscope’s engine.'), line);
+    assert.ok(!line.includes('/helpers') && !line.includes('Try again'), 'no route path, nothing to try again: the engine is older');
+    assert.equal(await page.$('[data-ws="hpToggle"]'), null);
+    assert.ok(!(await toasts()).some((x) => x.includes('/helpers')), 'no error toast on every load');
+    assert.equal(await page.evaluate(() => wsHpAsk({ base_url: 'http://spark.local:8000/v1' }).then(() => '', (e) => e.message)), 'This Periscope engine can’t list a server’s models yet. Update the engine, then try again.', 'no route path');
+    await bookForm();
+    assert.ok(await hasBox());
+    assert.ok((await text('.ws-form .ws-priv.hosted')).includes('big at hosted.example.com (this pack’s helper)'));
+    await page.selectOption('#wsBookTarget', '__new');
+    assert.ok((await text('.ws-form .ws-priv')).startsWith('Pages are read by gemma3:27b at 127.0.0.1:11434 (your helper)'));
+  });
+
+  /* ---- the Helpers panel: regressions from the review */
+  test('a pack’s own helper left on “Vision’s main model” would use Periscope’s named route: the form says so and won’t save it', async (t) => {
+    engine.state.teacher = { base_url: VISION, model: 'kimi-for-coding' };
+    if (!(await workshop(t))) return;
+    await page.check('[data-wspack="my-godot-book"]');
+    await hpForm('teacher');
+    await hpListed();   // the helper is a Vision route: the form starts there, and asks Vision
+    await page.selectOption('#wsHpRoute', '');
+    await page.check('#wsHpOnly');
+    const clash = 'Periscope’s helper uses the Vision route kimi-for-coding, so this pack would use kimi-for-coding too, not Vision’s main model. Pick the route by name (Vision’s main model is qwen4-35b-a3b now).';
+    assert.equal(await text('#wsHpPriv'), clash, 'said before Save');
+    await page.click('[data-ws="hpSave"]');
+    await page.waitForFunction((c) => window.__toasts.includes(c), clash);
+    assert.equal(posts(/^\/packs\/my-godot-book\/helpers$/).length, 0, 'nothing saved');
+    // Periscope-wide, Vision's main model is what it says
+    await page.uncheck('#wsHpOnly');
+    assert.ok((await text('#wsHpPriv')).includes('A Vision route: book pages go there only if Vision says the route is private.'));
+    // for the pack, the route picked by name; the toast says what the engine will run, from its answer
+    await page.check('#wsHpOnly');
+    await page.selectOption('#wsHpRoute', 'qwen4-35b-a3b');
+    assert.deepEqual(await hpSave(/^\/packs\/my-godot-book\/helpers$/), { teacher: { base_url: VISION, model: 'qwen4-35b-a3b' } });
+    assert.ok((await toasts()).includes('My Godot book now uses its own helper: qwen4-35b-a3b through Vision'));
+    assert.ok(await shows('#ws-helpers', 'This pack (My Godot book) uses its own helper: qwen4-35b-a3b through Vision · a Vision route'));
+    assert.equal(await page.evaluate(() => wsHpSaidWhere(wsHpSavedAs({ teacher: { base_url: 'http://127.0.0.1:8337/v1', model: '', effective: { base_url: 'http://127.0.0.1:8337/v1', model: 'kimi-for-coding' } } }, 'teacher', 'p'))),
+      'kimi-for-coding through Vision', 'a pack helper’s “effective” model, not what was sent');
+  });
+
+  test('while a save is on its way nothing in the panel can change, and its answer closes only its own form', async (t) => {
+    if (!(await workshop(t))) return;
+    engine.state.helperDelayMs = 800;
+    await hpForm('teacher');
+    await page.fill('#wsHpModel', 'gemma3:4b');
+    await page.click('[data-ws="hpSave"]');
+    await page.waitForFunction(() => S.ws.hp.form && S.ws.hp.form.saving && document.querySelector('.ws-hp-fs[disabled]'));
+    assert.equal(await text('[data-ws="hpSave"]'), 'Saving…');
+    for (const sel of ['#wsHpUrl', '#wsHpModel', '#wsHpKeyEnv', '#wsHpKey', '#wsHpSrc-vision', '#wsHpCancel', '[data-ws="hpList"]']) assert.ok(await page.$eval(sel, (e) => e.matches(':disabled')), `${sel} is held`);
+    assert.ok(await page.$eval('#wsHpChange-reader', (e) => e.disabled), 'no other form can be opened');
+    assert.ok(await page.$eval('#wsHpToggle', (e) => e.disabled));
+    await page.click('#wsHpChange-reader', { force: true });
+    assert.equal(await page.evaluate(() => S.ws.hp.form.role), 'teacher', 'the click did nothing');
+    // a form open when the answer arrives (had one been opened some other way) stays open, with what was typed in it
+    await page.evaluate(() => { S.ws.hp.form = { ...S.ws.hp.form, role: 'reader', saving: false }; wsHpTyped = 'typed-while-saving'; });
+    await page.waitForFunction(() => !S.ws.hp.busy && S.ws.loaded && S.ws.helpers.teacher.model === 'gemma3:4b');
+    assert.equal(await page.evaluate(() => S.ws.hp.form && S.ws.hp.form.role), 'reader');
+    assert.equal(await page.evaluate(() => wsHpTyped), 'typed-while-saving');
+    assert.equal(posts(/^\/teacher$/).length, 1);
+    await page.click('[data-ws="hpCancel"]');
+    assert.equal(await page.evaluate(() => wsHpTyped), '', 'Cancel drops it');
+  });
+
+  test('a passing failure to read the helpers keeps the last answer on screen, with Try again', async (t) => {
+    if (!(await workshop(t))) return;
+    engine.state.helpersFail = 500;
+    await hpForm('teacher');
+    await page.fill('#wsHpModel', 'gemma3:4b');
+    await page.click('[data-ws="hpSave"]');
+    assert.ok(await shows('#ws-helpers .ws-hp-stale', 'Couldn’t read the helpers again (the engine answered HTTP 500 Internal Server Error), so this is what they were last time.'));
+    assert.ok((await toasts()).includes('The helper is now gemma3:4b at 127.0.0.1:11434'));
+    assert.ok((await hpLine()).startsWith('Helper: gemma3:27b · on this computer'), 'the last good answer');
+    assert.ok(!(await text('#ws-helpers')).includes('update Periscope’s engine'), 'not taken for an older engine');
+    assert.ok(await page.$('#wsHpToggle'), 'the panel can still be opened and closed');
+    engine.state.helpersFail = 0;
+    await page.click('#ws-helpers [data-ws="hpRetry"]');
+    assert.ok(await shows('#ws-helpers .ws-hp-line', 'Helper: gemma3:4b · on this computer'));
+    assert.equal(await page.$('#ws-helpers .ws-hp-stale'), null);
+    // failing from the start: said plainly, with Try again
+    engine.state.helpersFail = 500;
+    await ctx.close(); ctx = null;
+    if (!(await workshop(t))) return;
+    const line = await hpLine();
+    assert.ok(line.includes('Couldn’t read the helpers: the engine answered HTTP 500 Internal Server Error') && line.includes('Try again') && !line.includes('update'), line);
+    engine.state.helpersFail = 0;
+    await page.click('#ws-helpers [data-ws="hpRetry"]');
+    assert.ok(await shows('#ws-helpers .ws-hp-line', 'Reader: uses the helper'));
+  });
+
+  test('a slow listing is shown for its own server only, and switching to Vision meanwhile still asks Vision', async (t) => {
+    if (!(await workshop(t))) return;
+    await hpForm('teacher');
+    await page.fill('#wsHpUrl', 'http://slow.local:8000/v1');
+    await page.click('[data-ws="hpList"]');
+    assert.ok(await shows('#wsHpListOut', 'Asking slow.local:8000 for its models…'));
+    // another URL typed meanwhile: nothing is said to be on its way for it, and it can be listed
+    await page.fill('#wsHpUrl', 'http://spark.local:8000/v1');
+    assert.equal(await text('#wsHpListOut'), '');
+    assert.equal(await page.$eval('[data-ws="hpList"]', (e) => e.disabled), false);
+    await page.fill('#wsHpUrl', 'http://slow.local:8000/v1');
+    // Vision, while the slow one is still on its way: Vision is asked at once
+    await page.check('#wsHpSrc-vision');
+    await hpListed();
+    assert.ok((await text('#wsHpListOut')).includes('Vision answers: 4 routes'));
+    assert.equal((await page.$$('#wsHpRoute option')).length, 5);
+    // back to the slow server: its answer is shown for it when it comes
+    await page.check('#wsHpSrc-other');
+    assert.ok(await shows('#wsHpListOut', 'slow.local:8000 answers: 1 model'));
+    assert.deepEqual(engine.state.listed.map((x) => x.base_url).sort(), [VISION, 'http://slow.local:8000/v1'].sort());
+  });
+
+  test('pointing the helper elsewhere says first that the saved key will be forgotten, for another server and for Vision', async (t) => {
+    if (!(await workshop(t))) return;
+    await hpForm('teacher');
+    await page.fill('#wsHpUrl', 'https://api.moonshot.ai/v1');
+    await page.fill('#wsHpModel', 'kimi-k2.5');
+    await page.fill('#wsHpKey', 'sk-TEST_ONLY_note_wxyz');
+    await hpSave(/^\/teacher$/);
+    await hpForm('teacher');
+    assert.ok((await text('#wsHpKeyNote')).startsWith('Forget the saved key ••••••••wxyz'), 'the same server keeps it unless you say');
+    const note = 'Saving this forgets the key ••••••••wxyz saved for api.moonshot.ai: a key is only ever sent to the server it was saved for.';
+    await page.fill('#wsHpUrl', 'http://spark.local:8000/v1');
+    assert.equal(await text('#wsHpKeyNote'), note);
+    await page.check('#wsHpSrc-vision');
+    await hpListed();
+    assert.equal(await text('#wsHpKeyNote'), note, 'a Vision route too');
+    await hpSave(/^\/teacher$/);
+    assert.equal(engine.state.teacher.api_key, '', 'and it was forgotten');
+  });
+
+  test('a key variable saved for one server isn’t carried to another: the form says so, for a pack and for Periscope’s helper', async (t) => {
+    engine.state.teacher = { base_url: 'https://api.moonshot.ai/v1', model: 'kimi-k2.5', api_key_env: 'MOONSHOT_API_KEY' };
+    if (!(await workshop(t))) return;
+    await page.check('[data-wspack="my-godot-book"]');
+    await hpForm('teacher');
+    assert.equal(await page.$eval('#wsHpKeyEnv', (e) => e.value), 'MOONSHOT_API_KEY', 'filled from Periscope’s helper');
+    await page.check('#wsHpOnly');
+    await page.fill('#wsHpUrl', 'http://spark.local:8000/v1');
+    await page.fill('#wsHpModel', 'qwen4-35b-a3b');
+    const carried = 'The key variable MOONSHOT_API_KEY is the one saved for Periscope’s helper at api.moonshot.ai, so Periscope won’t send its key to this server. Name the variable that holds this server’s key, or leave it empty.';
+    assert.equal(await text('#wsHpKeyNote'), carried, 'said before Save');
+    await page.click('[data-ws="hpSave"]');
+    await page.waitForFunction((c) => window.__toasts.includes(c), carried);
+    assert.equal(posts(/^\/packs\/my-godot-book\/helpers$/).length, 0, 'nothing sent: the engine would refuse it');
+    await page.fill('#wsHpKeyEnv', '');
+    assert.equal(await text('#wsHpKeyNote'), '');
+    assert.deepEqual(await hpSave(/^\/packs\/my-godot-book\/helpers$/), { teacher: { base_url: 'http://spark.local:8000/v1', model: 'qwen4-35b-a3b', api_key_env: '' } });
+    // Periscope's own helper on another server: the variable is forgotten even when the form still holds it
+    await hpForm('teacher');
+    await page.fill('#wsHpUrl', 'http://spark.local:8000/v1');
+    assert.equal(await text('#wsHpKeyNote'), 'Saving this forgets the key variable MOONSHOT_API_KEY saved for api.moonshot.ai: a key is only ever sent to the server it was saved for. To use MOONSHOT_API_KEY with this server too, give it again after saving.');
+    await page.fill('#wsHpKeyEnv', 'SPARK_API_KEY');
+    assert.equal(await text('#wsHpKeyNote'), '', 'another variable: nothing saved is lost that isn’t replaced');
+    await page.fill('#wsHpKeyEnv', 'MOONSHOT_API_KEY');
+    await page.fill('#wsHpModel', 'qwen4-35b-a3b');
+    await hpSave(/^\/teacher$/);
+    assert.equal(engine.state.teacher.api_key_env, '', 'forgotten, as the form said');
+  });
+
+  test('where each runs: a pack’s own helper and reader, a server on this computer, a Vision route Vision calls hosted', async (t) => {
+    engine.state.packs[1].meta.teacher = { base_url: VISION, model: 'kimi-for-coding' };
+    engine.state.packs[1].meta.reader = { base_url: 'http://spark.local:8000/v1', model: 'qwen2.5vl:72b' };
+    engine.state.teacher = { base_url: 'http://127.0.0.1:4000/v1', model: 'openrouter/auto' };
+    engine.state.visionExtra = [{ id: 'my-cloud-route', name: 'my-cloud-route', main: false, private: false }];
+    if (!(await workshop(t))) return;
+    await page.check('[data-wspack="my-godot-book"]');
+    assert.ok(await shows('#ws-helpers', 'This pack (My Godot book) uses its own helper: kimi-for-coding through Vision · hosted'));
+    assert.ok(await shows('#ws-helpers', 'This pack (My Godot book) uses its own reader: qwen2.5vl:72b at spark.local:8000 · on your own network'));
+    assert.deepEqual(await page.$$eval('#ws-helpers .ws-hp-pack .ws-hp-where', (es) => es.map((e) => [e.textContent, e.classList.contains('hosted')])), [['hosted', true], ['on your own network', false]]);
+    // a server on this computer is named, without claiming nothing leaves it
+    await page.click('#wsHpToggle');
+    const card = await hpCard(0);
+    assert.ok(card.includes('Runs on this computer (127.0.0.1:4000).') && !card.includes('nothing leaves'), card);
+    // a Vision route with an ordinary name that Vision's own list calls hosted
+    await hpForm('teacher');
+    await page.check('#wsHpSrc-vision');
+    await hpListed();
+    await page.selectOption('#wsHpRoute', 'my-cloud-route');
+    assert.equal(await text('#wsHpPriv'), 'If you save this, it runs: A hosted model (my-cloud-route) through Vision (Vision lists it as hosted): packs made from your books won’t send it pages or questions unless you allow it.');
+    await hpSave(/^\/teacher$/);
+    assert.ok(await shows('#ws-helpers .ws-hp-line', 'Helper: my-cloud-route · hosted, through Vision'));
+  });
+
+  test('the key variable is checked when it is used or left, not while it is typed; a model must be named', async (t) => {
+    if (!(await workshop(t))) return;
+    await hpForm('teacher');
+    await page.fill('#wsHpUrl', 'https://api.moonshot.ai/v1');
+    await page.fill('#wsHpKeyEnv', 'MOONSHOT-AP');
+    await page.evaluate(() => wsRefresh());   // a redraw (a job's progress, a ticked pack) while it is typed
+    assert.equal(await page.$eval('#wsHpKeyEnv', (e) => e.value), 'MOONSHOT-AP', 'a half-typed name survives a redraw');
+    assert.equal(await text('#wsHpEnvWhy'), '');
+    await page.press('#wsHpKeyEnv', 'Tab');   // left: checked, and cleared
+    assert.equal(await page.$eval('#wsHpKeyEnv', (e) => e.value), '');
+    assert.equal(await page.evaluate(() => S.ws.hp.form.keyEnv), '');
+    const n = engine.state.log.length, why = 'A variable’s name uses only letters, digits and _ (like MOONSHOT_API_KEY). What was typed there was cleared.';
+    await page.click('[data-ws="hpSave"]');
+    assert.ok(await shows('#wsHpEnvWhy', why));
+    assert.ok((await toasts()).includes(why));
+    assert.equal(engine.state.log.length, n, 'Save stopped to say why, and sent nothing');
+    // a key pasted there and used at once (Enter lists the models): cleared from the field and the state at once
+    await page.fill('#wsHpKeyEnv', 'sk-TEST_ONLY_pasted_in_the_wrong_box');
+    await page.press('#wsHpKeyEnv', 'Enter');
+    assert.equal(await page.$eval('#wsHpKeyEnv', (e) => e.value), '');
+    assert.ok(!(await page.evaluate(() => JSON.stringify(S.ws, (k, v) => (v instanceof Set ? [...v] : v)))).includes('pasted_in_the_wrong_box'));
+    assert.ok(await shows('#wsHpEnvWhy', 'a key goes in the Key box'));
+    assert.equal(engine.state.log.length, n, 'nothing listed');
+    // no model: refused, nothing sent
+    await page.fill('#wsHpModel', '');
+    await page.click('[data-ws="hpSave"]');
+    await page.waitForFunction(() => window.__toasts.some((x) => x.startsWith('Name the model to use on that server')));
+    assert.equal(engine.state.log.length, n, 'nothing sent');
+  });
+
+  test('the form works from the keyboard: labels, focus, Enter and Escape', async (t) => {
+    if (!(await workshop(t))) return;
+    await page.focus('#wsHpToggle');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#wsHpChange-teacher');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'wsHpToggle', 'focus stays on Change / Done');
+    await page.focus('#wsHpChange-teacher');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.ws-hp-form[data-role="teacher"]');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'wsHpUrl', 'the first field has focus');
+    const form = page.locator('.ws-hp-form');
+    for (const [label, id] of [['Server URL', 'wsHpUrl'], ['Model', 'wsHpModel'], ['Key’s variable name', 'wsHpKeyEnv'], ['Key', 'wsHpKey']]) assert.equal(await form.getByLabel(label, { exact: true }).getAttribute('id'), id, label);
+    assert.equal(await form.getByRole('group', { name: 'Source' }).count(), 1);
+    assert.equal(await form.getByRole('radio', { name: 'A Vision route' }).getAttribute('id'), 'wsHpSrc-vision');
+    // arrow keys switch the source and keep focus on it
+    await page.focus('#wsHpSrc-other');
+    await page.keyboard.press('ArrowLeft');
+    await page.waitForFunction(() => S.ws.hp.form.src === 'vision');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'wsHpSrc-vision');
+    assert.equal(await form.getByLabel('Route', { exact: true }).getAttribute('id'), 'wsHpRoute');
+    await hpListed();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForFunction(() => S.ws.hp.form.src === 'other');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'wsHpSrc-other');
+    // Enter in the URL lists the models; Enter in Model saves; focus goes back to the button that opened the form
+    await page.fill('#wsHpUrl', 'http://spark.local:8000/v1');
+    await page.press('#wsHpUrl', 'Enter');
+    await hpListed();
+    assert.ok((await text('#wsHpListOut')).includes('spark.local:8000 answers: 2 models'));
+    await page.fill('#wsHpModel', 'qwen4-35b-a3b');
+    await page.press('#wsHpModel', 'Enter');
+    await page.waitForFunction(() => !S.ws.hp.form && S.ws.helpers.teacher.model === 'qwen4-35b-a3b' && document.activeElement.id === 'wsHpChange-teacher');
+    assert.deepEqual(lastBody(/^\/teacher$/), { base_url: 'http://spark.local:8000/v1', model: 'qwen4-35b-a3b', api_key_env: '' });
+    // Escape cancels
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.ws-hp-form');
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !S.ws.hp.form);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'wsHpChange-teacher');
+    assert.equal(posts(/^\/teacher$/).length, 1);
+  });
+
+  test('a double click on “Use the helper” or “Use Periscope’s for this pack” sends one request', async (t) => {
+    engine.state.reader = { base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5vl:7b' };
+    engine.state.packs[1].meta.teacher = { base_url: 'http://spark.local:8000/v1', model: 'qwen4-35b-a3b', api_key_env: '' };
+    engine.state.helperDelayMs = 300;
+    if (!(await workshop(t))) return;
+    await page.check('[data-wspack="my-godot-book"]');
+    await page.click('#wsHpToggle');
+    await page.dblclick('#ws-helpers .ws-hp-card [data-ws="hpUseHelper"]');
+    assert.ok(await shows('#ws-helpers .ws-hp-line', 'Reader: uses the helper'));
+    assert.equal(posts(/^\/reader$/).length, 1);
+    assert.equal((await toasts()).filter((x) => x === 'Books now use the helper to read pages').length, 1);
+    await page.dblclick('#ws-helpers [data-ws="hpPackClear"][data-for="teacher"]');
+    await page.waitForFunction(() => !document.querySelector('#ws-helpers .ws-hp-pack'));
+    assert.equal(posts(/^\/packs\/my-godot-book\/helpers$/).length, 1);
+    assert.equal((await toasts()).filter((x) => x === 'My Godot book now uses Periscope’s helper').length, 1);
+  });
+
+  test('“Only for this pack” shows that pack’s own helper, and goes with the pack', async (t) => {
+    engine.state.packs[1].meta.teacher = { base_url: 'http://spark.local:8000/v1', model: 'qwen4-35b-a3b', api_key_env: 'SPARK_API_KEY' };
+    if (!(await workshop(t))) return;
+    await page.check('[data-wspack="my-godot-book"]');
+    await hpForm('teacher');
+    const fields = () => page.evaluate(() => ['#wsHpUrl', '#wsHpModel', '#wsHpKeyEnv'].map((s) => document.querySelector(s).value));
+    assert.deepEqual(await fields(), ['http://127.0.0.1:11434/v1', 'gemma3:27b', ''], 'Periscope’s own helper first');
+    await page.check('#wsHpOnly');
+    assert.deepEqual(await fields(), ['http://spark.local:8000/v1', 'qwen4-35b-a3b', 'SPARK_API_KEY'], 'the pack’s own');
+    await page.uncheck('#wsHpOnly');
+    assert.deepEqual(await fields(), ['http://127.0.0.1:11434/v1', 'gemma3:27b', ''], 'unticked: Periscope’s again');
+    // ticked, then the pack unticked: the box goes, and doesn't come back ticked with the pack
+    await page.check('#wsHpOnly');
+    await page.uncheck('[data-wspack="my-godot-book"]');
+    assert.equal(await page.$('#wsHpOnly'), null);
+    assert.ok(await page.$('#wsHpKey'), 'Periscope’s own again: the key box is back');
+    assert.deepEqual(await fields(), ['http://127.0.0.1:11434/v1', 'gemma3:27b', '']);
+    await page.check('[data-wspack="my-godot-book"]');
+    assert.equal(await page.$eval('#wsHpOnly', (e) => e.checked), false);
+    assert.ok(await page.$('#wsHpKey'));
+  });
+
   test('wsReaderPrivacy matches the engine’s reader_privacy and is_local_url', async (t) => {
     const py = process.env.PERISCOPE_PY || 'python3';
     const cases = [
@@ -678,19 +1254,98 @@ describe('Workshop screen', { skip: pw ? false : 'Playwright is not installed (n
       ['127.0.0.1:8000', ''], ['localhost:11434/v1', ''], ['api.example.com/v1', ''], ['', ''], ['http://[localhost]/v1', ''], ['http://[127.0.0.1]/v1', ''],
       ['http://user@10.0.0.2:8000/v1', ''], ['http://[x]@example.com/v1', ''], ['http://127.0.0.1:99999/v1', ''], ['http://127.0.0.1:abc/v1', ''],
       ['http://[::1/v1', ''], ['http://a]b/v1', ''], ['http://[v1.fe]/v1', ''], ['spark:8000//v1', ''],
+      // books._shown_url: no user:password@, ?query or #fragment in what is shown (a key can hide there)
+      ['http://user:sk-hidden-123456@10.0.0.2:8000/v1?key=sk-abc#frag', ''], ['https://api.example.com/v1?api_key=sk-x', 'gpt-5'], ['HTTP://Spark:8000/v1#x', ''],
     ];
     let want;
     try {
       const src = 'import json, sys\nsys.path.insert(0, sys.argv[1])\nfrom periscope.packs.books import reader_privacy, is_local_url\n'
-        + 'print(json.dumps([{"is_local": is_local_url(u), **{k: v for k, v in reader_privacy({"base_url": u, "model": m}).items() if k in ("local", "host", "warning")}} for u, m in json.load(sys.stdin)]))';
+        + 'print(json.dumps([{"is_local": is_local_url(u), **{k: v for k, v in reader_privacy({"base_url": u, "model": m}).items() if k in ("local", "host", "warning", "url")}} for u, m in json.load(sys.stdin)]))';
       want = JSON.parse(execFileSync(py, ['-I', '-c', src, ENGINE_DIR], { input: JSON.stringify(cases), encoding: 'utf8', timeout: 60000 }));
     } catch (e) { t.skip(`the engine's Python isn't usable here (${py}: ${String(e.message).split('\n')[0]}); set PERISCOPE_PY`); return; }
     if (!(await open(t))) return;
-    const got = await page.evaluate((cases) => cases.map(([u, m]) => { const p = wsReaderPrivacy({ base_url: u, model: m }); return { is_local: wsIsLocalUrl(u), local: p.local, host: p.host, warning: p.warning != null }; }), cases);
-    const norm = (x) => ({ is_local: x.is_local, local: x.local, host: x.host, warning: x.warning != null && x.warning !== false });
+    const got = await page.evaluate((cases) => cases.map(([u, m]) => { const p = wsReaderPrivacy({ base_url: u, model: m }); return { is_local: wsIsLocalUrl(u), local: p.local, host: p.host, url: p.url, warning: p.warning != null }; }), cases);
+    const norm = (x) => ({ is_local: x.is_local, local: x.local, host: x.host, url: x.url, warning: x.warning != null && x.warning !== false });
     const diff = cases.map((c, i) => ({ c, got: norm(got[i]), want: norm(want[i]) }))
       .filter((x) => JSON.stringify(x.got) !== JSON.stringify(x.want));
     assert.deepEqual(diff, [], JSON.stringify(diff, null, 1));
+  });
+});
+
+/* ------------------------------------------------------------------ the stub's helper routes against the engine's */
+// The same requests to the stub and to the real engine (FastAPI's TestClient in scratch folders, $PERISCOPE_PY, else
+// python3; skipped, saying why, when that Python can't run the engine): every answer must match, status and body,
+// so the screen tests above drive the shapes and error texts the engine really sends. Vision's own listing is left
+// out (a Vision running on this computer would answer it); the 404's folder differs by machine, so only its start
+// is compared.
+describe('stub engine', () => {
+  test('the helper routes answer as the engine’s do: statuses, shapes, values and error texts', async (t) => {
+    const py = process.env.PERISCOPE_PY || 'python3';
+    const steps = [
+      ['POST', '/teacher', { base_url: 'http://127.0.0.1:11434/v1', model: 'gemma3:27b' }],
+      ['GET', '/helpers'], ['GET', '/helpers?pack=my-godot-book'], ['GET', '/helpers?pack=nope'],
+      ['POST', '/teacher', { base_url: 'https://api.moonshot.ai/v1', model: 'kimi-k2.5', api_key: 'sk-secret-1234abcd' }], ['GET', '/teacher'],
+      ['POST', '/teacher', { model: 'kimi-k2-thinking', api_key: '••••••••abcd' }], ['POST', '/teacher', { api_key_env: 'sk-pasted-key-123456' }],
+      ['POST', '/teacher', { base_url: 'ftp://x/v1' }], ['GET', '/helpers'],
+      ['POST', '/reader', {}], ['POST', '/reader', { base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5vl:7b' }], ['POST', '/reader', { api_key_env: 'sk-pasted key' }],
+      ['POST', '/reader', { base_url: 'ftp://x' }], ['POST', '/reader', { model: 5 }], ['POST', '/reader', { base_url: 'http://127.0.0.1:8337/v1', model: 'gemma3:27b' }],
+      ['GET', '/helpers?pack=my-godot-book'], ['POST', '/reader', { clear: true }],
+      ['POST', '/helpers/models', { base_url: 'ftp://x' }], ['POST', '/helpers/models', {}], ['POST', '/helpers/models', { base_url: 'http://127.0.0.1:9/v1', for: 'bogus' }],
+      ['POST', '/helpers/models', { base_url: 'http://127.0.0.1:9/v1', api_key_env: 'sk-abc def' }], ['POST', '/helpers/models', { base_url: 'http://127.0.0.1:9/v1', for: 'reader' }],
+      ['POST', '/packs/my-godot-book/helpers', { teacher: { base_url: 'http://spark.local:8000/v1', model: 'x', api_key: 'sk-nope-12345678' } }],
+      ['POST', '/packs/my-godot-book/helpers', {}], ['POST', '/packs/my-godot-book/helpers', { teacher: { model: 'x' } }],
+      ['POST', '/packs/my-godot-book/helpers', { teacher: { base_url: 'ftp://x', model: 'x' } }],
+      ['POST', '/packs/my-godot-book/helpers', { reader: { base_url: 'http://spark.local:8000/v1', api_key_env: 'a b' } }],
+      ['POST', '/packs/my-godot-book/helpers', { teacher: { base_url: 'http://spark.local:8000/v1', model: 'qwen4-35b-a3b', api_key_env: 'SPARK_KEY' } }],
+      ['POST', '/packs/my-godot-book/helpers', { reader: { base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5vl:7b', api_key_env: '' } }],
+      ['POST', '/packs/my-godot-book/helpers', { teacher: { base_url: 'http://127.0.0.1:8337/v1', model: '' } }], ['GET', '/helpers?pack=my-godot-book'],
+      ['POST', '/packs/my-godot-book/helpers', { teacher: null }], ['POST', '/packs/my-godot-book/helpers', { teacher: null, reader: null }],
+      ['POST', '/packs/nope/helpers', { teacher: null }], ['POST', '/teacher', { base_url: 'http://127.0.0.1:8337/v1', model: 'kimi-for-coding' }],
+      ['GET', '/helpers?pack=my-godot-book'],
+      // a key variable saved for one server isn't carried to another; nothing that may hold a key is quoted back
+      ['POST', '/teacher', { base_url: 'https://api.moonshot.ai/v1', model: 'kimi-k2.5', api_key_env: 'MOONSHOT_API_KEY' }],
+      ['POST', '/packs/my-godot-book/helpers', { teacher: { base_url: 'http://spark.local:8000/v1', model: 'x', api_key_env: 'MOONSHOT_API_KEY' } }],
+      ['POST', '/teacher', { base_url: 'http://spark.local:8000/v1', api_key_env: 'MOONSHOT_API_KEY' }],
+      ['POST', '/reader', { base_url: 'http://me:sk-secret-123456@10.0.0.2:8000/v1' }], ['POST', '/helpers/models', { base_url: 'http://10.0.0.2:8000/v1?key=sk-x' }],
+      ['POST', '/teacher', { base_url: 'http://a b/v1' }], ['POST', '/teacher', { model: 'two\nlines' }], ['POST', '/teacher', { api_key: 'has a space' }], ['GET', '/teacher'],
+    ];
+    const src = `import json, os, sys, tempfile, shutil
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+tmp = Path(tempfile.mkdtemp(prefix="periscope-stub-parity-"))
+os.environ.update(KNOWLEDGE_PACKS=str(tmp / "packs"), PERISCOPE_DATA=str(tmp / "data"), PERISCOPE_CACHE=str(tmp / "cache"))
+(tmp / "packs").mkdir()
+try:
+    from fastapi.testclient import TestClient
+    from periscope import server
+    from periscope.engine import Engine
+    server.E = Engine(str(tmp / "data"))
+    c = TestClient(server.app, raise_server_exceptions=False)
+    slug = c.post("/packs", json={"name": "My Godot book"}).json()["slug"]
+    server._pack(slug).set_meta(license="personal-copy", contains_personal_copies=True)   # as the stub's pack
+    out = []
+    for method, path, *body in json.load(sys.stdin):
+        r = c.get(path) if method == "GET" else c.post(path, json=body[0])
+        out.append([r.status_code, r.json()])
+    print(json.dumps(out))
+finally:
+    shutil.rmtree(tmp, True)`;
+    let want;
+    try { want = JSON.parse(execFileSync(py, ['-I', '-c', src, ENGINE_DIR], { input: JSON.stringify(steps), encoding: 'utf8', timeout: 120000, env: { ...process.env, PYTHONWARNINGS: 'ignore' } })); }
+    catch (e) { t.skip(`the engine's Python can't run the engine here (${py}: ${String(e.message).split('\n').filter(Boolean).pop()}); set PERISCOPE_PY`); return; }
+    const engine = await startEngine();
+    try {
+      const got = [];
+      for (const [method, p, body] of steps) {
+        const r = await fetch(engine.url + p, method === 'POST' ? { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {});
+        got.push([r.status, await r.json()]);
+      }
+      const where = /^(No knowledge pack '[^']*' under ).*$/;
+      const norm = ([status, body]) => [status, status === 404 && body && typeof body.error === 'string' ? { error: body.error.replace(where, '$1…') } : body];
+      const diff = steps.map((s, i) => ({ step: `${s[0]} ${s[1]} ${s[2] ? JSON.stringify(s[2]) : ''}`, engine: norm(want[i]), stub: norm(got[i]) }))
+        .filter((x) => JSON.stringify(x.engine) !== JSON.stringify(x.stub));
+      assert.deepEqual(diff, [], JSON.stringify(diff, null, 1));
+    } finally { await engine.close(); }
   });
 });
 

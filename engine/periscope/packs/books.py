@@ -585,6 +585,13 @@ def is_local_url(url: str) -> bool:
     return _url_where(url) is not None
 
 
+def _shown_url(url: str) -> str:
+    """`url` as it may be written down: without user:password@, ?query or #fragment (evaluate.public_url); a URL
+    that doesn't parse is shown as "(an address that doesn't parse)", since its parts can't be told apart."""
+    from .evaluate import public_url
+    return public_url(url) or ("(an address that doesn't parse)" if url else "")
+
+
 def _endpoint(reader) -> tuple[str, str]:
     """(base_url, model) of a reader given as a Teacher, a dict or a URL string."""
     if isinstance(reader, str):
@@ -608,17 +615,21 @@ def reader_privacy(reader) -> dict:
 
     This judges the URL and model name alone, with no network call. Before book pages are actually sent,
     `read_book`, `import_book` and `propose_book_facts` also ask Vision about a Vision route (`vision_route`) and
-    refuse it, like a hosted endpoint, unless Vision reports it as private."""
+    refuse it, like a hosted endpoint, unless Vision reports it as private.
+
+    "url" (and the warning) give the URL without any user:password@, ?query or #fragment (`_shown_url`): this goes
+    into job results, logs and the app, and a key can hide there."""
     if reader is None:
         return {"local": True, "warning": None, "host": None, "url": None, "model": None}
-    url, model = _endpoint(reader)
+    raw, model = _endpoint(reader)
+    url = _shown_url(raw)
     try:
-        parts = urllib.parse.urlsplit(url)
+        parts = urllib.parse.urlsplit(raw)
         host, port = parts.hostname or url, parts.port
     except ValueError:
         host, port = url, None
     out = {"local": True, "warning": None, "host": host, "url": url, "model": model}
-    if not is_local_url(url):
+    if not is_local_url(raw):
         out["local"] = False
         out["warning"] = (f"Book pages would be sent to {host} ({url}), which is not on this computer or your local "
                           f"network.")
@@ -627,7 +638,7 @@ def reader_privacy(reader) -> dict:
     via = "Vision's local API server" if vision else f"the server at {url}"
     if model and _HOSTED_MODEL.search(model):
         out["local"] = False
-        out["warning"] = (f"{url} is {url_location(url)}, but the model {model!r} looks like a hosted model: {via} "
+        out["warning"] = (f"{url} is {url_location(raw)}, but the model {model!r} looks like a hosted model: {via} "
                           f"would forward book pages to its provider. Use a model that runs on your own hardware "
                           f"(your Spark, Ollama…).")
         return out

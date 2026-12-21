@@ -852,6 +852,46 @@ def cmd_teacher(args):
     _out(args, data, "\n".join(lines))
 
 
+_READER_WHERE = {"this computer": "on this computer", "your network": "on your own network",
+                 "vision": "a Vision route: book pages go there only if Vision says the route is private"}
+
+
+def _where_words(pv: dict | None) -> str:
+    """Where a helper runs, in words, from jobs.helper_privacy."""
+    if not pv:
+        return "no address"
+    if pv["where"] == "hosted":
+        return "hosted, through Vision" if pv.get("via") == "vision" else (
+            "hosted, through the server at " + str(pv.get("host")) if pv.get("via") else f"hosted at {pv.get('host')}")
+    return _READER_WHERE.get(pv["where"], pv["where"])
+
+
+def cmd_reader(args):
+    """Periscope's reader (the vision model that reads book pages, saved in the Workshop or the Strands screen) and,
+    for a pack, who a book's pages would be offered to, in order (jobs.default_book_reader's order). No network."""
+    from . import jobs
+    from .evaluate import public_url
+    pack = _pack(args) if args.pack else None
+    view = jobs.helpers_overview(jobs.engine_settings(), pack)
+    rd = view["reader"]
+    data = {"reader": rd, "book_readers": view["pack"]["book_readers"] if pack is not None else None}
+    if rd["saved"]:
+        lines = [f"reader: {rd['model'] or 'the default model'} at {public_url(rd['base_url'])}, "
+                 f"{_where_words(rd['privacy'])}" + (f" (key from ${rd['api_key_env']})" if rd["api_key_env"] else "")]
+    else:
+        lines = ["reader: none saved, so books read pages with the teacher (pick one in the Workshop's Helpers panel)"]
+    if pack is not None:
+        lines.append(f"a book's pages for {pack.slug} are offered, in this order, to the first one on your machines:")
+        for i, b in enumerate(data["book_readers"], 1):
+            lines.append(f"  {i}. {b['label']}: {b['model'] or 'the default model'} at {public_url(b['base_url'])}, "
+                         f"{_where_words(b['privacy'])}")
+        if not data["book_readers"]:
+            lines.append("  nobody: name one with import-book --reader-url")
+        lines.append("  (import-book --reader-url names another; --allow-hosted lets the first one have them wherever "
+                     "it is)")
+    _out(args, data, "\n".join(lines))
+
+
 # ====================================================================================================== commands: books and the official docs
 
 
@@ -2794,6 +2834,12 @@ def build_parser() -> argparse.ArgumentParser:
             parents=[teach])
     p.add_argument("pack", nargs="?", help="use this pack's teacher, if it names one")
     p.add_argument("--check", action="store_true", help="check the teacher answers and list its models")
+    p = add("reader", cmd_reader, "show the reader that reads book pages, and who gets a pack's book pages, in order",
+            f"Periscope's reader is the vision model that reads PDF pages and photos of pages. It is saved in the\n"
+            f"app (the Workshop's Helpers panel, or the Strands screen); with none saved, books read pages with the\n"
+            f"teacher. With a pack, also lists who a book's pages would be offered to, in order: the pack's reader,\n"
+            f"Periscope's reader, the pack's teacher, Periscope's teacher.\n\n  {PROG} reader my-godot-books")
+    p.add_argument("pack", nargs="?", help="also show who would read this pack's book pages, in order")
 
     # --- books you own, and the official Godot docs
     p = add("import-book", cmd_import_book, "read books you own (EPUB, PDF, photos of pages) into a pack, privately",
@@ -2805,11 +2851,14 @@ def build_parser() -> argparse.ArgumentParser:
             f"Private by default. Book pages only go to a model on this computer or your local network (localhost,\n"
             f"192.168.x.x, *.local, your tailnet...). A hosted endpoint is refused, naming the host that would get\n"
             f"the pages, unless you pass --allow-hosted. With no --reader-url or --teacher-*, the first local one of\n"
-            f"the pack's own reader, the pack's own teacher and Periscope's teacher setting is used (the skipped ones\n"
-            f"are named, with why), else no model at all (the book is still stored; run import-book again with a\n"
-            f"teacher to propose facts later). Vision's local API server counts as local only for a route Vision\n"
-            f"reports as private. --no-teacher proposes no facts and hands pages only to --reader-url or the pack's\n"
-            f"own reader (photos of pages with neither are refused).\n\n"
+            f"the pack's own reader, Periscope's reader (if one was saved), the pack's own teacher and Periscope's\n"
+            f"teacher setting reads the pages (the skipped ones are named, with why; `reader PACK` lists them), else\n"
+            f"no model at all (the book is still stored; run import-book again with a teacher to propose facts\n"
+            f"later). A reader picked so leaves the facts to the first local teacher (the pack's, then Periscope's),\n"
+            f"and proposes them only when there is none.\n"
+            f"Vision's local API server counts as local only for a route Vision reports as private. --no-teacher\n"
+            f"proposes no facts and hands pages only to --reader-url, the pack's own reader or Periscope's reader\n"
+            f"(photos of pages with none of them are refused).\n\n"
             f"Periscope never removes DRM: an encrypted EPUB, a locked PDF or a Kindle file is refused with a plain\n"
             f"message, and nothing is written. The pack is marked licence 'personal-copy', so `export` refuses it\n"
             f"unless forced: what you read from books you own stays yours.\n\n"

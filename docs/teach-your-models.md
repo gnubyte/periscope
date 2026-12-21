@@ -53,7 +53,9 @@ Contents:
    PATH (4.3 or later); `python -m periscope.packs godot` says which one it uses.
 4. **The teacher**: `python -m periscope.packs teacher --check` says which teacher a command would use and whether it
    answers. First match wins: `--teacher-url` / `--teacher-model`, the pack's own `teacher`, Periscope's Teacher
-   setting, then Vision's local API server with its main model.
+   setting, then Vision's local API server with its main model. In the app, the Workshop's **Helpers** panel picks
+   it (the *helper*: any Vision route, or another server) and the *reader* that reads PDF pages and photos of pages;
+   `python -m periscope.packs reader` shows the reader.
 
 ## 2. Notice what worked (in Vision)
 
@@ -152,12 +154,16 @@ The rules, in plain words:
   outside your machines without `--allow-hosted`, and cloud training needs a second, separate yes
   (`--allow-private-data`) on top of the upload consent.
 
-With no `--reader-url` or `--teacher-*`, the first of these that is on your machines reads the pages and proposes
-the facts: the pack's own `reader`, the pack's own `teacher`, Periscope's teacher setting. The ones skipped are named,
-with the reason, in the output. With `--allow-hosted` the first one is used whatever it is. With none of them local,
-no model at all: the book is still stored, and running `import-book` again with a teacher later proposes the facts.
-`--no-teacher` really means no teacher: no facts are proposed, and pages only go to `--reader-url` or the pack's own
-`reader`.
+With no `--reader-url` or `--teacher-*`, the first of these that is on your machines reads the pages: the pack's own
+`reader`, Periscope's reader (only if you saved one, in the Workshop or the Strands screen), the pack's own
+`teacher`, Periscope's teacher setting. `reader PACK` lists them in that order. A teacher picked this way also
+proposes the facts. A reader is only picked to read pages: the facts come from the first teacher on your machines
+(the pack's own, then Periscope's), and from the reader only when neither is. The ones skipped are named, with the
+reason, in the output. With `--allow-hosted` the first one is used whatever it is (it never adds a second, hosted
+model for the facts: name one with `--teacher-*` for that). With none of them local, no model at all: the book is
+still stored, and running `import-book` again with a teacher later proposes the facts. `--no-teacher` really means
+no teacher: no facts are proposed, and pages only go to `--reader-url`, the pack's own `reader` or Periscope's
+reader. A reader named with `--reader-url` alone also proposes the facts.
 
 ### Game feel
 
@@ -490,7 +496,9 @@ Godot 4.8 docs, **More Godot knowledge…** (best practices, demo projects, game
 explained); build; rebuild your variants later. Its **Godot benchmark** panel runs `godot bench` against any server
 and compares saved reports. For Qwen4 and GLM it offers a private LoRA next to retrieval, with three tabs:
 **Make a LoRA recipe…**, **Train in the cloud…** (the plan's sentence shown as it is, a second tick box for book
-text) and **Judge an adapter…** (`lora eval`, API keys named by environment variable, never typed in).
+text) and **Judge an adapter…** (`lora eval`, API keys named by environment variable, never typed in). Its
+**Helpers** panel picks the helper (the teacher: a Vision route or any OpenAI-compatible server) and the reader, for
+every pack or only the one you picked, and says where each runs.
 
 In Vision, ask a chat to do any of it ("seed the Godot docs pack and check my book's code samples with Godot"); its
 `periscope` tool calls the engine's routes:
@@ -520,6 +528,7 @@ In Vision, ask a chat to do any of it ("seed the Godot docs pack and check my bo
 | `POST /packs/{key}/lint {write}` | job: lint a pack's code and record the findings |
 | `POST /packs/{key}/godot/loop {task, n, generator: {base_url, model}}` | job: teach a behaviour, Godot judging |
 | `POST /packs/{key}/import/book {paths, allow_hosted, reader, use_teacher, use_vision}` | job: read books you own into a pack |
+| `GET /helpers?pack=`, `POST /helpers/models`, `POST /reader`, `POST /packs/{key}/helpers` | the helper and reader the Workshop picks: [knowledge-packs.md](knowledge-packs.md#the-teacher) |
 | `POST /packs/{key}/score {target, conditions, allow_hosted, ...}` | job: score a model against a pack (403 for a book pack and a hosted model without `allow_hosted`) |
 | `POST /packs/{key}/export {out, force}` | one `.kpack` file (403 for a personal-copy pack without `force`) |
 | `POST /packs/{key}/delete {}` | remove a pack that is empty and just made (else 403) |
