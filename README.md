@@ -43,8 +43,8 @@ mockup/   the approved GUI mockup (simulated data)
 | **Skills** | Multiple-choice probe suites scored by log-probability: code, math, reasoning, facts, multilingual, instruction following, safety, grammar. Shows a radar with and without freezes, where each skill lives (selectivity, or a causal layer-bypass sweep), the components most responsible, verify-by-ablation, and "isolate as module". |
 | **Transplant** | Modules (lists of components) can be applied in three ways: a weight patch into a same-shape model, amplify ×k into a copy of this model, or a runtime steering vector. Builds are registered with Ollama. |
 | **Weights** | A browser for every tensor (expert tensors are shown one band per expert), with original/edited/diff views and a histogram. Select a region or a functional neuron cluster, then zero, scale, prune, add noise or mean-fill. Edits apply live and are saved with the project. Export writes a new GGUF (edited tensors as F16, everything else copied byte for byte) and runs `ollama create`. The original model is never modified. |
-
 | **Strands** | Weights learned from what a person actually accepted. Pick conversations [Vision](https://github.com/gnubyte/vision) recorded (each answer, and the point the person accepted or corrected it) and PDFs (each page read by a vision model, which also writes questions from it). Periscope replays the evidence with its hooks on: a gradient probe finds the projections the accepted behaviour pulls on, the recorder finds the heads and neuron clusters the accepted answers use, and corrected→accepted pairs give a steering direction. It then trains a low-rank delta (LoRA) on just those projections — next-token loss on accepted answers and document text, DPO on the pairs — with the base weights frozen. A strand runs live (on/off, any strength), merges into the weights as an edit (Export then writes the GGUF and Ollama model), applies as-is to a model of the same shape, and re-fits from its own evidence on any other model. Strands export and import as `.strand` files. |
+| **Workshop** | Make your own variant of a model file: pick the file, tick knowledge packs (the official Godot 4.8 docs and manual, Godot's demo projects, books you own, game-feel notes, Godot-checked answers), read the plan with each command, build it (trained and merged where Periscope can open the model, a retrieval recipe where it can't), and rebuild it on a newer model file later. A real Godot 4.8 binary checks code (typed if you like, plus a static lint) and runs 21 behaviour tests; the Godot benchmark measures any model closed-book, with the rules and with your packs. For Qwen4 and GLM-5.3-Flash it writes a private LoRA recipe, rents GPUs with your consent, and judges the adapter (KEEP or DON'T KEEP). |
 
 Project state (symbols, freezes, breakpoints, edits, modules, labels, skill results) is saved per model under the app's data folder.
 
@@ -66,17 +66,65 @@ the chat's model proposing what to keep. Periscope turns packs into tested, perm
 4. **Compile.** On a model Periscope can open, the pack becomes a strand trained on the parts the accepted answers
    depend on; it's scored again (closed-book, retrieval, compiled, compiled + retrieval) through Periscope's own
    OpenAI-style endpoint (`/v1/chat/completions`, `<model>` vs `<model>@compiled`), and a verdict says whether it
-   helped without breaking what must not change.
+   helped without breaking what must not change. Models Periscope can't open (Qwen4, GLM-5.3-Flash) get a private
+   LoRA trained outside it instead, judged by the same kind of verdict ([docs/private-lora.md](docs/private-lora.md)).
 5. **Promote.** The strand is merged into the weights and exported as a new GGUF registered with Ollama. The
    exported file alone carries the change (`engine/tests/compile_lora_test.py` reloads it fresh and checks).
 
 Fingerprints (`packs/fingerprint.py`) decide when a compiled artefact can be reused: identical checkpoint or another
 quantization of the same base, yes; anything else, re-compile from the pack. For Qwen4 35B-A3B,
 `packs/engram_addr.py` maps every token position to the rows of its n-gram "engram" table exactly as llama.cpp does —
-the groundwork for compiling knowledge into that table on the Spark (next phase).
+groundwork for compiling knowledge into that table later; today Qwen4's weights change through a private LoRA.
 
 A walkthrough for doing all of this from Vision, the command line (`python -m periscope.packs …`) or Python is in
-[docs/teach-your-models.md](docs/teach-your-models.md).
+[docs/teach-your-models.md](docs/teach-your-models.md); every file format is in
+[docs/knowledge-packs.md](docs/knowledge-packs.md).
+
+### Workshop: your own Godot 4 variant of a model file
+
+The **Workshop** screen (key 9; the same steps as `python -m periscope.packs …` and Vision's `periscope` tool)
+starts from a model file on your disk and makes your own variant of it that writes modern Godot 4:
+
+1. **Knowledge.** Seeded packs that need no model: Godot 4.8's class reference and every Godot 3 → 4 rename
+   (`seed-godot-docs`), the manual's best practices (`seed-godot-manual`), the code of Godot's official demo projects
+   (`import-godot-demos`, each script checked by Godot in its own project), and game-feel notes such as coyote time,
+   jump buffering and camera smoothing, each with a Godot 4 way to do it (`seed-game-feel`). Plus the Godot books you
+   own: DRM-free EPUBs, PDFs, or photos of print pages, read by a model on your own machines. DRM is never removed
+   (protected books are refused), and packs built from your copies are marked `personal-copy`: they won't export
+   unless you force it, and their text isn't sent to a server outside your machines without your say-so.
+2. **Godot as the judge.** A real Godot 4.8 binary, run headless, checks every code sample (`verify-code`; `godot
+   check --strict typed` makes Godot insist on types), a static lint catches what Godot accepts but games get wrong
+   (frame-rate dependent lerp, 2D up as +Y, Godot 3 `connect()`), and 21 behaviour tests run scripts in a real scene,
+   pressing keys where it matters, and measure what they do: camera-relative WASD, 2D up being -Y, forward being -Z,
+   a clamped mouse-look, coyote time and jump buffering, frame-rate independence, slopes and collision layers,
+   signals up and calls down, saving without losing types.
+   Scripts your own model writes that pass become confirmed behaviours, paired with the ones that failed
+   (`teach-godot`), and the suite's own reference answers can join them (`seed-godot-references`).
+3. **Benchmark first.** `godot bench` has any model on any OpenAI-style server write a script for every task,
+   closed-book, with the Godot rules, with your packs' facts, and with both, and Godot judges each one; `score` does
+   the same for the packs' questions. If retrieval and the rules close the gap, you need no new weights.
+4. **The variant.** A plan with every command (and, with a teacher, step-by-step instructions written for you; a
+   plan built from your books is only sent to a model on your own machines), then a build: Qwen 3.5 / Gemma 3 /
+   Granite MoE files are trained, scored and merged into a new GGUF only if it helped; Qwen4 35B-A3B and
+   GLM-5.3-Flash become retrieval variants, with the packs' facts in every chat. The recipe is kept, so a newer model
+   file is one rebuild away.
+5. **A private LoRA for Qwen4 and GLM-5.3-Flash.** A recipe folder (training data, a standalone training script,
+   convert-and-serve commands, a README): Qwen4 trains on your DGX Spark with Unsloth on the GGUF you serve and is
+   served by llama.cpp with the adapter (a 16-bit LoRA of it needs ~130 GB, so a rented H200); GLM-5.3-Flash trains
+   on rented GPUs and is merged, requantized to EXL3 and served on one Spark. `lora cloud` rents the GPUs (Hugging
+   Face Jobs, Together AI, Fireworks AI, or any box over SSH) only after you agree to a plan that names the provider,
+   with a second yes for book text. `lora eval` scores base against base + adapter on the packs' held-out tests and
+   the Godot suite, and you keep the adapter only on a KEEP.
+
+**Status, honestly.** The pack tools and the Godot judge run for real (the 21 tests on the official Godot 4.8
+binary); the benchmark and the adapter verdict ran with that Godot against stand-in model servers. The LoRA path was
+run end to end on a tiny model on CPU with a real llama.cpp build, and the cloud providers against local stand-ins
+of each service. Nothing has run on Qwen4, GLM-5.3-Flash, a DGX Spark, the real
+Unsloth, exllamav3, TensorFold or a real cloud service yet: each guide labels every step with where it was checked.
+
+See [docs/teach-your-models.md](docs/teach-your-models.md) (the whole journey), [docs/private-lora.md](docs/private-lora.md)
+(Qwen4 and GLM-5.3-Flash), [docs/cloud-training.md](docs/cloud-training.md) (renting GPUs) and the formats in
+[docs/knowledge-packs.md](docs/knowledge-packs.md).
 
 ### Strands in detail
 
@@ -105,6 +153,7 @@ Switch to **Technical** for the original terminology.
 - **Cross-architecture transplant:** module weight patches need identical shapes, such as two fine-tunes of the same base. Strands go further: across architectures they re-fit a delta from the evidence they carry, which is retraining, not copying weights.
 - **Strands learn from little data.** A few dozen accepted answers move a model's style and habits; they don't teach it new skills reliably. Check the result with *Compare with and without* and the Skills profile before merging it.
 - **Labels are evidence, not ground truth.** They come from a small built-in corpus. Re-run labeling, or name components with the model, and confirm with ablation in Skills.
+- **Godot, LoRA and cloud training:** the Godot judge needs a Godot 4.3+ binary (`python -m periscope.packs godot install` fetches 4.8). A check of model-written code refuses risky calls by pattern, which is not a sandbox. The private LoRA path for Qwen4 and GLM-5.3-Flash and the cloud providers are tested on tiny models and stand-in services only (see above).
 - **Windows:** the code paths are cross-platform (CUDA or CPU instead of MPS), but only macOS (Apple M4) has been tested. The Windows zip has **not been run on Windows**. It ships the engine as Python source, and on first launch it creates a virtualenv and installs PyTorch, which needs Python 3.10+ on PATH and a few minutes.
 
 ## Run it (development)
@@ -156,7 +205,7 @@ cd engine
 .venv/bin/python tests/api_smoke.py        # needs a running engine on :8977
 ```
 
-This runs labeling, trace, breakpoints, compare, skills, and weight edit and undo. Strands have their own test, which builds tiny random models itself and needs no running engine:
+This runs labeling, trace, breakpoints, compare, skills, and weight edit and undo. The knowledge-pack, Godot, LoRA and cloud modules have unit tests in `engine/tests/` (`*_test.py`); the Godot ones need a Godot 4 binary (`GODOT_BIN`), and the heavier LoRA tests skip, with the reason, unless their tools are there. Strands have their own test, which builds tiny random models itself and needs no running engine:
 
 ```bash
 .venv/bin/python -m unittest tests/strands_test.py -v
