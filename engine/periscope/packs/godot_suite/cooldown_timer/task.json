@@ -1,0 +1,60 @@
+{
+ "id": "cooldown_timer",
+ "title": "Game feel: an ability cooldown measured in game seconds",
+ "pain_point": "Cooldowns counted in frames (wrong at other tick rates and in slow motion), measured with the wall clock, or built from awaits started every frame that pile up; cooldowns that keep running while the game is paused.",
+ "category": "game feel",
+ "script": "ability.gd",
+ "base": "Node",
+ "actions": {},
+ "prompt": "Write `ability.gd` for Godot 4 (GDScript 2.0), attached to a Node named Ability under the player:\n\nPlayer (CharacterBody2D)\n└─ Ability (Node) <- ability.gd\n\nOther code calls try_fire() whenever the fire button is held, often on every physics frame. Write:\n- `signal fired`\n- `@export var cooldown: float = 0.5` (seconds; a value set in the Inspector counts)\n- `func try_fire() -> bool`: if the ability is ready, emit fired, start the cooldown and return true; otherwise return false. It is ready at the start. try_fire() must return right away (no await in it).\n\nMeasure the cooldown in game seconds: use a Timer node or count down with delta. Don't count frames, don't use Time.get_ticks_msec() (wall-clock time), and don't start a new await or timer on every frame. The game runs its physics at 30, 60 or 144 ticks per second, has slow motion (Engine.time_scale = 0.5) and can be paused (get_tree().paused = true): the cooldown must last `cooldown` seconds of game time in all of these, and must not run down while the game is paused.\n\nThe test calls try_fire() on every physics frame for 2 s of game time and expects a shot at 0 s and then one each time the 0.5 s cooldown has passed: every gap between shots 0.47 to 0.57 s, which gives 4 shots in 2 s. With cooldown set to 0.35 the gaps must be 0.32 to 0.42 s (6 shots in 2 s). Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "first_call_fires",
+   "what": "On a fresh ability the first try_fire() returns true and emits fired once; a second call in the same frame returns false."
+  },
+  {
+   "name": "returns_bool",
+   "what": "try_fire() returns a bool right away: true exactly on the calls that fire, false on the others (no await, so it is not a coroutine)."
+  },
+  {
+   "name": "cooldown_60hz",
+   "what": "At 60 physics ticks per second, calling try_fire() every physics frame for 2 s gives a shot at 0 s and then one every 0.5 s (each gap 0.47-0.57 s, no longer stretch at the end): 4 shots."
+  },
+  {
+   "name": "cooldown_30hz",
+   "what": "At 30 physics ticks per second the same 2 s give shots 0.47-0.57 s apart, 4 in all (frame counting would give 2, 1 s apart)."
+  },
+  {
+   "name": "cooldown_144hz",
+   "what": "At 144 physics ticks per second the same 2 s give shots 0.47-0.57 s apart, 4 in all (frame counting would give 10, 0.21 s apart)."
+  },
+  {
+   "name": "cooldown_slow_motion",
+   "what": "In slow motion (Engine.time_scale = 0.5 at 60 ticks) 2 s of game time give shots 0.47-0.57 s of game time apart, 4 in all."
+  },
+  {
+   "name": "uses_cooldown_export",
+   "what": "With cooldown set to 0.35 before the node is ready, 2 s give shots 0.32-0.42 s apart, 6 in all."
+  },
+  {
+   "name": "pause_holds_cooldown",
+   "what": "Fired at 0 s, paused at 0.2 s for 1 s, then unpaused: the next shot comes 0.5 s of unpaused game time after the first (0.47-0.57 s), not right after unpausing."
+  }
+ ],
+ "max_frames": 3000,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Counts the cooldown in physics frames assuming 60 per second, so it lasts 1 s at 30 Hz, 0.21 s at 144 Hz and ignores slow motion.",
+  "more_bad": {
+   "bad_await.gd": "Awaits get_tree().create_timer() inside _process, starting a new coroutine every frame; once they start finishing, the ability re-arms almost every frame.",
+   "bad_wallclock.gd": "Measures the cooldown with Time.get_ticks_msec() (wall-clock time), which ignores Engine.time_scale and keeps running during pause.",
+   "bad_inspector.gd": "Copies cooldown into another variable in a var initialiser, which runs before the Inspector value is applied, so a cooldown set in the Inspector is ignored."
+  },
+  "alt_good": [
+   "alt_good.gd",
+   "alt_good_scene_timer.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

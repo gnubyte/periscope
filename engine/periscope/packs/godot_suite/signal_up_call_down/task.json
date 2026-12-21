@@ -1,0 +1,59 @@
+{
+ "id": "signal_up_call_down",
+ "title": "Architecture: a Health component that signals up and never reaches up the tree",
+ "pain_point": "Child nodes that call get_parent().update_hud() or get_node(\"/root/Main/HUD\") instead of emitting signals, and signals emitted on every call (changed or not) with no clamping.",
+ "category": "architecture",
+ "script": "health.gd",
+ "base": "Node",
+ "actions": {},
+ "prompt": "Write `health.gd` for Godot 4 (GDScript 2.0), attached to a Node named Health that is a child of the Player:\n\nMain (Node)\n├─ Player (CharacterBody2D): its script has update_hud(health, max_health)\n│  └─ Health (Node) <- health.gd\n└─ HUD (CanvasLayer): its script has set_health(value, max_value)\n\nHealth is a reusable component (the same script will go on enemies and crates), so it must not know who owns it or what displays it: \"signal up, call down\". It declares `signal health_changed(new_health: int, max_health: int)` and `signal died`; Main connects them to the Player and the HUD. Health must not call update_hud() or set_health() itself, and must not reach up or across the tree: no get_parent(), owner, \"..\" or \"/root/...\" node paths, get_tree().root or current_scene, get_viewport() or get_window(), %UniqueName lookups, or groups.\n\nWrite:\n- `@export var max_health: int = 100` and `var health: int`, set to max_health in _ready() (so a max_health set in the Inspector counts).\n- `func take_damage(amount: int) -> void`: lowers health by amount, never below 0.\n- `func heal(amount: int) -> void`: raises health by amount, never above max_health.\n- Both emit health_changed(health, max_health) once, and only when health actually changed (healing at full health or taking 0 damage emits nothing). take_damage also emits died when health reaches 0 (before or after that health_changed; either order is fine); more damage at 0 changes nothing and emits nothing.\n\nReply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "signals_declared",
+   "what": "The script declares signal health_changed with two arguments (new_health, max_health) and signal died with none."
+  },
+  {
+   "name": "starts_full",
+   "what": "With max_health set to 80 in the Inspector, health is 80 when the node is ready (set in _ready(), not in the initialiser)."
+  },
+  {
+   "name": "damage_emits",
+   "what": "take_damage(30) from 80 sets health to 50 and emits health_changed(50, 80) exactly once, with int arguments."
+  },
+  {
+   "name": "heal_clamps",
+   "what": "heal(20) from 50 gives 70 and heal(50) from 70 stops at max_health (80); each emits health_changed once."
+  },
+  {
+   "name": "silent_when_unchanged",
+   "what": "heal(5) at full health and take_damage(0) emit nothing, because health didn't change."
+  },
+  {
+   "name": "dies_once",
+   "what": "take_damage(100) from 80 stops at 0 and emits health_changed(0, 80) and died once each (either order); take_damage(10) at 0 emits nothing."
+  },
+  {
+   "name": "no_calls_up",
+   "what": "Health never calls the Player's update_hud() or the HUD's set_health() itself."
+  },
+  {
+   "name": "no_upward_references",
+   "what": "The source never reaches up or across the tree: no get_parent(), owner, \"..\" or \"/root\" node paths, get_tree().root or current_scene, get_viewport() or get_window(), %UniqueName lookups or groups (comments and other text inside strings don't count)."
+  }
+ ],
+ "max_frames": 600,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Emits the signals but also calls get_parent().update_hud() and get_node(\"/root/Main/HUD\").set_health() itself, so Health only works in this one scene.",
+  "more_bad": {
+   "bad_spam.gd": "Emits health_changed on every call, changed or not, and doesn't clamp at 0, so health goes negative and died fires on every hit after death.",
+   "bad_viewport.gd": "Emits the signals and never calls get_parent(), but reaches the HUD through get_viewport().get_node(\"Main/HUD\") to hide it at low health, so Health still only works in this one scene."
+  },
+  "alt_good": [
+   "alt_good.gd",
+   "alt_good_died_first.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

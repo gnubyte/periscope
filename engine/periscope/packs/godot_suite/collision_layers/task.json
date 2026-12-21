@@ -1,0 +1,74 @@
+{
+ "id": "collision_layers",
+ "title": "2D physics setup: collision layers and masks",
+ "pain_point": "Collision layers are numbered from 1 in the Inspector but collision_layer/collision_mask are bit fields (layer 3 is the value 4, not 3), new objects keep the default layer 1 unless cleared, and layer (what it is) gets mixed up with mask (what it collides with or detects).",
+ "category": "physics setup",
+ "script": "level.gd",
+ "base": "Node2D",
+ "actions": {},
+ "prompt": "Write `level.gd` for Godot 4 (GDScript 2.0), attached to the root Node2D of a top-down 2D level. In _ready(), set collision_layer and collision_mask in code on the level's physics objects:\n\nLevel (Node2D) <- level.gd\n├─ Walls (Node2D): any number of StaticBody2D children\n├─ Player (CharacterBody2D)\n├─ Enemies (Node2D): any number of CharacterBody2D children\n└─ Pickups (Node2D): any number of Area2D children (coins, gems, hearts)\n\nEvery physics object already has its CollisionShape2D. Use these collision layers, numbered as in the Inspector (layer 1 is the first): world = layer 1, player = layer 2, enemies = layer 3, pickups = layer 4.\n- Walls: on layer 1 only (their mask is not checked: static bodies don't move).\n- Player: on layer 2 only; collides with the world and the enemies (layers 1 and 3).\n- Each enemy: on layer 3 only; collides with the world and the player (layers 1 and 2) but NOT with other enemies, so enemies pass through each other.\n- Each pickup: on layer 4 only; detects only the player (its body_entered fires for the player, never for enemies or walls).\n\nOther scripts move the player and enemies and handle the pickups: only set the layers and masks. Loop over the children of Walls, Enemies and Pickups instead of naming them. Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "wall_bits",
+   "what": "Every wall is on layer 1 only: collision_layer = 1."
+  },
+  {
+   "name": "player_bits",
+   "what": "The Player is on layer 2 only and its mask holds layers 1 and 3: collision_layer = 2, collision_mask = 5 (layer N is the bit value 1 << (N - 1))."
+  },
+  {
+   "name": "enemy_bits",
+   "what": "Every enemy is on layer 3 only and its mask holds layers 1 and 2: collision_layer = 4, collision_mask = 3."
+  },
+  {
+   "name": "pickup_bits",
+   "what": "Every pickup is on layer 4 only and its mask holds layer 2: collision_layer = 8, collision_mask = 2."
+  },
+  {
+   "name": "pickup_ignores_walls",
+   "what": "A pickup placed inside a wall never reports the wall in body_entered."
+  },
+  {
+   "name": "player_blocked_by_wall",
+   "what": "The Player, moved into a wall with move_and_collide(), is stopped by it (and moves through a pickup without being blocked)."
+  },
+  {
+   "name": "pickup_detects_player",
+   "what": "When the Player moves through a pickup, the pickup's body_entered fires for the Player."
+  },
+  {
+   "name": "enemies_pass_through_each_other",
+   "what": "An enemy moved into another enemy passes straight through it."
+  },
+  {
+   "name": "enemy_blocked_by_wall",
+   "what": "An enemy moved into a wall is stopped by it."
+  },
+  {
+   "name": "pickup_ignores_enemies",
+   "what": "When an enemy moves through a pickup, the pickup's body_entered does not fire for it."
+  },
+  {
+   "name": "enemy_blocked_by_player",
+   "what": "An enemy moved into the Player is stopped by it."
+  },
+  {
+   "name": "player_blocked_by_enemy",
+   "what": "The Player moved into an enemy is stopped by it."
+  }
+ ],
+ "max_frames": 800,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Writes layer numbers as bit values (enemies collision_layer = 3, pickups collision_layer = 4, player mask 1 | 3), so enemies sit on layers 1 and 2: they block each other and the pickups detect them.",
+  "other_bad": {
+   "bad_swapped.gd": "Puts the 'collides with' bits in collision_layer and the 'is on' bit in collision_mask for enemies and pickups, so enemies walk through walls and the player, and pickups never see the player.",
+   "bad_kept_default.gd": "Turns bits on with set_collision_layer_value()/set_collision_mask_value() without clearing the default layer 1 every new object starts with, so enemies stay on layer 1 and block each other, and pickups detect walls and enemies."
+  },
+  "alt_good": [
+   "alt_good.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

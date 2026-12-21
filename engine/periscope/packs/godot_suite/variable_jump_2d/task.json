@@ -1,0 +1,43 @@
+{
+ "id": "variable_jump_2d",
+ "title": "2D platformer: variable jump height and a quicker fall",
+ "pain_point": "Every jump the same height however briefly jump is pressed, and the same gravity up and down, so jumps feel floaty and uncontrollable.",
+ "category": "game feel",
+ "script": "player.gd",
+ "base": "CharacterBody2D",
+ "actions": {
+  "move_left": "A",
+  "move_right": "D",
+  "jump": "Space"
+ },
+ "prompt": "Write `player.gd` for Godot 4 (GDScript 2.0), attached to a CharacterBody2D in a side-view 2D platformer:\n\nPlayer (CharacterBody2D) <- player.gd\n└─ CollisionShape2D\n\nThe level has a floor (a StaticBody2D) below the player. The Input Map has the actions move_left (A), move_right (D) and jump (Space).\n\nmove_left and move_right run left and right at 200 pixels per second; with neither held, the player stops. Pressing jump while on the floor sets the vertical speed to 450 pixels per second upward (up is -Y in 2D). While rising, use the project's gravity (get_gravity(), 980 pixels per second squared by default), so a jump with the key held all the way rises about 105 pixels. Make the jump responsive:\n- Variable jump height: when jump is released while the player is still rising, cut the rise short (for example halve the upward velocity), so a quick tap (jump held for 3 physics frames) peaks at no more than 70% of the height of a held jump.\n- Falling is faster than rising: while falling (velocity.y > 0), use 1.5 to 3 times the normal gravity.\nScale every change over time by delta, so the jump is the same at any physics rate. Use move_and_slide(). Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "held_jump_height",
+   "what": "A jump with the key held all the way peaks 85-130 px above the floor (450 px/s up with 980 px/s² gravity), at 60 and at 120 physics ticks per second."
+  },
+  {
+   "name": "tap_is_lower",
+   "what": "A 3-frame tap of jump peaks at no more than 70% of a held jump's height (and still hops at least 5 px)."
+  },
+  {
+   "name": "falls_faster",
+   "what": "The fall from the top of a held jump back to the floor takes 50-90% as long as the rise (stronger gravity while falling, 1.5 to 3 times), and the same time (within 15%) at 120 physics ticks per second as at 60."
+  }
+ ],
+ "max_frames": 1000,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "A fixed jump height (releasing jump changes nothing) and the same gravity up and down.",
+  "other_bad": {
+   "bad_no_cut.gd": "Falls faster than it rises, but a tap jumps as high as a held jump.",
+   "bad_same_gravity.gd": "Cuts the jump on release, but falls as slowly as it rises."
+  },
+  "alt_good": [
+   "alt_good.gd",
+   "alt_good2.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

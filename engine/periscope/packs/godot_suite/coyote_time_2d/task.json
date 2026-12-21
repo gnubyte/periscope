@@ -1,0 +1,46 @@
+{
+ "id": "coyote_time_2d",
+ "title": "2D platformer: coyote time after running off a ledge",
+ "pain_point": "Jumping only while is_on_floor(), so a press a moment after running off a ledge is lost; or a coyote window that isn't closed on a jump and gives a double jump.",
+ "category": "game feel",
+ "script": "player.gd",
+ "base": "CharacterBody2D",
+ "actions": {
+  "move_left": "A",
+  "move_right": "D",
+  "jump": "Space"
+ },
+ "prompt": "Write `player.gd` for Godot 4 (GDScript 2.0), attached to a CharacterBody2D in a side-view 2D platformer:\n\nPlayer (CharacterBody2D) <- player.gd\n└─ CollisionShape2D\n\nThe level has floors and ledges (StaticBody2D). The Input Map has the actions move_left (A), move_right (D) and jump (Space).\n\nApply the project's gravity (get_gravity(), 980 pixels per second squared by default) while not on the floor. move_left and move_right run left and right at 200 pixels per second; with neither held, the player stops. jump sets the vertical speed to 400 pixels per second upward (up is -Y in 2D). Add coyote time: for 0.1 s after the player runs off a ledge, jump still works as if it were on the floor; after that it can't jump until it lands again. Count that time in game time (the physics delta or a Timer), not frames or the wall clock, so it lasts 0.1 s at any physics rate. One jump per take-off: no double jump in mid-air, not even in the first 0.1 s after jumping. Use move_and_slide(). Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "floor_jump",
+   "what": "Standing on the floor, pressing jump (held through the rise) launches the player upward at 300 px/s or more and lifts it at least 40 px."
+  },
+  {
+   "name": "coyote_jump",
+   "what": "Running off a ledge and pressing jump 0.067 s later still jumps (coyote time): 4 physics frames at 60 Hz, and 8 steps when physics runs at 120 ticks per second."
+  },
+  {
+   "name": "late_jump_refused",
+   "what": "Pressing jump 0.3 s after running off a ledge does nothing, at 60 and at 120 physics ticks per second: the coyote time is over."
+  },
+  {
+   "name": "no_double_jump",
+   "what": "Pressing jump again in mid-air (3 and 14 frames after the first press) never makes the player rise faster again: one jump per take-off."
+  }
+ ],
+ "max_frames": 1500,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Jumps only while is_on_floor(), so there is no coyote time: a press just after running off a ledge is ignored.",
+  "other_bad": {
+   "bad_no_consume.gd": "Has a coyote timer but doesn't close it on a jump, so a second press in the first 0.1 s of a jump jumps again in mid-air."
+  },
+  "alt_good": [
+   "alt_good.gd",
+   "alt_good2.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

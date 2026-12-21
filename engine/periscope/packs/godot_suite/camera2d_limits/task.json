@@ -1,0 +1,47 @@
+{
+ "id": "camera2d_limits",
+ "title": "2D camera limits from the level's tiles",
+ "pain_point": "Camera2D limits left at their defaults, or set from get_used_rect() in tiles instead of pixels (or from its size only), so the camera shows outside the level.",
+ "category": "camera, WASD and direction",
+ "script": "level_camera.gd",
+ "base": "Camera2D",
+ "actions": {},
+ "prompt": "Write `level_camera.gd` for Godot 4 (GDScript 2.0), attached to the Camera2D that follows the player in a 2D level:\n\nLevel (Node2D)\n├─ Ground (TileMapLayer): the level's tiles; at the origin, not moved or scaled\n└─ Player (CharacterBody2D): moved by other code\n   ├─ CollisionShape2D\n   └─ Camera2D <- level_camera.gd: the current camera\n\nThe level is exactly the rectangle covered by the Ground layer's used cells (see TileMapLayer.get_used_rect() and the TileSet's tile_size). Get the layer with get_node(\"../../Ground\"). In _ready(), set the camera's limit_left, limit_top, limit_right and limit_bottom so that the camera never shows anything outside the level, however far the player goes, yet can still show every part of it. Everywhere else the camera stays centred on the player: no drag margins, no offset (position smoothing is fine). Keep the camera's zoom as it is (it is set in the editor and differs between levels). Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "follows_player",
+   "what": "Where the whole view fits inside the level, the camera stays centred on the player."
+  },
+  {
+   "name": "left_edge",
+   "what": "The view never shows past the level's left edge, and with the player at or past that edge it reaches exactly to it."
+  },
+  {
+   "name": "top_edge",
+   "what": "The view never shows past the level's top edge, and with the player at or past that edge it reaches exactly to it."
+  },
+  {
+   "name": "right_edge",
+   "what": "The view never shows past the level's right edge, and with the player at or past that edge it reaches exactly to it."
+  },
+  {
+   "name": "bottom_edge",
+   "what": "The view never shows past the level's bottom edge, and with the player at or past that edge it reaches exactly to it."
+  }
+ ],
+ "max_frames": 1500,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Sets the limits straight from get_used_rect(), which is in cells, not pixels, so the camera shows far outside the level.",
+  "alt_good": [
+   "alt_good.gd",
+   "alt_good_cells.gd"
+  ],
+  "other_bad": {
+   "bad_no_limits.gd": "A follow camera with the limits left at Godot's defaults: it shows outside the level at every edge.",
+   "bad_size_only.gd": "Pixels, but from the used rect's size only, as if the level started at (0, 0): the limits are shifted."
+  }
+ },
+ "harness": "harness.gd"
+}

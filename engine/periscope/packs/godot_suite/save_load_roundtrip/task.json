@@ -1,0 +1,69 @@
+{
+ "id": "save_load_roundtrip",
+ "title": "Architecture: save and load a Dictionary without losing Godot types",
+ "pain_point": "Saving with plain JSON, which turns ints into floats, Vector2/Vector3 into strings and int keys into strings; saving under res://; crashing when there is no save file yet.",
+ "category": "architecture",
+ "script": "save_game.gd",
+ "base": "Node",
+ "actions": {},
+ "prompt": "Write `save_game.gd` for Godot 4 (GDScript 2.0): an autoload singleton named SaveGame (`extends Node`) that saves and loads the game's state as a Dictionary.\n\nWrite:\n- `func save_game(data: Dictionary, path: String = \"user://savegame.save\") -> bool`: writes data to the file at path (replacing what was there) and returns true when the file was written, false otherwise.\n- `func load_game(path: String = \"user://savegame.save\") -> Dictionary`: reads the file back and returns the same dictionary. When the file doesn't exist, return {} without errors. When the file is damaged or doesn't hold a Dictionary, return {} (Godot may log a parse error for a damaged file; load_game must not crash).\n(Static functions are fine too.)\n\nThe data holds String, bool, float and int values, Vector2 and Vector3 values, Arrays (of mixed values and of Vector3), nested Dictionaries and a Dictionary with int keys, for example {\"level\": 7, \"position\": Vector2(128.5, -64.0), \"slots\": {0: \"sword\", 2: \"bow\"}}. load_game must give back the same values with the same types, read from the file (the test loads the file with a fresh copy of the script, as a restarted game would, so values kept in memory don't count): ints stay int (typeof is TYPE_INT, not float), a Vector2 stays a Vector2, int keys stay int. Saves go under user:// only (res:// is read-only in an exported game); the default path is under user://. Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "saves_file",
+   "what": "save_game(data, \"user://periscope_slot_1.save\") writes the file and returns true."
+  },
+  {
+   "name": "strings_bools_floats",
+   "what": "Strings, bools and floats (top-level, in arrays and in nested dictionaries) come back with the same value and type, read back from the file by a fresh copy of the script (as after a restart)."
+  },
+  {
+   "name": "ints_stay_ints",
+   "what": "Ints come back as ints (typeof TYPE_INT), not floats: level, gold, ints in arrays and nested dictionaries, read back from the file by a fresh copy of the script (as after a restart)."
+  },
+  {
+   "name": "vectors_survive",
+   "what": "Vector2 and Vector3 values (top-level and in an Array) come back as vectors with the same coordinates, not strings, read back from the file by a fresh copy of the script (as after a restart)."
+  },
+  {
+   "name": "nested_and_int_keys",
+   "what": "Arrays and nested dictionaries keep their keys and lengths, and a dictionary's int keys stay ints, read back from the file by a fresh copy of the script (as after a restart)."
+  },
+  {
+   "name": "second_save_replaces",
+   "what": "Saving a second, smaller dictionary to the same file and loading the file gives exactly that dictionary (nothing left from the first save)."
+  },
+  {
+   "name": "missing_file_empty",
+   "what": "load_game() for a file that doesn't exist returns {} without errors."
+  },
+  {
+   "name": "corrupt_file_empty",
+   "what": "load_game() returns {} for a damaged file and for a file holding a list instead of a dictionary (it doesn't crash)."
+  },
+  {
+   "name": "default_path_user",
+   "what": "save_game(data) without a path writes a file under user:// (none under res://), and load_game() without a path (in a fresh copy of the script) reads the same data back."
+  }
+ ],
+ "max_frames": 300,
+ "risky_ok": [
+  "FileAccess",
+  "DirAccess"
+ ],
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "Saves with plain JSON.stringify / JSON.parse_string, so ints come back as floats, vectors as strings and int keys as strings.",
+  "more_bad": {
+   "bad_res_path.gd": "Saves to res:// by default, which is read-only in an exported game.",
+   "bad_missing_file.gd": "Doesn't check that the save file exists, so load_game() crashes on a null FileAccess when there is no save yet.",
+   "bad_memory_cache.gd": "Writes plain JSON to the file but answers load_game() from the dictionary save_game() kept in memory, so it looks right until the game restarts and reads the lossy file."
+  },
+  "alt_good": [
+   "alt_good.gd",
+   "alt_good_store_var.gd",
+   "alt_good_json_native.gd"
+  ]
+ },
+ "harness": "harness.gd"
+}

@@ -1,0 +1,52 @@
+{
+ "id": "springarm_no_clip",
+ "title": "3D third-person camera that doesn't clip through walls",
+ "pain_point": "A camera at a fixed offset that goes through walls and under the floor, or a SpringArm3D whose cast hits the player's own collision shapes so the camera snaps into the player's head.",
+ "category": "camera, WASD and direction",
+ "script": "camera_rig.gd",
+ "base": "Node3D",
+ "actions": {},
+ "prompt": "Write `camera_rig.gd` for Godot 4 (GDScript 2.0), attached to the CameraRig node of a third-person player. Player.tscn:\n\nPlayer (CharacterBody3D): the scene root; it faces -Z, so +Z is behind it\n├─ Body (CollisionShape3D): a capsule 1.8 m tall\n├─ Backpack (CollisionShape3D): a box on the player's back, sticking out behind it\n├─ Bedroll (CollisionShape3D): a rolled-up mat strapped across the back of the backpack at head height, up to 0.9 m behind the player's centre\n└─ CameraRig (Node3D) <- camera_rig.gd: at head height (1.6 m), on the player's centre line; other code turns it (yaw) and tilts it (pitch) at any time\n   └─ Camera3D\n\nEverything is on the default collision layer 1, the Player included. Don't change the Player's collision layers or masks, and don't disable, move, resize or free any of its collision shapes: other code relies on them. The level has walls and a floor (StaticBody3D).\n\nKeep the scene's Camera3D (move it; don't free it or add another camera) 4.0 m behind the CameraRig along the CameraRig's own +Z axis, however the rig is turned or tilted. When level geometry is between the rig and that point, pull the camera in at once so it stays on the rig's side of whatever it hits, at most 0.5 m from the surface: never inside or behind a wall, never under the floor. Pull it in toward the rig along that axis; pushing it out from the surface along the hit normal is fine too. The cast must start at the rig itself, so even a wall 0.5 m behind the rig stops it. When the way is clear again, the camera goes back to the full 4.0 m within 1 second (smoothly is fine). The Player's own collision shapes must never pull the camera in. You may add a SpringArm3D in _ready() (and move the Camera3D under it) or cast a ray yourself every physics frame; if you cast a shape instead of a ray, use a sphere of radius at most 0.4 m. Reply with the complete script in one ```gdscript code block.",
+ "checks": [
+  {
+   "name": "full_length_behind",
+   "what": "With nothing in the way and the rig not turned, the scene's own Camera3D is 4.0 m behind the rig along its +Z axis (the Player's Backpack and Bedroll right behind the rig don't pull it in), and the Player's collision shapes, layer and mask are as the scene built them."
+  },
+  {
+   "name": "wall_behind",
+   "what": "With a wall 2.4 m behind the rig, the camera stays on the rig's side of it, at most 0.6 m in front of the wall's surface and near the rig's +Z axis (within 0.5 m), every frame."
+  },
+  {
+   "name": "full_length_turned",
+   "what": "With the rig turned 90° left and tilted 25° down while the game runs, the camera is 4.0 m behind the rig along the rig's turned +Z axis, and the Player's collision is unchanged."
+  },
+  {
+   "name": "wall_turned",
+   "what": "With the rig turned 90° left and tilted 25° down, a wall 1.8 m behind it and then a wall only 0.5 m behind it each keep the camera on the rig's side, at most 0.6 m in front of the wall and within 0.5 m of the rig's +Z axis."
+  },
+  {
+   "name": "floor_when_looking_up",
+   "what": "With the rig tilted 30° up (the arm pointing down behind the player), the floor pulls the camera in: it stays above the floor, at most 0.6 m above it and within 0.5 m of the rig's +Z axis."
+  },
+  {
+   "name": "back_to_full_length",
+   "what": "Once each of the three walls is removed, the camera is back at 4.0 m behind the rig within 1 second."
+  }
+ ],
+ "max_frames": 1200,
+ "reference": {
+  "good": "good.gd",
+  "bad": "bad.gd",
+  "bad_mistake": "A SpringArm3D that doesn't exclude the Player: its cast stops at the Player's own backpack, so the camera snaps into the player's head.",
+  "alt_good": [
+   "alt_good_hit_normal.gd",
+   "alt_good_raycast.gd",
+   "alt_good_sphere.gd"
+  ],
+  "other_bad": {
+   "bad_fixed_offset.gd": "The camera at a fixed offset with no collision check: it goes through walls and under the floor.",
+   "bad_sphere_no_exclude.gd": "A SpringArm3D casting a 0.35 m sphere that doesn't exclude the Player: the sphere starts inside the Backpack (ignored) but stops at the Bedroll, so the camera still sits inside the player."
+  }
+ },
+ "harness": "harness.gd"
+}
