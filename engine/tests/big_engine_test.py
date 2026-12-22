@@ -376,7 +376,7 @@ class Everything:
             low, high = e["seconds"]
             self.assertTrue(0 < low <= high and e["measured"], e)          # (both ends may round to the same)
             self.assertRegex(e["text"], r"^about .*(second|minute|hour)s?, from the speed measured on this computer$")
-        one, two = (self.get("/estimate", op="train", steps=n)["seconds"][1] for n in (10, 20))
+        one, two = (self.get("/estimate", op="train", steps=n)["seconds"][1] for n in (1000, 2000))   # (rounded to 0.1 s)
         self.assertAlmostEqual(two / one, 2, delta=0.1)
         self.assertGreater(self.get("/estimate", op="export")["bytes"], 0)
         self.assertIn("Unknown operation", self.get("/estimate", 400, op="fly")["error"])
