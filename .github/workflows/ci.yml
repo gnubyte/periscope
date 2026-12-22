@@ -22,13 +22,18 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      mac:
+        description: 'Only run these Python files, on the Mac (from engine/), for example tests/big_speed.py. Empty: run everything.'
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
   # A newer push to main or to the same pull request cancels the older run.
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ inputs.mac }}
   cancel-in-progress: true
 
 defaults:
@@ -45,6 +50,7 @@ env:
 jobs:
   engine:
     name: Engine tests
+    if: ${{ !inputs.mac }}
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -145,13 +151,22 @@ jobs:
             sysctl hw.memsize machdep.cpu.brand_string
           } 2>&1 | tee "$LOGS/install.log"
 
+      - name: Run the files asked for
+        if: inputs.mac
+        working-directory: engine
+        env:
+          FILES: ${{ inputs.mac }}
+        run: |
+          for f in $FILES; do python "$f" 2>&1 | tee "$LOGS/$(basename "$f").log"; done
+
       - name: Run Qwen4 and GLM-5.3-Flash on the Apple GPU
+        if: ${{ !inputs.mac }}
         working-directory: engine
         timeout-minutes: 15
         run: python tests/big_mps_test.py 2>&1 | tee "$LOGS/big_mps_test.log"
 
       - name: Run the big models' other tests
-        if: success() || failure()
+        if: ${{ !cancelled() && !inputs.mac }}
         working-directory: engine
         timeout-minutes: 20
         run: |
@@ -172,6 +187,7 @@ jobs:
 
   py310:
     name: Engine on Python 3.10
+    if: ${{ !inputs.mac }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -226,6 +242,7 @@ jobs:
 
   lora:
     name: LoRA tests
+    if: ${{ !inputs.mac }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -278,6 +295,7 @@ jobs:
 
   app:
     name: App tests (Workshop screen)
+    if: ${{ !inputs.mac }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
