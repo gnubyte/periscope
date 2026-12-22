@@ -202,7 +202,7 @@ class Both:
         lw = attach(m, names, 2, 4.0)
         gen, ps = torch.Generator().manual_seed(g), []
         for w in lw.values():
-            w.A, w.B = (torch.randn(p.shape, generator=gen) * 0.1 for p in (w.A, w.B))
+            w.A, w.B = ((torch.randn(p.shape, generator=gen) * 0.1).to(p.device) for p in (w.A, w.B))
             ps += w.trainable()
         self.addCleanup(detach, m, names)
         return ps

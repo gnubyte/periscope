@@ -157,7 +157,9 @@ jobs:
         env:
           FILES: ${{ inputs.mac }}
         run: |
-          for f in $FILES; do python "$f" 2>&1 | tee "$LOGS/$(basename "$f").log"; done
+          failed=0
+          for f in $FILES; do python "$f" 2>&1 | tee "$LOGS/$(basename "$f").log" || failed=1; done
+          exit $failed
 
       - name: Run Qwen4 and GLM-5.3-Flash on the Apple GPU
         if: ${{ !inputs.mac }}
