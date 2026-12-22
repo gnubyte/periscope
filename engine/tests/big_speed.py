@@ -29,10 +29,10 @@ DEV = sys.argv[1] if len(sys.argv) > 1 else "mps" if torch.backends.mps.is_avail
 QWEN = dict(D=2048, H=16, KV=2, HD=256, ROPE=64, HK=16, HV=32, DS=128, RANK=256, IH=4, ID=128, BUDGET=2048, E=16, TOP=8,
             FF=512)
 GLM = dict(D=4096, FFD=12288, FFE=2048, H=64, KD=128, HDK=256, V=256, RANK=512, QRANK=1536, IH=32, ID=128, POOL=16,
-           BUDGET=2048, E=8, TOPK=8, DENSE=0, NEXTN=0)
+           BUDGET=2048, E=8, TOPK=8, DENSE=0, NEXTN=0, L=4, MLA=[0, 0, 0, 1], FULL=[0, 0, 0, 1])
 TYPES = (GT.Q4_K, GT.Q4_0, GT.Q8_0, GT.Q6_K, GT.Q3_K, GT.Q2_K, GT.IQ2_XXS, GT.F16)
 SAMPLES = {t: quants.sample_blocks(t, 4096) for t in TYPES}
-WHOLE = {"qwen4": ("Qwen4 35B-A3B", 10, 248320 * 2048), "glm": ("GLM-5.3-Flash", 45 / 4, 154880 * 4096)}
+WHOLE = {"qwen4": ("Qwen4 35B-A3B", 40, 248320 * 2048), "glm": ("GLM-5.3-Flash", 45, 154880 * 4096)}
 
 
 class Quick:
@@ -122,8 +122,10 @@ def main():
     w = torch.randn(8192, 4096, device=DEV)
     print(f"  float32  multiplied:              {w.numel() / timed(lambda: x @ w.T, 0.7) / 1e9:6.2f}G weights/s")
     with tempfile.TemporaryDirectory() as d:
-        for key, (name, groups, vocab) in WHOLE.items():
+        for key, (name, layers, vocab) in WHOLE.items():
             m, path = model(key, d)
+            assert m.L == 4
+            groups = layers / m.L
             ids = [int(i) for i in np.random.default_rng(3).integers(5, 260, 256)]
             for how, keep in (("nothing kept expanded", 0), ("as Periscope runs it", None)):
                 m.store._expanded, m.store.budget = keep, 3e9 if keep == 0 else 4.5e9
