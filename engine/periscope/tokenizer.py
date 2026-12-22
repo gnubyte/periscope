@@ -1,7 +1,7 @@
 """Tokenizers rebuilt from the vocabulary stored inside a GGUF, plus each family's chat format.
 
-- Byte-level BPE ("gpt2" in GGUF): Qwen, Llama 3, Granite… The pre-tokenizer split differs per family
-  (tokenizer.ggml.pre), so it is chosen from that field.
+- Byte-level BPE ("gpt2" in GGUF): Qwen, GLM, Llama 3, Granite… The pre-tokenizer split differs per family
+  (tokenizer.ggml.pre), so it is chosen from that field, by the names llama.cpp's converter writes and its loader reads.
 - SentencePiece BPE ("llama" in GGUF): Gemma, Mistral, Llama 2. Implemented here the way llama.cpp does it:
   user-defined and control pieces are matched first, then the highest-scoring adjacent pair is merged until
   no merge is left, with <0xXX> byte fallback.
@@ -21,23 +21,84 @@ QWEN_PATTERN = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\
 LLAMA3_PATTERN = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*"
                   r"|\s*[\r\n]+|\s+(?!\S)|\s+")
 
+# tokenizer.ggml.pre of vocabularies that came from tiktoken: a word that is a token by itself is that token, whatever
+# the merges would make of it. The rest of the word splitting is the family's own (Qwen4: Qwen 3.5's; GLM: Llama 3's).
+IGNORE_MERGES = ("llama-bpe", "qwen4", "glm4", "glm5")
+
+
+def split_reasoning(text: str) -> tuple[str, str]:
+    """(what an assistant turn thought, what it answered), for a turn that still has its thinking in it: a block that
+    opens the turn, or one whose <think> was the prompt's last token. A turn that only talks about the tags keeps them."""
+    thought, end, answer = text.partition("</think>")
+    if not end or "<think>" in thought and not thought.lstrip().startswith("<think>"):
+        return "", text
+    return thought.lstrip().removeprefix("<think>"), answer
+
+
+def render_qwen4(system: str | None, turns: list[tuple[str, str]], think: bool = False) -> str:
+    """Qwen4 (35B-A3B), as its chat template writes it. The first system message is always the reasoning effort ("high"
+    with thinking on, the template's default, and "off" with it off); your own system prompt is a second one. The
+    thinking block has no line breaks around it, and every earlier answer has one, empty if it didn't think."""
+    s = f"<|im_start|>system\nReasoning effort is set to {'high' if think else 'off'}.<|im_end|>\n"
+    if system:
+        s += f"<|im_start|>system\n{system}<|im_end|>\n"
+    for role, text in turns:
+        if role == "assistant":
+            thought, answer = split_reasoning(text)
+            text = f"<think>{thought.strip()}</think>{answer.strip()}"
+        s += f"<|im_start|>{role}\n{text}<|im_end|>\n"
+    return s + ("<|im_start|>assistant\n<think>" if think else "<|im_start|>assistant\n<think></think>")
+
+
+def render_glm5(system: str | None, turns: list[tuple[str, str]], think: bool = False) -> str:
+    """GLM-5.3-Flash. With thinking on this is its chat template's own text: the effort line, then the turns, each
+    opened by its role token and closed only by the next one, then an open thinking block. That template can't turn
+    thinking off, so off is GLM-5.2's template, which writes the same tokens: no effort line and an empty thinking
+    block, as 5.3's own template writes an answer that didn't think. (Not tried on the real model.)"""
+    s = "[gMASK]<sop>" + ("<|system|>Reasoning Effort: Max" if think else "")
+    if system:
+        s += f"<|system|>{system}"
+    for role, text in turns:
+        if role == "assistant":
+            before, end, _ = text.partition("</think>")     # cut as its template cuts it, wherever the tags are
+            text = f"<think>{before.split('<think>')[-1] if end else ''}</think>{text.split('</think>')[-1].strip()}"
+        s += f"<|{role}|>{text}"
+    return s + ("<|assistant|><think>" if think else "<|assistant|><think></think>")
+
+
+def own_dialog(arch: str, tok=None):
+    """The multi-turn renderer of a family whose format is written once for both the Trace screen (ChatFormat.render)
+    and strands (render_dialog): f(system, [(role, text)…], think) -> text. None for the other families."""
+    if arch == "glm5-next":
+        return render_glm5
+    if arch == "qwen4exp" and getattr(getattr(tok, "chat", None), "qwen4", True):
+        return render_qwen4
+    return None
+
 
 class ChatFormat:
     """How one model family wraps a user message. Kept small and explicit so it can be compared with Ollama."""
 
-    def __init__(self, arch: str, tok):
+    def __init__(self, arch: str, tok, template: str | None = None, pre: str | None = None):
         self.arch = arch
         self.tok = tok
         self.default_system = None  # the Ollama Modelfile's SYSTEM, set by the engine so prompts match Ollama's
+        # llama.cpp's qwen4exp is two models: Qwen4, and Qwen3.8-Flash-Next, which talks like Qwen 3.5 (a line break
+        # inside the thinking block). The file's own template tells them apart, or without one its pre-tokenizer's name.
+        breaks = "<think>\\n" in template or "<think>\n" in template if template else pre == "qwen35"
+        self.qwen4 = arch == "qwen4exp" and not breaks
 
     def render(self, user: str, system: str | None = None, think: bool = False) -> str:
         a = self.arch
         explicit = bool(system)
         system = system or self.default_system
-        if a in ("qwen35", "qwen3", "qwen3moe"):
+        own = own_dialog(a, self.tok)
+        if own:
+            return own(system, [("user", user)], think)
+        if a in ("qwen35", "qwen3", "qwen3moe", "qwen4exp"):
             s = f"<|im_start|>system\n{system}<|im_end|>\n" if system else ""
             s += f"<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"
-            if a == "qwen35" or think is not None:
+            if a in ("qwen35", "qwen4exp") or think is not None:
                 s += "<think>\n" if think else "<think>\n\n</think>\n\n"
             return s
         if a == "qwen2":
@@ -69,6 +130,7 @@ class _Base:
     bos_text: str = ""
 
     def _setup_common(self, gf, types):
+        arch = gf.arch()
         self.vocab_size = len(self.tokens)
         self.special = {i for i, t in enumerate(types) if t in (3, 4) and self._looks_special(self.tokens[i])}
         bos = gf.meta.get("tokenizer.ggml.bos_token_id")
@@ -81,9 +143,21 @@ class _Base:
         for s in ("<|endoftext|>", "<|im_end|>", "<end_of_turn>", "<|end_of_text|>", "<|eot_id|>", "<eos>", "</s>"):
             if s in self.vocab:
                 stops.add(self.vocab[s])
+        if arch.startswith("glm"):   # GLM has no end-of-turn token: its turn ends where it opens another one
+            roles = ("<|user|>", "<|observation|>", "<|assistant|>", "<|system|>")
+            stops |= {self.vocab[s] for s in roles if s in self.vocab}
+        if arch in ("qwen4exp", "glm5-next"):
+            for k in ("eot", "eom"):   # end of turn, and end of a turn that calls a tool
+                i = gf.meta.get(f"tokenizer.ggml.{k}_token_id")
+                if i is not None and int(i) < self.vocab_size:
+                    stops.add(int(i))
         self.stop_ids = stops
         self.eos = int(eos) if eos is not None else -1
-        self.chat = ChatFormat(gf.arch(), self)
+        try:
+            template = gf.field("tokenizer.chat_template") if arch == "qwen4exp" else None
+        except KeyError:
+            template = None
+        self.chat = ChatFormat(arch, self, template, gf.meta.get("tokenizer.ggml.pre"))
 
     @staticmethod
     def _looks_special(t: str) -> bool:
@@ -107,11 +181,11 @@ class BPETokenizer(_Base):
         pre = gf.meta.get("tokenizer.ggml.pre", "default")
         vocab = {t: i for i, t in enumerate(tokens)}
         merge_pairs = [tuple(m.split(" ", 1)) for m in merges]
-        tk = Tokenizer(BPE(vocab=vocab, merges=merge_pairs, byte_fallback=False, ignore_merges=pre == "llama-bpe"))
-        if pre in ("qwen2", "qwen35") or gf.arch().startswith("qwen"):
+        tk = Tokenizer(BPE(vocab=vocab, merges=merge_pairs, byte_fallback=False, ignore_merges=pre in IGNORE_MERGES))
+        if pre in ("qwen2", "qwen35", "qwen4") or gf.arch().startswith("qwen"):
             pts = [pre_tokenizers.Split(Regex(QWEN_PATTERN), behavior="isolated", invert=False),
                    pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)]
-        elif pre in ("llama-bpe", "llama3", "smaug-bpe"):
+        elif pre in ("llama-bpe", "llama3", "smaug-bpe", "glm4", "glm5", "chatglm-bpe") or gf.arch().startswith("glm"):
             pts = [pre_tokenizers.Split(Regex(LLAMA3_PATTERN), behavior="isolated", invert=False),
                    pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)]
         elif pre == "refact":   # Granite: every digit on its own, then the GPT-2 split
@@ -123,6 +197,8 @@ class BPETokenizer(_Base):
         tk.decoder = decoders.ByteLevel()
         self.tokens, self.vocab = tokens, vocab
         self._setup_common(gf, types)
+        if gf.arch() in ("qwen4exp", "glm5-next"):   # every control and user-defined token, as llama.cpp: "/nothink" too
+            self.special |= {i for i, t in enumerate(types) if t in (3, 4) and tokens[i]}
         tk.add_special_tokens([AddedToken(tokens[i], special=True, normalized=False) for i in sorted(self.special)])
         self.tk = tk
 

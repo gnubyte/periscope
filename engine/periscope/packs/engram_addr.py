@@ -230,6 +230,8 @@ class GGUFIndex:
                 if nd > 8:
                     raise EngramError(f"{path}: tensor {name!r} has {nd} dimensions")
                 dims = tuple(u64() for _ in range(nd))
+                while len(dims) > 1 and dims[-1] == 1:       # llama-quantize pads every tensor to four dimensions
+                    dims = dims[:-1]
                 tpos = f.tell()
                 ttype, rel = u32(), u64()
                 infos.append((name, ttype, dims, rel, tpos))

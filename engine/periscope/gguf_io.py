@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import struct
 import subprocess
+import sys
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -67,47 +72,159 @@ def ollama_model_dirs() -> list[Path]:
     return out
 
 
+class _CutShort(ValueError):
+    """The file ends before what its header says must come."""
+
+
+class _Header:
+    """A GGUF's header read front to back, for the picker: the scalar metadata, and what the tensor list adds up to,
+    without the vocabulary, the memory map or the numpy views a real open makes.
+
+    The slow part of a header is its vocabulary: half a million short strings, each found only by the length of the one
+    before. So a long list of strings is jumped over by looking for the metadata key (or tensor) that has to follow it.
+    What is read from there on must then agree with the counts at the top of the file and with where each tensor's data
+    starts (also when only the metadata was asked for); if anything doesn't, the header is read again string by string."""
+
+    CHUNK, MOST = 1 << 20, 1 << 29          # bytes read at a time; more header than this is a damaged file
+    SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    FMT = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+    AFTER = tuple(b"\0\0\0\0\0\0\0" + k for k in (b"tokenizer.", b"general.", b"split.", b"quantize.", b"token_embd.",
+                                                  b"output", b"blk.0."))
+
+    def __init__(self, fh, size: int):
+        self.fh, self.size, self.buf, self.at, self.jumped = fh, size, bytearray(), 0, False
+
+    def need(self, end: int):
+        if end > min(self.size, self.MOST):
+            raise _CutShort("the header runs past the end of the file")
+        while len(self.buf) < end:
+            more = self.fh.read(max(self.CHUNK if self.buf else self.CHUNK >> 2, end - len(self.buf)))
+            if not more:
+                raise _CutShort("the file ends inside its header")
+            self.buf += more
+
+    def nums(self, fmt: str) -> tuple:
+        st = struct.Struct("<" + fmt)
+        self.need(self.at + st.size)
+        out = st.unpack_from(self.buf, self.at)
+        self.at += st.size
+        return out
+
+    def text(self) -> str:
+        n, = self.nums("Q")
+        self.need(self.at + n)
+        self.at += n
+        return self.buf[self.at - n:self.at].decode("utf-8", "replace")
+
+    def _is_entry(self, at: int) -> bool:
+        """Whether what is at `at` reads as a metadata key and its type, or as a tensor's name and dimensions."""
+        n = self.buf[at]
+        self.need(min(at + 8 + n + 4, self.size))
+        name, kind = bytes(self.buf[at + 8:at + 8 + n]), int.from_bytes(self.buf[at + 8 + n:at + 12 + n], "little")
+        tensor = name.startswith((b"token_embd.", b"output", b"blk."))
+        return bool(re.fullmatch(rb"[\w.-]+", name)) and (1 <= kind <= 4 if tensor else kind <= 12)
+
+    def skip_strings(self, n: int, jump: bool):
+        self.need(self.at + 8 * n)
+        if jump and n > 1000:
+            lo = self.at + 8 * n
+            far = lo + 40 * n                       # a vocabulary's strings are shorter than this on average
+            while lo < far:
+                hits = [i for i in (self.buf.find(k, lo) for k in self.AFTER) if i > 0]
+                if hits and self._is_entry(min(hits) - 1):
+                    self.at, self.jumped = min(hits) - 1, True
+                    return
+                if hits:
+                    lo = min(hits) + 1
+                    continue
+                lo = max(lo, len(self.buf) - 32)
+                if len(self.buf) >= self.size:
+                    break
+                self.need(len(self.buf) + 1)
+        buf, at = self.buf, self.at
+        for _ in range(n):
+            if at + 8 > len(buf):
+                self.need(at + 8)
+            at += 8 + int.from_bytes(buf[at:at + 8], "little")
+        self.at = at
+
+    def read(self, tensors: bool = True, jump: bool = True) -> dict:
+        """{meta: {key: value} without the lists, and if `tensors`: params (elements of all tensors), kinds ({ggml type:
+        elements of the layers' tensors}), end (bytes the whole file must have)}."""
+        self.at, self.jumped = 0, False
+        if self.size < 24 or self.nums("4s")[0] != b"GGUF":
+            return {"meta": {}}
+        _version, n_tensors, n_keys = self.nums("IQQ")
+        meta: dict = {}
+        for _ in range(n_keys):
+            key = self.text()
+            if not key:
+                raise ValueError("not a metadata list")      # the padding behind it, read as a key
+            t, = self.nums("I")
+            if t == 8:
+                meta[key] = self.text()
+            elif t != 9:
+                meta[key], = self.nums(self.FMT[t])
+            else:
+                et, n = self.nums("IQ")
+                if et == 8:
+                    self.skip_strings(n, jump)
+                else:
+                    self.at += self.SIZES[et] * n
+        out = {"meta": meta}
+        if not tensors and not self.jumped:     # after a jump the tensor list has to agree too: a key that sits between
+            return out                          # two lists of strings would be missing here, and a tensor read as a key
+        align, params, kinds, spans = int(meta.get("general.alignment") or 32), 0, {}, []
+        for _ in range(n_tensors):
+            name = self.text()
+            dims, = self.nums("I")
+            if not name or not 0 < dims <= 4:
+                raise ValueError("not a tensor list")
+            *shape, kind, start = self.nums(f"{dims}QIQ")
+            n = math.prod(shape)
+            params += n
+            if name.startswith("blk."):
+                kinds[kind] = kinds.get(kind, 0) + n
+            block, size = _gguf.GGML_QUANT_SIZES.get(kind, (1, None))    # a dict keyed by an IntEnum
+            spans.append((start, None if size is None else n // block * size))
+        data, at = -(-self.at // align) * align, 0
+        for start, size in spans:
+            if start != at and at is not None or start % align:
+                raise ValueError("the tensors aren't where they should be")
+            at = None if size is None else start + -(-size // align) * align
+        start, size = spans[-1] if spans else (0, 0)
+        end = self.at if not spans else None if size is None else data + start + size
+        if tensors:
+            out.update(params=params, kinds=kinds, end=end)
+        return out
+
+
+def read_header(path: str, tensors: bool = True) -> dict:
+    with open(path, "rb", buffering=0) as fh:
+        h = _Header(fh, os.fstat(fh.fileno()).st_size)
+        try:
+            return h.read(tensors)
+        except (ValueError, KeyError, struct.error):
+            pass
+        try:
+            return h.read(tensors, jump=False)
+        except (ValueError, KeyError, struct.error) as e:
+            if not tensors:
+                raise
+            cut = isinstance(e, _CutShort)
+        return {**h.read(False, jump=False), "cut": cut}       # the metadata at least
+
+
 def quick_meta(path: str, max_kv: int = 64) -> dict:
     """Read scalar metadata from a GGUF header without loading tensor info or big arrays (fast)."""
-    import struct
-    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-    fmt = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-    out = {}
-    with open(path, "rb") as fh:
-        rd = fh.read
-        if rd(4) != b"GGUF":
-            return out
-        ver, = struct.unpack("<I", rd(4))
-        _n_t, n_kv = struct.unpack("<QQ", rd(16))
-
-        def rstr():
-            n, = struct.unpack("<Q", rd(8))
-            return rd(n).decode("utf-8", "replace")
-        for _ in range(min(n_kv, 10_000)):
-            key = rstr()
-            t, = struct.unpack("<I", rd(4))
-            if t == 8:
-                out[key] = rstr()
-            elif t == 9:
-                at, n = struct.unpack("<IQ", rd(12))
-                if at == 8:
-                    for _ in range(n):
-                        ln, = struct.unpack("<Q", rd(8))
-                        fh.seek(ln, 1)
-                else:
-                    fh.seek(sizes[at] * n, 1)
-            else:
-                out[key], = struct.unpack("<" + fmt[t], rd(sizes[t]))
-    return out
+    return read_header(path, tensors=False)["meta"]
 
 
-_DISK_CACHE: dict = {}
-
-
-def disk_models() -> list[dict]:
-    """Read Ollama's manifests straight from disk (no Ollama server needed)."""
+def disk_models(stores: list[Path] | None = None) -> list[dict]:
+    """Read Ollama's manifests straight from disk (no Ollama server needed). `stores`: these model folders of Ollama's
+    instead of the ones that can be found."""
     out = []
-    for root in ollama_model_dirs():
+    for root in ollama_model_dirs() if stores is None else stores:
         for mf in (root / "manifests").rglob("*"):
             if not mf.is_file():
                 continue
@@ -121,6 +238,7 @@ def disk_models() -> list[dict]:
             except Exception:
                 continue
             item = {"name": name, "path": None, "arch": None, "source": "disk", "parameters": ""}
+            files = []          # a split model has one layer per part, in order
 
             def blob(d):
                 return root / "blobs" / d["digest"].replace(":", "-")
@@ -128,7 +246,7 @@ def disk_models() -> list[dict]:
                 mt, b = ly.get("mediaType", ""), blob(ly)
                 try:
                     if mt.endswith("image.model"):
-                        item["path"], item["size"] = str(b), ly.get("size", 0)
+                        files.append(str(b))
                     elif mt.endswith("image.template"):
                         item["template"] = b.read_text()
                     elif mt.endswith("image.system"):
@@ -148,31 +266,26 @@ def disk_models() -> list[dict]:
                 item["quantization"] = cfg.get("file_type")
             except Exception:
                 pass
-            if not item["path"] or not os.path.exists(item["path"]):
+            if not files or not os.path.exists(files[0]):
                 continue
-            key = (item["path"], os.path.getmtime(item["path"]))
-            if key not in _DISK_CACHE:
-                try:
-                    meta = quick_meta(item["path"])
-                    f = meta.get
-                    arch = f("general.architecture")
-                    _DISK_CACHE[key] = {"arch": arch, "layers": f(f"{arch}.block_count"), "d_model": f(f"{arch}.embedding_length"),
-                                        "experts": f(f"{arch}.expert_count"), "parameter_size": f("general.size_label")}
-                except Exception:
-                    _DISK_CACHE[key] = {}
-            item.update(_DISK_CACHE[key])
+            here = [f for f in files if os.path.exists(f)]
+            _add_facts(item, here, [os.path.basename(f) for f in files if f not in here], name)
             out.append(item)
     return out
 
 
-def list_ollama_models() -> list[dict]:
+def list_ollama_models(cache_dir=None) -> list[dict]:
     """Every locally pulled Ollama model, with its GGUF path and basic architecture facts. Uses the Ollama API and
-    also reads Ollama's model folders directly, so models still show when Ollama is not running or cannot see them."""
+    also reads Ollama's model folders directly, so models still show when Ollama is not running or cannot see them.
+    `cache_dir`: where `local_models` keeps what the headers said (it writes them; here they are only used)."""
+    if cache_dir:
+        _kept_headers(cache_dir)
     try:
         tags = ollama_api("/api/tags")["models"]
     except Exception:
         tags = []
-    out = []
+    out, disk = [], disk_models()
+    by_file = {os.path.realpath(d["path"]): d for d in disk}    # Ollama's API names only the first file of a split model
     for m in tags:
         name = m["name"]
         item = {"name": name, "size": m.get("size", 0), "family": m.get("details", {}).get("family"),
@@ -198,15 +311,159 @@ def list_ollama_models() -> list[dict]:
         except Exception:
             pass
         item["source"] = "ollama"
+        if item["path"]:
+            if os.path.realpath(item["path"]) not in by_file:       # a store that wasn't found: ask the one it is in
+                by_file.update((os.path.realpath(d["path"]), d) for d in disk_models([Path(item["path"]).parent.parent]))
+            d = by_file.setdefault(os.path.realpath(item["path"]), {})
+            _add_facts(item, d.get("parts") or [item["path"]], d.get("missing_parts") or [], name)
         out.append(item)
     seen = {m["name"] for m in out} | {m["name"].removesuffix(":latest") for m in out}
-    paths = {m["path"] for m in out if m.get("path")}
-    for d in disk_models():
-        if d["name"] not in seen and d["path"] not in paths:
+    paths = {os.path.realpath(m["path"]) for m in out if m.get("path")}
+    for d in disk:
+        if d["name"] not in seen and os.path.realpath(d["path"]) not in paths:
             seen.add(d["name"])
-            paths.add(d["path"])
+            paths.add(os.path.realpath(d["path"]))
             out.append(d)
     return out
+
+
+class _ArrayParts:
+    """The `parts` of a metadata array, made when they are looked at. gguf's reader makes two numpy views per string,
+    which for a 150k-token vocabulary with its merges takes seconds and hundreds of MB before anyone asked for it."""
+
+    def __init__(self, head: list, data, starts, lengths=None):
+        self.head, self.data, self.starts, self.lengths = head, data, starts, lengths
+        self.per = 1 if lengths is None else 2           # a string is two parts: its length and its bytes
+        self.count = len(data) if lengths is None else len(starts)
+
+    def __len__(self):
+        return len(self.head) + self.per * self.count
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        i = int(i) + (len(self) if i < 0 else 0)
+        if i < len(self.head):
+            return self.head[i]
+        j, k = divmod(i - len(self.head), self.per)
+        if not 0 <= j < self.count:
+            raise IndexError(i)
+        if self.lengths is None:
+            return self.data[j:j + 1]
+        if k == 0:
+            return self.lengths[j:j + 1]
+        return self.data[self.starts[j]:self.starts[j] + int(self.lengths[j])]
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
+
+
+class _Reader(GGUFReader):
+    """gguf's reader, except that metadata arrays are indexed in one go instead of element by element. Same fields,
+    same values, same errors for a damaged file; opening a model with a big vocabulary takes tenths of a second."""
+
+    MOST = 1 << 30           # gguf.cpp's limit on array elements and string bytes
+    # Tensors whose own shape ends in a 1, and their dimensions as the converters write them: Qwen's gate for the shared
+    # expert is a matrix with one output, [D, 1], and GLM's convolutions are [kernel, 1, channels, 1].
+    ENDS_IN_ONE = {"ffn_gate_inp_shexp.weight": 2, "ssm_conv1d_q.weight": 4, "ssm_conv1d_k.weight": 4, "ssm_conv1d_v.weight": 4}
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.tensors = [self._own_dims(t) for t in self.tensors]
+
+    @classmethod
+    def _own_dims(cls, t):
+        """llama-quantize writes four dimensions for every tensor (a matrix as [in, out, 1, 1]), the converters only a
+        tensor's own. The same model must look the same either way, and as the converter wrote it: fingerprints hash the
+        shapes, and an adapter must fit them."""
+        n = len(t.shape)
+        while n > 1 and int(t.shape[n - 1]) == 1:
+            n -= 1
+        n = max(n, cls.ENDS_IN_ONE.get(t.name.split(".", 2)[-1], 1))
+        if n == len(t.shape):
+            return t
+        shape = np.ones(n, dtype=t.shape.dtype)
+        shape[:len(t.shape)] = t.shape[:n]                 # (in `data`, the last axis counts bytes when it is quantized)
+        return t._replace(shape=shape, data=t.data.reshape(*(int(x) for x in shape[:0:-1]), t.data.shape[-1]))
+
+    def _build_fields(self, offs: int, count: int) -> int:
+        if self.byte_order != "I" or sys.byteorder != "little":
+            return super()._build_fields(offs, count)
+        for _ in range(int(count)):
+            start = offs
+            klen, kdata = self._get_str(offs)
+            offs += int(klen.nbytes + kdata.nbytes)
+            key = str(bytes(kdata), encoding="utf-8")
+            if "\0" in key:
+                raise ValueError(f"Key {key!r} contains a NUL byte")
+            kind = self._get(offs, np.uint32)
+            offs += 4
+            head = [klen, kdata, kind]
+            item = self._get(offs, np.uint32) if int(kind[0]) == GGUFValueType.ARRAY else None
+            if item is not None and int(item[0]) != GGUFValueType.ARRAY:
+                size, parts, data, types = self._array(offs, item, head)
+            else:
+                size, more, idx, types = self._get_field_parts(offs, kind[0])
+                parts, data = head + more, [i + len(head) for i in idx]
+            self._push_field(_gguf.ReaderField(start, key, parts, data, types), skip_sum=True)
+            offs += size
+        return offs
+
+    def _array(self, offs: int, item, head: list):
+        n = self._get(offs + 4, np.uint64)
+        count, start, et = int(n[0]), offs + 12, GGUFValueType(int(item[0]))
+        if count > self.MOST:
+            raise ValueError(f"Array length {count} exceeds maximum {self.MOST}")
+        head, types = [*head, item, n], [GGUFValueType.ARRAY] + ([et] if count else [])
+        raw = np.asarray(self.data)
+        if et != GGUFValueType.STRING:
+            dt = np.dtype(self.gguf_scalar_to_np[et])
+            if start + count * dt.itemsize > raw.nbytes:
+                raise ValueError(f"An array of {count} {et.name} values exceeds the file's size ({raw.nbytes} bytes)")
+            vals = raw[start:start + count * dt.itemsize].view(dt)
+            return 12 + vals.nbytes, _ArrayParts(head, vals, None), range(len(head), len(head) + count), types
+        starts, lengths = np.empty(count, np.int64), np.empty(count, np.uint64)
+        buf, end, at = memoryview(raw), raw.nbytes, start
+        for i in range(count):
+            if at + 8 > end:
+                raise ValueError(f"An array of {count} strings exceeds the file's size ({end} bytes)")
+            ln = int.from_bytes(buf[at:at + 8], "little")
+            if ln > self.MOST:
+                raise ValueError(f"String length {ln} exceeds maximum {self.MOST}")
+            if at + 8 + ln > end:
+                raise ValueError(f"String length {ln} exceeds remaining file size {end - at - 8}")
+            starts[i], lengths[i] = at + 8, ln
+            at += 8 + ln
+        return at - offs, _ArrayParts(head, raw, starts, lengths), range(len(head) + 1, len(head) + 1 + 2 * count, 2), types
+
+
+def _open_reader(path) -> _Reader:
+    """A reader, or a ValueError that names the file: of a split model's many parts, the one that is damaged."""
+    name = Path(path).name
+    try:
+        return _Reader(str(path))
+    except (ValueError, IndexError) as e:
+        if "magic" in str(e):
+            raise ValueError(f"{name} is not a GGUF file") from e
+        short = isinstance(e, IndexError) or any(w in str(e) for w in ("exceeds", "empty file", "reshape", "larger dtype"))
+        raise ValueError(f"{name} " + ("is cut short or damaged (an interrupted download or copy?)" if short else
+                                       "can't be read") + f": {e}") from e
+
+
+# Not in `meta`: long, and the tokenizer asks for them with `field`.
+_LONG_KEYS = ("tokenizer.ggml.tokens", "tokenizer.ggml.merges", "tokenizer.ggml.token_type", "tokenizer.ggml.scores",
+              "tokenizer.chat_template")
+
+
+def _read_meta(reader, meta: dict) -> dict:
+    for k, f in reader.fields.items():
+        if k in _LONG_KEYS or k in meta:
+            continue
+        try:
+            meta[k] = f.contents()
+        except Exception:
+            pass
+    return meta
 
 
 @dataclass
@@ -215,6 +472,15 @@ class TensorInfo:
     dtype: str
     shape: list[int]  # ggml order: ne0 (fastest / input dim) first
     n: int
+
+
+class Place(NamedTuple):
+    """Where a tensor's bytes are, for code that reads them itself instead of through the memory map."""
+    path: str
+    offset: int               # from the start of the file
+    n_bytes: int
+    ggml_type: Any            # GGMLQuantizationType
+    shape: tuple              # ggml order: ne0 (row length) first
 
 
 @dataclass
@@ -226,21 +492,16 @@ class GGUFFile:
 
     @classmethod
     def open(cls, path: str) -> "GGUFFile":
-        r = GGUFReader(path)
-        meta = {}
-        for k, f in r.fields.items():
-            if k in ("tokenizer.ggml.tokens", "tokenizer.ggml.merges", "tokenizer.ggml.token_type",
-                     "tokenizer.ggml.scores", "tokenizer.chat_template"):
-                continue
-            try:
-                meta[k] = f.contents()
-            except Exception:
-                pass
+        r = _open_reader(path)
         tensors = {}
         for t in r.tensors:
             shape = [int(x) for x in t.shape]
             tensors[t.name] = TensorInfo(t.name, t.tensor_type.name, shape, int(np.prod(shape)))
-        return cls(path, r, meta, tensors)
+        return cls(path, r, _read_meta(r, {}), tensors)
+
+    @property
+    def paths(self) -> list[Path]:
+        return [Path(self.path)]
 
     def arch(self) -> str:
         return self.meta["general.architecture"]
@@ -249,10 +510,11 @@ class GGUFFile:
         return self.meta.get(f"{self.arch()}.{key}", default)
 
     def raw(self, name: str):
-        for t in self.reader.tensors:
-            if t.name == name:
-                return t
-        raise KeyError(name)
+        return self._index()[name]
+
+    def where(self, name: str) -> Place:
+        t = self._index()[name]
+        return Place(str(self.path), int(t.data_offset), int(t.n_bytes), t.tensor_type, tuple(int(x) for x in t.shape))
 
     def load(self, name: str) -> np.ndarray:
         """Dequantize a tensor to float32 numpy, shape reversed from ggml (rows=ne1, cols=ne0)."""
@@ -267,6 +529,10 @@ class GGUFFile:
 
     def field(self, key: str):
         return self.reader.fields[key].contents()
+
+    def merged(self):
+        """What a writer copies from: `fields`, `tensors` and `endianess` of the whole model (see GGUFSet.merged)."""
+        return self.reader
 
 
 class GGUFSet:
@@ -286,6 +552,9 @@ class GGUFSet:
     first), as in `TensorInfo`. Problems that don't stop reading (a part whose `split.no` doesn't match its
     position, a tensor count that disagrees with `split.tensors.count`) are logged in `warnings`; missing parts and
     a tensor that appears in two parts raise.
+
+    It also offers all of `GGUFFile` (path, meta, hp, raw, load, field, where, and tensors with dtype, shape and n), so
+    code that takes a model file takes a set.
     """
 
     class Tensor(NamedTuple):
@@ -304,12 +573,21 @@ class GGUFSet:
         def n_elements(self) -> int:
             return int(self.tensor.n_elements)
 
+        @property
+        def dtype(self) -> str:
+            return self.ggml_type.name
+
+        @property
+        def n(self) -> int:
+            return int(self.tensor.n_elements)
+
     _MISSING = object()
 
     def __init__(self, paths: list, readers: list):
         self.paths = [Path(p) for p in paths]
         self.readers = list(readers)
         self.warnings: list[str] = []
+        self._meta: dict | None = None
         self.tensors: dict[str, GGUFSet.Tensor] = {}
         for i, r in enumerate(self.readers):
             for t in r.tensors:
@@ -341,7 +619,7 @@ class GGUFSet:
     def open(cls, path) -> "GGUFSet":
         """Open a single GGUF, or all parts of a split one (pass any part)."""
         paths = cls.shard_paths(path)
-        readers = [GGUFReader(str(p)) for p in paths]
+        readers = [_open_reader(p) for p in paths]
         return cls(paths, readers)
 
     def close(self):
@@ -445,7 +723,60 @@ class GGUFSet:
     def arch(self) -> str:
         return self.field("general.architecture")
 
+    @property
+    def path(self) -> str:
+        """The first part (the whole model when there is one file)."""
+        return str(self.paths[0])
+
+    @property
+    def meta(self) -> dict:
+        """Every metadata value except the long tokenizer lists, as `GGUFFile.meta`. The first part that has a key
+        counts, as in `field`."""
+        if self._meta is None:
+            meta: dict = {}
+            for r in self.readers:
+                _read_meta(r, meta)
+            self._meta = meta
+        return self._meta
+
+    def hp(self, key: str, default=None):
+        return self.meta.get(f"{self.arch()}.{key}", default)
+
+    @property
+    def reader(self):
+        """The file's reader, when the model is one file. A split model has none (AttributeError): its parts are in
+        `readers`, and `merged()` shows them as one."""
+        if len(self.readers) != 1:
+            raise AttributeError(f"a model of {len(self.readers)} files has no single reader; use .readers or .merged()")
+        return self.readers[0]
+
+    def merged(self):
+        """`fields`, `tensors` and `endianess` of all parts together, for code that writes a copy of the model as one
+        file. The split.* keys are left out: they are about the parts."""
+        if len(self.readers) == 1:
+            return self.readers[0]
+        fields: dict = {}
+        for r in self.readers:
+            for k, f in r.fields.items():
+                if not k.startswith("split."):
+                    fields.setdefault(k, f)
+        return SimpleNamespace(fields=fields, tensors=[t.tensor for t in self.tensors.values()],
+                               endianess=self.readers[0].endianess, alignment=self.readers[0].alignment)
+
     # ------------------------------------------------------------------ tensors
+    def raw(self, name: str):
+        """The gguf ReaderTensor of a tensor: name, tensor_type, shape, data (memory-mapped, still quantized)."""
+        return self.tensors[name].tensor
+
+    def load(self, name: str) -> np.ndarray:
+        """Dequantize a tensor to float32 numpy, shape reversed from ggml (rows=ne1, cols=ne0)."""
+        t = self.tensors[name].tensor
+        return np.asarray(dequantize(t.data, t.tensor_type), dtype=np.float32)
+
+    def where(self, name: str) -> Place:
+        t = self.tensors[name]
+        return Place(str(self.paths[t.shard]), int(t.tensor.data_offset), t.n_bytes, t.ggml_type, t.shape)
+
     def tensor_bytes(self, name: str, start: int = 0, n: int | None = None) -> np.ndarray:
         """`n` raw bytes of a tensor starting `start` bytes in (all of it from `start` when `n` is None), as a uint8
         memory-mapped slice: still quantized, nothing decoded or copied. Asking for bytes outside the tensor raises
@@ -622,33 +953,137 @@ def _quant_name(ft) -> str | None:
     if ft is None:
         return None
     if not _FILE_TYPE:
-        try:
-            LlamaFileType = _gguf.LlamaFileType
-            _FILE_TYPE.update({int(e.value): e.name.replace("MOSTLY_", "") for e in LlamaFileType})
+        try:      # in one step: several threads read headers. 143 is newer than the vendored list
+            _FILE_TYPE.update({143: "PTQ1_0", **{int(e.value): e.name.replace("MOSTLY_", "") for e in _gguf.LlamaFileType}})
         except Exception:
             pass
     return _FILE_TYPE.get(int(ft), f"type {ft}")
+
+
+def _known_quant(ft) -> str | None:
+    """The file type's name, or None if there is none, or none that means anything here."""
+    q = _quant_name(ft)
+    return None if q is None or q == "GUESSED" or q.startswith("type ") else q
+
+
+def _kind_name(kind: int) -> str:
+    try:
+        return GGMLQuantizationType(kind).name
+    except ValueError:
+        return {143: "PTQ1_0"}.get(kind, f"type {kind}")
+
+
+def _human(n: float) -> str:
+    """1.9e9 -> '1.9B', 3.2e11 -> '320B'."""
+    for div, unit in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= div:
+            return f"{n / div:.1f}".removesuffix(".0") + unit if n < 10 * div else f"{n / div:.0f}{unit}"
+    return str(int(n))
 
 
 _META_CACHE: dict = {}
 
 
 def gguf_file_info(path: str) -> dict:
-    """Header facts about one .gguf file (cached by path + mtime)."""
-    key = (path, os.path.getmtime(path))
+    """Header facts about one .gguf file (cached by path, size and time of change). Keys starting with _ are for
+    `_model_facts`, which adds up the parts of a split model."""
+    st = os.stat(path)
+    key = (path, st.st_mtime, st.st_size)
     if key not in _META_CACHE:
         info = {}
         try:
-            meta = quick_meta(path)
-            f = meta.get
-            arch = f("general.architecture")
+            h = read_header(path)
+            f = h["meta"].get
+            arch, ft = f("general.architecture"), f("general.file_type")
             info = {"arch": arch, "layers": f(f"{arch}.block_count"), "d_model": f(f"{arch}.embedding_length"),
                     "experts": f(f"{arch}.expert_count"), "parameter_size": f("general.size_label"),
-                    "title": f("general.name"), "gguf_type": f("general.type"), "quantization": _quant_name(f("general.file_type"))}
+                    "title": f("general.name"), "gguf_type": f("general.type"),
+                    "quantization": _known_quant(ft),
+                    "_params": h.get("params"), "_stated": f("general.parameter_count"), "_kinds": h.get("kinds") or {},
+                    "_split": f("split.count") or 1}
+            if h.get("cut"):
+                info["error"] = (f"{os.path.basename(path)} is cut short: it ends inside its list of weights. Download or "
+                                 "copy it again.")
+            elif h.get("end") and st.st_size < h["end"]:
+                info["error"] = (f"{os.path.basename(path)} is cut short: it should be {h['end'] / 1e9:.2f} GB and is "
+                                 f"{st.st_size / 1e9:.2f} GB. Download or copy it again.")
         except Exception as e:
-            info = {"error": f"Not a readable GGUF file ({e.__class__.__name__})"}
+            why = "it is damaged or cut short" if isinstance(e, _CutShort) else e.__class__.__name__
+            info = {"error": f"Not a readable GGUF file ({why})"}
+            if isinstance(e, OSError):      # the drive's trouble, or a permission's: look again next time
+                return info
         _META_CACHE[key] = info
     return dict(_META_CACHE[key])
+
+
+# Unsloth's dynamic quantizations: the file's own type is only the nearest standard one (UD-Q4_K_XL says Q4_K_M).
+_UD = re.compile(r"(?<![A-Za-z0-9])UD-(?:I|T|PT)?Q\d[A-Z0-9_]*", re.I)
+
+
+def _model_facts(parts: list[str], missing: list[str] = (), named: str = "") -> dict:
+    """What a model's files say it is, from their headers alone (`parts` in order; `missing`: names of parts that aren't
+    there; `named`: its file name or tag). Whether it can be opened is not decided here (Engine.why_not).
+
+    size, size_bytes_total   bytes on disk, all parts that are there together
+    n_params                 how many weights it has. `n_params_from` says how that is known: "shapes" (every tensor of
+                             every part counted), "metadata" (general.parameter_count), "label" (the 35B of its name)
+                             or "estimate" (parts are missing: as many weights in each as in those that are there)
+    mem_need                 bytes to hold all of it as 8-bit numbers, a tenth added for working room. A model that is
+                             read from disk piece by piece needs far less
+    parts, missing_parts     of a split model: its files' paths, and the names of those that aren't there"""
+    infos = [gguf_file_info(p) for p in parts]
+    facts = {k: v for k, v in infos[0].items() if not k.startswith("_")}
+    err = next((i["error"] for i in infos if i.get("error")), None)
+    if err:
+        facts["error"] = err
+    facts["size"] = facts["size_bytes_total"] = sum(os.path.getsize(p) for p in parts)
+    count = max(int(infos[0].get("_split") or 1), len(parts) + len(missing))
+    if count > 1:
+        facts["parts"], facts["missing_parts"] = list(parts), list(missing)
+        if len(parts) + len(missing) < count:        # it says it is a part, and its name doesn't lead to the others
+            more = count - len(parts) - len(missing)
+            facts["missing_parts"].append(f"{more} more, which this file's name doesn't lead to")
+        facts["split"] = count
+    label = facts.get("parameter_size")
+    said, stated = int(_params_from_label(label)), int(infos[0].get("_stated") or 0)
+    counted = sum(i.get("_params") or 0 for i in infos)
+    # The converter's own label for experts is "experts x (shared weights + one expert)": 512x1.2B. That is no size.
+    product = bool(re.match(r"\s*\d+x", str(label or "")))
+    if counted and len(parts) == count and all(i.get("_params") is not None for i in infos):
+        n, how = counted, "shapes"
+    elif stated:
+        n, how = stated, "metadata"
+    elif said and not (product and counted):
+        n, how = said, "label"
+    else:
+        n, how = (counted * count // len(parts), "estimate") if counted else (None, None)
+    facts["n_params"], facts["n_params_from"] = n, how
+    if n and (not label or product and not 0.5 < said / n < 2):
+        facts["parameter_size"] = _human(n)
+    kinds: dict = {}
+    for i in infos:
+        for k, c in (i.get("_kinds") or {}).items():
+            kinds[k] = kinds.get(k, 0) + c
+    ud = _UD.search(named)
+    if ud:
+        facts["quantization"] = ud.group(0).upper()
+    elif not facts.get("quantization") and kinds:     # no file type, or one newer than this list: what most of it is in
+        facts["quantization"] = _kind_name(max(kinds, key=kinds.get))
+    facts["mem_need"] = int((n or facts["size"] * 2) * 1.1)     # int8 in memory ≈ 1 byte per weight
+    return facts
+
+
+def _add_facts(item: dict, parts: list[str], missing: list[str], named: str):
+    """`_model_facts` for an Ollama model: what Ollama itself says about it (size, label, quantization) stays."""
+    item["path"] = parts[0]
+    try:
+        facts = _model_facts(parts, missing, named)
+    except OSError:
+        return
+    facts.pop("title", None)
+    for k, v in facts.items():
+        if item.get(k) in (None, "", 0, "unknown"):
+            item[k] = v
 
 
 _SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.I)
@@ -660,40 +1095,56 @@ def _display_name(p: Path, root: Path, label: str) -> str:
         rel = p.relative_to(root).parts
     except ValueError:
         rel = p.parts[-3:]
+    stem = _SPLIT.sub("", p.name) if _SPLIT.search(p.name) else p.stem      # without -00001-of-00003
     if label == "Hugging Face" and rel and rel[0].startswith("models--"):   # models--org--repo/snapshots/<rev>/file
         repo = rel[0][len("models--"):].replace("--", "/")
-        return f"{repo} · {p.stem}"
-    if p.stem.lower() in _GENERIC and len(rel) >= 2:
+        return f"{repo} · {stem}"
+    if stem.lower() in _GENERIC and len(rel) >= 2:
         return "/".join(rel[-3:-1]) if len(rel) >= 3 else rel[-2]
-    return p.stem
+    return stem
+
+
+def split_parts(path) -> tuple[list[Path], list[str], int]:
+    """(the files of the model that `path` belongs to, the names of parts that aren't there, how many there should be)."""
+    p = Path(path)
+    m = _SPLIT.search(p.name)
+    n = int(m.group(2)) if m else 1
+    if n < 2:
+        return [p], [], 1
+    names = [f"{p.name[:m.start()]}-{i:05d}-of-{m.group(2)}{p.name[-5:]}" for i in range(1, n + 1)]
+    there = {x for x in names if p.with_name(x).exists()}
+    return [p.with_name(x) for x in names if x in there] or [p], [x for x in names if x not in there], n
 
 
 def describe_file(path: str, label: str = "File", root: str | None = None) -> dict:
-    """A picker entry for one .gguf file."""
-    p = Path(path)
-    item = {"name": _display_name(p, Path(root) if root else p.parent, label), "path": str(p), "source": "file",
-            "where": label, "size": p.stat().st_size if p.exists() else 0}
-    item.update(gguf_file_info(str(p)))
-    sm = _SPLIT.search(p.name)
-    if sm:
-        item["split"] = int(sm.group(2))
-    need = _params_from_label(item.get("parameter_size")) or item["size"] * 2   # int8 in memory ≈ 1 byte per weight
-    item["mem_need"] = int(need * 1.1)
-    return item
+    """A picker entry for one model on disk: a .gguf file, or a split one by any of its parts (`path` is then its first
+    part and `split` the number of parts). See `_model_facts` for what it says."""
+    parts, missing, _ = split_parts(path)
+    p = parts[0]
+    return {"name": _display_name(p, Path(root) if root else p.parent, label), "path": str(p), "source": "file",
+            "where": label, **_model_facts([str(q) for q in parts], missing, p.name)}
 
 
-def _walk_gguf(root: Path, max_depth: int = 7, limit: int = 400):
+def _walk_gguf(root: Path, max_depth: int = 7, limit: int = 1000):
+    """Every model under a folder, once: its file, or the first part there is of a split one."""
     root_depth = len(root.parts)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
         if len(Path(dirpath).parts) - root_depth >= max_depth:
             dirnames[:] = []
         dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "blobs"]
-        for fn in filenames:
-            if fn.lower().endswith(".gguf"):
-                yield Path(dirpath) / fn
-                limit -= 1
-                if limit <= 0:
-                    return
+        seen = set()
+        for fn in sorted(filenames):
+            if not fn.lower().endswith(".gguf") or fn.startswith("._"):     # what macOS writes beside files on exFAT
+                continue
+            m = _SPLIT.search(fn)
+            if m:
+                if (fn[:m.start()], m.group(2)) in seen:
+                    continue
+                seen.add((fn[:m.start()], m.group(2)))
+            yield Path(dirpath) / fn
+            limit -= 1
+            if limit <= 0:
+                return
 
 
 def _hf_safetensors(root: Path) -> list[dict]:
@@ -713,9 +1164,56 @@ def _hf_safetensors(root: Path) -> list[dict]:
     return out
 
 
-def local_models(extra_folders: list[str] = (), recent_files: list[str] = ()) -> list[dict]:
-    """GGUF models found outside Ollama: known app folders, folders the user added, and files they opened before."""
+_HEADERS = {"file": "model-headers.json", "version": 1, "most": 5000}
+_KEPT: dict = {}                    # cache folder -> (how many headers its file holds, the newest one's file)
+
+
+def _kept_headers(cache_dir):
+    """Take in the headers read by earlier runs. Hundreds of them take gigabytes of reading, which an external drive
+    makes everyone wait for at each start; a file that changed since has another time or size and is read again."""
+    if cache_dir in _KEPT:
+        return
+    _KEPT[cache_dir] = (0, None)
+    try:
+        d = json.loads((Path(cache_dir) / _HEADERS["file"]).read_text())
+        rows = d["models"] if d["version"] == _HEADERS["version"] else []
+        for path, when, size, info in rows:
+            info["_kinds"] = {int(k): n for k, n in info["_kinds"].items()}
+            _META_CACHE.setdefault((path, when, size), info)
+        _KEPT[cache_dir] = (len(rows), rows[-1][:3] if rows else None)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass                        # none yet, or not one of ours: it is written anew
+
+
+def _keep_headers(cache_dir):
+    rows = [[*k, i] for k, i in list(_META_CACHE.items()) if not i.get("error")][-_HEADERS["most"]:]
+    newest = (len(rows), rows[-1][:3] if rows else None)
+    if newest == _KEPT.get(cache_dir):
+        return
+    out = Path(cache_dir) / _HEADERS["file"]
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps({"version": _HEADERS["version"], "models": rows}))
+        os.replace(tmp, out)
+        _KEPT[cache_dir] = newest
+    except (OSError, TypeError, ValueError):
+        tmp.unlink(missing_ok=True)
+
+
+def _read_ahead(path: Path):
+    try:
+        for q in split_parts(path)[0]:
+            gguf_file_info(str(q))
+    except OSError:
+        pass
+
+
+def local_models(extra_folders: list[str] = (), recent_files: list[str] = (), cache_dir=None) -> list[dict]:
+    """GGUF models found outside Ollama: known app folders, folders the user added, and files they opened before.
+    `cache_dir`: a folder to keep what the headers said in, so that the next start needn't read them again."""
     out, seen = [], set()
+    if cache_dir:
+        _kept_headers(cache_dir)
 
     def push(item):
         rp = os.path.realpath(item["path"])
@@ -728,16 +1226,17 @@ def local_models(extra_folders: list[str] = (), recent_files: list[str] = ()) ->
         root = Path(fd["path"])
         if not root.is_dir():
             continue
-        for p in _walk_gguf(root):
-            sm = _SPLIT.search(p.name)
-            if sm and sm.group(1) != "00001":
-                continue   # list a split model once, by its first part
+        found = list(_walk_gguf(root))
+        with ThreadPoolExecutor(8) as pool:       # reading headers is mostly waiting for the drive
+            list(pool.map(_read_ahead, found))
+        for p in found:
             try:
                 it = describe_file(str(p), fd["label"], str(root))
             except OSError:
                 continue
-            if it.get("gguf_type") == "mmproj" or it.get("arch") == "clip" or "mmproj" in p.name.lower():
-                continue   # vision projector that belongs to another model, not a model itself
+            if (it.get("gguf_type") in ("mmproj", "imatrix", "adapter") or it.get("arch") == "clip"
+                    or "mmproj" in p.name.lower()):
+                continue   # a vision projector, importance data or an adapter for another model, not a model itself
             push(it)
         if fd["label"] == "Hugging Face":
             for it in _hf_safetensors(root):
@@ -748,4 +1247,6 @@ def local_models(extra_folders: list[str] = (), recent_files: list[str] = ()) ->
                 push(describe_file(f, "Opened before"))
             except OSError:
                 pass
+    if cache_dir:
+        _keep_headers(cache_dir)
     return out

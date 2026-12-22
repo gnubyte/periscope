@@ -42,6 +42,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .tokenizer import own_dialog, split_reasoning
+
 CAPTURE_FORMAT = "periscope.trace/1"
 
 # ====================================================================================== where captures come from
@@ -214,20 +216,26 @@ def family(arch: str, tok) -> str:
         return "gemma"
     if arch.startswith("granite"):
         return "granite"
+    if arch.startswith("glm"):
+        return "glm"
     if arch == "llama" and "<|start_header_id|>" in tok.vocab:
         return "llama3"
     return "mistral"
 
 
 def render_dialog(tok, arch: str, system: str | None, turns: list[tuple[str, str]]) -> str:
-    """The model's own chat format for a multi-turn dialog, ending where the assistant's next reply starts."""
+    """The model's own chat format for a multi-turn dialog, ending where the assistant's next reply starts (with
+    thinking off)."""
+    own = own_dialog(arch, tok)
+    if own:
+        return own(system, turns)
     fam = family(arch, tok)
     if fam == "qwen":
         s = f"<|im_start|>system\n{system}<|im_end|>\n" if system else ""
         for role, text in turns:
             s += f"<|im_start|>{role}\n{text}<|im_end|>\n"
         s += "<|im_start|>assistant\n"
-        if arch == "qwen35":
+        if arch in ("qwen35", "qwen4exp"):
             s += "<think>\n\n</think>\n\n"
         return s
     if fam == "gemma":
@@ -271,7 +279,14 @@ def encode_example(tok, arch: str, ex: dict, max_len: int, pair: bool = False) -
     else:
         prompt = render_dialog(tok, arch, ex.get("system"), ex["turns"])
         target = ex["target"]
-    end = END_OF_TURN.get(family(arch, tok), "")
+    if own_dialog(arch, tok):       # as these models' templates write an answer
+        if target.lstrip().startswith("<think>"):
+            target = split_reasoning(target)[1]     # the prompt already ends with the (empty) thinking block
+        target = target.strip()
+    fam = family(arch, tok)
+    # GLM's turns have no end of their own: the next turn's opening ends them. (Not in END_OF_TURN, because openai_api
+    # cuts every model's reply at every text in there.)
+    end = "<|user|>" if fam == "glm" else END_OF_TURN.get(fam, "")
     p_ids = tok.encode(prompt)
     t_ids = tok.encode(target + end)
     if not t_ids:
