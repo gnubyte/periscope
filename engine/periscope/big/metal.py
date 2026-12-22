@@ -29,12 +29,13 @@ ROWS = 4                                 # rows a SIMD group multiplies together
 _COMMON = """
 #include <metal_stdlib>
 using namespace metal;
+#define ALL _Pragma("clang loop unroll(full)")
 """
 _HELPERS = """
 #define H(p) float(as_type<half>(*(device const ushort*)(p)))
 #define U(p) uint(*(device const ushort*)(p))
 #define W(p) (U(p) | (U((p) + 2) << 16))
-#define EACH for (int i = 0; i < 32; i++)
+#define EACH ALL for (int i = 0; i < 32; i++)
 #define SIGN(bits, i, v) (((bits) >> (i)) & 1 ? -(v) : (v))
 #define PARITY(s) ((s) | ((popcount(s) & 1) << 7))
 """
@@ -65,17 +66,17 @@ _DECODE = {
     GT.Q3_K: _TWO_BITS.format(at=32) + """
     EACH q[i] = float(int(((p[i] >> k) & 3) | (((b[i] >> c) & 1) << 2)) - 4);
     int v[2];
-    for (int j = 0; j < 2; j++) {
+    ALL for (int j = 0; j < 2; j++) {
         uint g = 2 * c + j;
         v[j] = int(((b[96 + (g & 7)] >> (g & 8 ? 4 : 0)) & 15) | (((b[104 + (g & 3)] >> (2 * (g >> 2))) & 3) << 4)) - 32;
     }
     s = H(b + 108) * float2(v[0], v[1]);""",
     GT.Q4_K: _K_SCALES + """
-    device const ushort* p = (device const ushort*)(b + 16 + 32 * (c >> 1));
-    uint k = 4 * (c & 1);
-    for (int i = 0; i < 16; i++) {
-        uint v = uint(p[i]) >> k;
-        q[2 * i] = float(v & 15); q[2 * i + 1] = float((v >> 8) & 15);
+    device const uint* p = (device const uint*)(b + 16 + 32 * (c >> 1));
+    ALL for (int i = 0; i < 8; i++) {
+        uint v = p[i] >> (4 * (c & 1));
+        q[4 * i] = float(v & 15); q[4 * i + 1] = float((v >> 8) & 15);
+        q[4 * i + 2] = float((v >> 16) & 15); q[4 * i + 3] = float((v >> 24) & 15);
     }""",
     GT.Q5_K: _K_SCALES + """
     device const uchar* p = b + 48 + 32 * (c >> 1);
@@ -96,52 +97,52 @@ _DECODE = {
     GT.IQ2_XXS: """
     device const uchar* p = b + 2 + 8 * c;
     uint w = W(p + 4);
-    for (int j = 0; j < 4; j++) {
+    ALL for (int j = 0; j < 4; j++) {
         uint sg = PARITY((w >> (7 * j)) & 127), g = 8 * p[j];
-        for (int i = 0; i < 8; i++) q[8 * j + i] = SIGN(sg, i, float(GRID[g + i]));
+        ALL for (int i = 0; i < 8; i++) q[8 * j + i] = SIGN(sg, i, float(GRID[g + i]));
     }
     s = (float(w >> 28) + 0.5f) * H(b) * 0.25f;""",
     GT.IQ2_XS: """
-    for (int j = 0; j < 4; j++) {
+    ALL for (int j = 0; j < 4; j++) {
         uint u = U(b + 2 + 8 * c + 2 * j), sg = PARITY(u >> 9), g = 8 * (u & 511);
-        for (int i = 0; i < 8; i++) q[8 * j + i] = SIGN(sg, i, float(GRID[g + i]));
+        ALL for (int i = 0; i < 8; i++) q[8 * j + i] = SIGN(sg, i, float(GRID[g + i]));
     }
     """ + _IQ2_SCALES.format(at=66),
     GT.IQ2_S: """
-    for (int j = 0; j < 4; j++) {
+    ALL for (int j = 0; j < 4; j++) {
         uint sg = b[34 + 4 * c + j], g = 8 * (b[2 + 4 * c + j] | (((b[66 + c] >> (2 * j)) & 3) << 8));
-        for (int i = 0; i < 8; i++) q[8 * j + i] = SIGN(sg, i, float(GRID[g + i]));
+        ALL for (int i = 0; i < 8; i++) q[8 * j + i] = SIGN(sg, i, float(GRID[g + i]));
     }
     """ + _IQ2_SCALES.format(at=74),
     GT.IQ3_XXS: """
     uint w = W(b + 66 + 4 * c);
-    for (int j = 0; j < 8; j++) {
+    ALL for (int j = 0; j < 8; j++) {
         uint sg = PARITY((w >> (7 * (j >> 1))) & 127) >> (4 * (j & 1)), g = 4 * b[2 + 8 * c + j];
-        for (int i = 0; i < 4; i++) q[4 * j + i] = SIGN(sg, i, float(GRID[g + i]));
+        ALL for (int i = 0; i < 4; i++) q[4 * j + i] = SIGN(sg, i, float(GRID[g + i]));
     }
     s = (float(w >> 28) + 0.5f) * H(b) * 0.5f;""",
     GT.IQ3_S: """
-    for (int j = 0; j < 8; j++) {
+    ALL for (int j = 0; j < 8; j++) {
         uint sg = b[74 + 4 * c + (j >> 1)] >> (4 * (j & 1)), g = 4 * (b[2 + 8 * c + j] | (((b[66 + c] >> j) & 1) << 8));
-        for (int i = 0; i < 4; i++) q[4 * j + i] = SIGN(sg, i, float(GRID[g + i]));
+        ALL for (int i = 0; i < 4; i++) q[4 * j + i] = SIGN(sg, i, float(GRID[g + i]));
     }
     s = float(2 * ((b[106 + (c >> 1)] >> (4 * (c & 1))) & 15) + 1) * H(b);""",
     GT.IQ1_S: """
     uint h = U(b + 34 + 2 * c);
     float d = h >> 15 ? -0.125f : 0.125f;
-    for (int j = 0; j < 4; j++) {
+    ALL for (int j = 0; j < 4; j++) {
         uint g = 8 * (b[2 + 4 * c + j] | (((h >> (3 * j)) & 7) << 8));
-        for (int i = 0; i < 8; i++) q[8 * j + i] = float(GRID[g + i]) + d;
+        ALL for (int i = 0; i < 8; i++) q[8 * j + i] = float(GRID[g + i]) + d;
     }
     s = float(2 * ((h >> 12) & 7) + 1) * H(b);""",
     GT.IQ1_M: """
-    for (int j = 0; j < 4; j++) {
+    ALL for (int j = 0; j < 4; j++) {
         uint n = (b[32 + 2 * c + (j >> 1)] >> (4 * (j & 1))) & 15, g = 8 * (b[4 * c + j] | ((n & 7) << 8));
         float d = n >> 3 ? -0.125f : 0.125f;
-        for (int i = 0; i < 8; i++) q[8 * j + i] = float(GRID[g + i]) + d;
+        ALL for (int i = 0; i < 8; i++) q[8 * j + i] = float(GRID[g + i]) + d;
     }
     uint h = 0;
-    for (int j = 0; j < 4; j++) h |= (U(b + 48 + 2 * j) >> 12) << (4 * j);
+    ALL for (int j = 0; j < 4; j++) h |= (U(b + 48 + 2 * j) >> 12) << (4 * j);
     uint n = U(b + 48 + 2 * (c >> 1)) >> (6 * (c & 1));
     s = float(as_type<half>(ushort(h))) * float2(2 * (n & 7) + 1, 2 * ((n >> 3) & 7) + 1);""",
 }
@@ -154,11 +155,12 @@ kernel void expand(device const uchar* raw [[buffer(0)]], device float* out [[bu
     float q[32]; float2 s, m = 0;
     decode(raw + ulong(at / PER) * SIZE, at % PER, q, s, m);
     device float* o = out + ulong(at) * 32;
-    for (int i = 0; i < 32; i++) o[i] = q[i] * s[i >> 4] + m[i >> 4];
+    EACH o[i] = q[i] * s[i >> 4] + m[i >> 4];
 }
 
 // A SIMD group multiplies ROWS rows: each of its 32 threads takes every 32nd chunk of the row, and the sums are added up.
-// d: rows, chunks in a row, tokens, bytes in a row.
+// Where fewer rows are left, the last one is done again: loops of a fixed length are what the compiler makes fast.
+// d: rows, chunks in a row, tokens, bytes in a row. N: the tokens, if they are known here.
 template <int N> static void multiply(device const uchar* raw, device const float* x, device float* out, constant int4& d,
                                       uint group, uint lane) {
     const int first = int(group) * ROWS, rows = min(ROWS, d.x - first), n = N ? N : d.z, width = 32 * d.y;
@@ -168,20 +170,23 @@ template <int N> static void multiply(device const uchar* raw, device const floa
     for (int c = int(lane); c < d.y; c += 32) {
         const uint block = uint(c) / PER, part = uint(c) % PER;
         device const float* v = x + 32 * c;
+        float one[32];
+        if (N == 1) { EACH one[i] = v[i]; }
 #if HAS_MIN
         float2 all[N ? N : MOST];
         for (int t = 0; t < n; t++) {
             all[t] = 0;
-            for (int i = 0; i < 16; i++) all[t] += float2(v[t * width + i], v[t * width + 16 + i]);
+            ALL for (int i = 0; i < 16; i++) all[t] += float2(v[t * width + i], v[t * width + 16 + i]);
         }
 #endif
-        for (int r = 0; r < rows; r++) {
+        ALL for (int r = 0; r < ROWS; r++) {
             float q[32]; float2 s, m = 0;
-            decode(w + r * d.w + block * SIZE, part, q, s, m);
+            decode(w + min(r, rows - 1) * d.w + block * SIZE, part, q, s, m);
             for (int t = 0; t < n; t++) {
                 device const float* u = v + t * width;
                 float2 y = 0;
-                for (int i = 0; i < 16; i++) y += float2(q[i] * u[i], q[16 + i] * u[16 + i]);
+                if (N == 1) { ALL for (int i = 0; i < 16; i++) y += float2(q[i] * one[i], q[16 + i] * one[16 + i]); }
+                else { ALL for (int i = 0; i < 16; i++) y += float2(q[i] * u[i], q[16 + i] * u[16 + i]); }
 #if HAS_MIN
                 sum[r][t] += dot(y, s) + dot(all[t], m);
 #else
@@ -190,9 +195,9 @@ template <int N> static void multiply(device const uchar* raw, device const floa
             }
         }
     }
-    for (int r = 0; r < rows; r++) for (int t = 0; t < n; t++) {
+    for (int r = 0; r < ROWS; r++) for (int t = 0; t < n; t++) {
         const float y = simd_sum(sum[r][t]);
-        if (lane == 0) out[t * d.x + first + r] = y;
+        if (lane == 0 && r < rows) out[t * d.x + first + r] = y;
     }
 }
 
