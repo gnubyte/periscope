@@ -746,7 +746,8 @@ class Trouble(Base):
             fn()
         self.assertRegex(str(c.exception), pattern)
         self.assertNotIn("\n", str(c.exception))
-        self.assertIsNone(re.search(r"Errno|Traceback|0x", str(c.exception)))
+        said = str(c.exception).replace(os.path.realpath(self.dir.name), "").replace(self.dir.name, "")   # may hold "0x"
+        self.assertIsNone(re.search(r"Errno|Traceback|0x", said), said)
         self.assertLess(time.time() - t0, 5)
 
     def calls(self, st):

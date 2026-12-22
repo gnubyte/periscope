@@ -180,7 +180,9 @@ def lora_start(shapes: dict, r=2, seed=5) -> dict:
 
 
 def checksum(tensors) -> str:
-    return hashlib.sha256(b"".join(n.encode() + tensors[n].tobytes() for n in sorted(tensors))).hexdigest()
+    """Of all weights but `ssm_a`: numpy's float32 exp differs in the last bit between processors (Intel, Apple)."""
+    names = sorted(n for n in tensors if not n.endswith(".ssm_a"))
+    return hashlib.sha256(b"".join(n.encode() + tensors[n].tobytes() for n in names)).hexdigest()
 
 
 def lora_names():

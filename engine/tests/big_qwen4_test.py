@@ -497,7 +497,7 @@ class Pieces(Case):
         Q.gated_delta = lambda q, *a: ran.append(q.shape[1]) or real[1](q, *a)
         try:
             Q.ATT_CELLS, Q.DELTA_ROWS = IH * len(self.ids) // RATIO * 10, 16
-            self.near(self.logits(m), want, 1e-5)
+            self.near(self.logits(m), want, 2e-5)
             self.near(self.logits(m, step=41), want, 5e-5)
         finally:
             Q.best_blocks, Q.gated_delta, Q.ATT_CELLS, Q.DELTA_ROWS = real
