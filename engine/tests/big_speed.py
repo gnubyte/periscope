@@ -117,13 +117,14 @@ def many(m, groups):
     for tokens, texts, learn in ((64, 1, False), (512, 4, False), (1024, 4, False), (512, 4, True)):
         batch = [[int(i) for i in rng.integers(5, 260, tokens // texts)] for _ in range(texts)]
         lw = attach(m, names, 8, 16.0) if learn else {}
+        ps = [p for w in lw.values() for p in w.trainable()]
         for _ in range(2):
             m.store.reset_stats()
             t0 = time.perf_counter()
             if learn:
                 with torch.enable_grad():
                     (-sum(x.sum() for x in type(m).logprobs_many.__wrapped__(m, batch))).backward()
-                assert all(p.grad is not None for w in lw.values() for p in w.trainable())
+                assert all(p.grad is not None for p in ps)
             else:
                 m.forward_many(batch, logits_for="none")
             sync()

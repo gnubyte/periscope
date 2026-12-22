@@ -55,7 +55,8 @@ def f16(s: str, shape) -> np.ndarray:
 
 
 def gap(a, b) -> float:
-    return float(np.abs(np.asarray(a, np.float32) - np.asarray(b, np.float32)).max())
+    a, b = (np.asarray(x.cpu() if isinstance(x, torch.Tensor) else x, np.float32) for x in (a, b))
+    return float(np.abs(a - b).max())
 
 
 def llama_cpp(path, ids: list[int], letter: int, lora=None) -> np.ndarray:
@@ -307,7 +308,7 @@ class Everything:
 
     def logits(self, ivs=None, ids=None):
         ids = ids or self.ids
-        return self.m.forward(ids, self.m.new_state(), None, ivs, "all")[0].log_softmax(-1).numpy()
+        return self.m.forward(ids, self.m.new_state(), None, ivs, "all")[0].log_softmax(-1).cpu().numpy()
 
     @property
     def ids(self):
@@ -330,7 +331,7 @@ class Everything:
     def weights(self):
         """All weights as the loaded file has them (8-bit ones are not quite what the tiny model was written from)."""
         gf = self.E.gf
-        return {n: np.concatenate([self.m.store.read(n, e).numpy() for e in range(t.shape[2])]).reshape(tuple(reversed(t.shape)))
+        return {n: np.concatenate([self.m.store.read(n, e).cpu().numpy() for e in range(t.shape[2])]).reshape(tuple(reversed(t.shape)))
                 if "_exps." in n else gf.load(n).reshape(tuple(reversed(t.shape))) for n, t in gf.tensors.items()}
 
     # ------------------------------------------------------------------ structure and estimates
@@ -406,7 +407,7 @@ class Everything:
         # the guess of every layer, at a word of the prompt, of the answer, and at the last one (never fed back)
         for at in (2, len(ids) + 1):
             rows = self.get(f"/trace/{t['id']}/lens", t=at, k=4)["rows"]
-            p = self.m.unembed_read(r["read"][:, at].float()).softmax(-1)
+            p = self.m.unembed_read(r["read"][:, at].float().to(self.m.device)).softmax(-1)
             self.assertEqual([x["layer"] for x in rows], list(range(L)))
             for x, q in zip(rows, p[1:]):
                 self.assertEqual([y["id"] for y in x["top"]], q.topk(4).indices.tolist())
@@ -464,8 +465,11 @@ class Everything:
         whole, seen = self.post("/trace", body), []
         job = self.wait(self.post("/trace", {**body, "stream": True}), seen)
         self.assertEqual((job["kind"], job["stopped"], job["eta"], job["error"]), ("trace", False, 0, None))
-        for k in ("text", "pieces", "T", "ffn", "mix", "ffn_out"):
+        for k in ("text", "pieces", "T"):
             self.assertEqual(job["result"][k], whole[k])
+        for k in ("ffn", "mix", "ffn_out"):                       # (on a GPU not to the last bit: what is kept expanded differs)
+            a, b = (f16(r[k], (self.m.L, whole["T"], -1)) for r in (job["result"], whole))
+            self.assertLess(gap(a, b), 1e-2 if self.m.device.type != "cpu" else 1e-6)
         self.assertEqual(job["partial"]["text"], whole["text"])
         self.assertEqual(len(job["partial"]["seconds"]), len(job["partial"]["pieces"]))
         for a, b in zip(seen, seen[1:]):
@@ -512,7 +516,7 @@ class Everything:
         r = self.record(self.tok.encode(self.tok.chat_prompt(PROMPT * 4)))[1]
         at = t["n_prompt"] - 10
         top = self.get(f"/trace/{t['id']}/lens", t=at, k=1)["rows"]
-        self.assertEqual([x["top"][0]["id"] for x in top], self.m.unembed_read(r["read"][1:, at].float()).argmax(-1).tolist())
+        self.assertEqual([x["top"][0]["id"] for x in top], self.m.unembed_read(r["read"][1:, at].float().to(self.m.device)).argmax(-1).tolist())
         self.assertIn("long prompt", self.get(f"/trace/{t['id']}/lens", 400, t=3)["error"])
         self.get(f"/trace/{t['id']}/stack", t=t["T"] - 3)
 
@@ -534,7 +538,7 @@ class Everything:
         seen = {}
         self.m.forward(ids, self.m.new_state(), None, ivs, "none", {"mixer": lambda i, o: seen.__setitem__(i, o)})
         o = seen[l].view(len(ids), heads, width)
-        mean = torch.from_numpy(self.E.stats["mix_mean"][l][:heads * width].reshape(heads, width))
+        mean = torch.from_numpy(self.E.stats["mix_mean"][l][:heads * width].reshape(heads, width)).to(o.device)
         mine, other = (self.E.comp_heads(l)[i] for i in (2, 0))
         self.assertLess(gap(o[:, mine], mean[mine].expand(len(ids), -1, -1)), 1e-5)
         k = self.E.stats["mix_p99"][l, 0] / self.E.stats["mix_mu"][l, 0]
@@ -742,7 +746,7 @@ class Everything:
         gf = GGUFFile.open(str(self.write_tensors(self.dir / "changed.gguf", t)))
         m = type(self.m)(gf, device="cpu", log=lambda *a: None)
         try:
-            return m.forward(ids, m.new_state(), logits_for="all")[0].log_softmax(-1).numpy()
+            return m.forward(ids, m.new_state(), logits_for="all")[0].log_softmax(-1).cpu().numpy()
         finally:
             m.store.close()
 
@@ -805,7 +809,7 @@ class Everything:
             self.assertLess(gap(self.E._weight(name).full(2), want(a[2])), 1e-2, op)
             self.post("/edits/remove", {"tensor": name})
         self.post("/edits", {"tensor": name, "op": "noise", "k": 0.5, "x0": 0, "x1": 5, "y0": 0, "y1": 2 * out - 1})
-        d = [(self.E._weight(name).full(i).numpy() - a[i])[:, :6] / (0.5 * a[i][:, :6].std()) for i in (0, 1)]
+        d = [(self.E._weight(name).full(i).cpu().numpy() - a[i])[:, :6] / (0.5 * a[i][:, :6].std()) for i in (0, 1)]
         self.assertTrue(all(0.7 < x.std() < 1.3 for x in d) and gap(*d) > 0.1)    # other noise for each expert
         self.post("/edits", {"tensor": name, "op": "zero", "idx": [1, out + 2], "axis": "y"})
         self.assertEqual(float(self.E._weight(name).full(1)[2].abs().max()), 0)
@@ -839,7 +843,7 @@ class Everything:
                                                           "k": 0, "out_name": f"no {cid}"}))["result"]
             self.assertNotIn("ollama", r)
             m = type(self.m)(GGUFFile.open(r["path"]), device="cpu", log=lambda *a: None)
-            got = m.forward(self.few, m.new_state(), logits_for="all")[0].log_softmax(-1).numpy()
+            got = m.forward(self.few, m.new_state(), logits_for="all")[0].log_softmax(-1).cpu().numpy()
             m.store.close()
             want = self.logits([Intervention(l, "mixer", 1, "zero")], self.few)
             self.assertGreater(gap(want, self.short()), 0.1)
