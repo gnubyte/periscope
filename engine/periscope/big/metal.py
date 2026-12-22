@@ -244,6 +244,37 @@ def source(t) -> str:
     return "\n".join([_COMMON, f"#define ROWS {ROWS}\n#define MOST {FEW}", decoder(t), _KERNELS])
 
 
+# GLM-5.3-Flash's stream weights: a softmax, then rows and columns made to sum to 1 in turn, some 20 times. As torch
+# operations that is 160 small ones per layer; here it is one. d: streams, rounds.
+_BALANCE = _COMMON + """
+kernel void balance(device const float* logits [[buffer(0)]], device float* out [[buffer(1)]], constant float& eps [[buffer(2)]],
+                    constant int2& d [[buffer(3)]], uint at [[thread_position_in_grid]]) {
+    const int n = d.x;
+    float c[8][8];
+    device const float* v = logits + ulong(at) * n * n;
+    for (int i = 0; i < n; i++) {
+        float top = v[i * n], sum = 0;
+        for (int j = 1; j < n; j++) top = max(top, v[i * n + j]);
+        for (int j = 0; j < n; j++) { c[i][j] = exp(v[i * n + j] - top); sum += c[i][j]; }
+        for (int j = 0; j < n; j++) c[i][j] = c[i][j] / sum + eps;
+    }
+    for (int k = 0; k < d.y; k++) {
+        if (k) for (int i = 0; i < n; i++) {
+            float sum = eps;
+            for (int j = 0; j < n; j++) sum += c[i][j];
+            for (int j = 0; j < n; j++) c[i][j] /= sum;
+        }
+        for (int j = 0; j < n; j++) {
+            float sum = eps;
+            for (int i = 0; i < n; i++) sum += c[i][j];
+            for (int i = 0; i < n; i++) c[i][j] /= sum;
+        }
+    }
+    device float* o = out + ulong(at) * n * n;
+    for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) o[i * n + j] = c[i][j];
+}
+"""
+
 # ---------------------------------------------------------------------- calling them
 _libs: dict = {}
 _lock = threading.Lock()
@@ -329,3 +360,16 @@ def _try(t) -> bool:
         said = (str(e).splitlines() or ["no reason given"])[0][:200]
         print(f"[big] no Metal kernel for {t.name} weights on this Mac ({e.__class__.__name__}: {said}); torch does them (slower)")
         return False
+
+
+def balance(logits: torch.Tensor, rounds: int, eps: float) -> torch.Tensor:
+    """logits [T, n, n] on "mps", n up to 8 -> softmax over the last axis plus `eps`, columns made to sum to 1, then
+    `rounds` - 1 times rows and columns."""
+    lib = _libs.get("balance")
+    if lib is None:
+        lib = _libs["balance"] = torch.mps.compile_shader(_BALANCE)
+    out = torch.empty_like(logits)
+    if len(logits):
+        lib.balance(logits.contiguous(), out, float(eps), (logits.shape[-1], int(rounds)), threads=(len(logits),),
+                    arg_casts={3: "int32"})
+    return out

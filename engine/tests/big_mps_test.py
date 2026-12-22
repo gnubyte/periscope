@@ -97,6 +97,15 @@ class OnAppleGPU(unittest.TestCase):
         print(f"  farthest product, of |x| |w|: {max(worst.values()):.1e} ({max(worst, key=worst.get)})")
         self.assertLess(max(worst.values()), 2e-6)
 
+    def test_balanced_stream_weights(self):
+        x, eps = torch.randn(300, 4, 4) * 3, 1e-6
+        c = x.softmax(-1) + eps
+        c = c / (c.sum(1, keepdim=True) + eps)
+        for _ in range(19):
+            c = c / (c.sum(2, keepdim=True) + eps)
+            c = c / (c.sum(1, keepdim=True) + eps)
+        self.near(c, metal.balance(x.to("mps"), 20, eps), 2e-6, "stream weights")
+
     def test_a_strands_gradients(self):
         for key in MODELS:
             pair, ids = self.pair(key)
