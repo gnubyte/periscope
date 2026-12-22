@@ -12,6 +12,7 @@ def unrolled(s):
     for a in ("for (int i = 0; i < 16; i++)", "for (int i = 0; i < 32; i++)", "for (int i = 0; i < 8; i++)", "for (int i = 0; i < 4; i++)",
               "for (int j = 0; j < 4; j++)", "for (int j = 0; j < 8; j++)", "for (int j = 0; j < 2; j++)", "for (int r = 0; r < ROWS; r++)"):
         s = s.replace("#define EACH " + UN + a, "#define EACH " + UN + "@@").replace(a, UN + a).replace("@@", a)
+    while UN + UN in s: s = s.replace(UN + UN, UN)
     return s
 def rows(s, n): return s.replace(f"#define ROWS {metal.ROWS}\n", f"#define ROWS {n}\n")
 def fixed(s):   # all ROWS rows always (the caller's shapes divide), so the loop can be unrolled
@@ -34,7 +35,42 @@ def words(s):   # Q4_K: 32 bits at a time
 def copyx(s):   # x once into registers for all rows
     return s.replace("        for (int r = 0; r < rows; r++) {\n            float q[32]", "        float xs[32]; " + UN + "for (int i = 0; i < 32; i++) xs[i] = v[i];\n        for (int r = 0; r < rows; r++) {\n            float q[32]") \
             .replace("device const float* u = v + t * width;", "thread const float* u = xs;")
+def masks(s):   # Q4_K: no shifts: fields are left where they are in the word, their weight goes into the scale
+    i, j = s.index("template <int N> static void multiply"), s.index("#define KERNEL(")
+    return s[:i] + """template <int N> static void multiply(device const uchar* raw, device const float* x, device float* out, constant int4& d,
+                                      uint group, uint lane) {
+    const int first = int(group) * ROWS;
+    float sum[ROWS];
+    U_ for (int r = 0; r < ROWS; r++) sum[r] = 0;
+    device const uchar* w = raw + ulong(first) * ulong(d.w);
+    for (int c = int(lane); c < d.y; c += 32) {
+        const uint part = uint(c) & 7;
+        device const uchar* b = w + (uint(c) >> 3) * 144;
+        device const packed_float4* v = (device const packed_float4*)(x + 32 * c);
+        float4 z[8]; float4 all4 = 0;
+        U_ for (int i = 0; i < 8; i++) { z[i] = float4(v[i]); all4 += z[i]; }
+        const float all = all4.x + all4.y + all4.z + all4.w;
+        const uint mask = part & 1 ? 0xf0f0f0f0u : 0x0f0f0f0fu;
+        U_ for (int r = 0; r < ROWS; r++) {
+            device const uchar* a = b + 4 + (part & 3);
+            const uint a0 = a[0], a4 = a[4], a8 = a[8];
+            const uint sc = part < 4 ? a0 & 63 : (a8 & 15) | ((a0 >> 2) & 48), mn = part < 4 ? a4 & 63 : (a8 >> 4) | ((a4 >> 2) & 48);
+            device const uint* p = (device const uint*)(b + 16 + 32 * (part >> 1));
+            float4 y = 0;
+            U_ for (int i = 0; i < 8; i++) y += float4(as_type<uchar4>(p[i] & mask)) * z[i];
+            const half2 dm = *(device const half2*)b;
+            sum[r] += float(dm.x) * float(sc) * (part & 1 ? 1.f / 16 : 1.f) * (y.x + y.y + y.z + y.w) - float(dm.y) * float(mn) * all;
+            b += d.w;
+        }
+    }
+    U_ for (int r = 0; r < ROWS; r++) {
+        const float y = simd_sum(sum[r]);
+        if (lane == 0 && first + r < d.x) out[first + r] = y;
+    }
+}
+""".replace("U_ ", UN) + s[j:]
 V = {"as is": lambda s: s, "unrolled": unrolled, "unrolled, 1 row": lambda s: rows(unrolled(s), 1), "unrolled, 2 rows": lambda s: rows(unrolled(s), 2),
+     "masks": masks, "masks, 1 row": lambda s: rows(masks(s), 1), "masks, 2 rows": lambda s: rows(masks(s), 2), "masks, 8 rows": lambda s: rows(masks(s), 8),
      "unrolled, 8 rows": lambda s: rows(unrolled(s), 8), "unrolled, all rows": lambda s: fixed(unrolled(s)), "unrolled, all rows, 2": lambda s: rows(fixed(unrolled(s)), 2),
      "unrolled, vec": lambda s: unrolled(vec(s)), "unrolled, words": lambda s: unrolled(words(s)), "unrolled, words, vec": lambda s: unrolled(words(vec(s))),
      "unrolled, words, vec, all rows": lambda s: fixed(unrolled(words(vec(s)))), "unrolled, x copied": lambda s: unrolled(copyx(s)),
@@ -59,7 +95,7 @@ def run(t, name, change):
             off = float((y.cpu() - x.cpu() @ quants.expand(raw.cpu(), t).T).abs().max() / (x.norm().cpu() * quants.expand(raw.cpu(), t).norm(dim=1).max()))
             out.append(f"{many * rows_ * width / s / 1e9:6.1f}G/s (off {off:.0e})")
     except Exception as e:
-        out.append(f"{type(e).__name__}: {str(e)[:300]}")
+        out.append(f"{type(e).__name__}: {" ".join(str(e).split())[:200]}")
     print(f"  {t.name:6s} {name:42s} " + "   ".join(out), flush=True)
 torch.set_grad_enabled(False)
 print("                                             8192 x 4096              512 x 2048")
