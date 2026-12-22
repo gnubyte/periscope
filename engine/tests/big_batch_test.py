@@ -394,7 +394,8 @@ class Both:
     # ---------------------------------------------------------------- the drive, the GPU
     def test_reading_ahead_hides_the_shorter_of_the_two(self):
         """On a slow drive and with slow computing (both slept away, one reader of the drive at a time), a first pass takes
-        about as long as the longer one, not as both together."""
+        about as long as the longer one, not as both together. (The best of three tries counts: a computer busy with something
+        else takes longer now and then, but never less than both together if nothing is read ahead.)"""
         texts = [text(40, i) for i in range(6)]
         m = self.open()
         m.forward_many(texts)
@@ -404,9 +405,7 @@ class Both:
             t0 = time.monotonic()
             m.forward_many(texts)
             bare = time.monotonic() - t0                                      # what the pass takes by itself
-            m, turn, fill, expand = self.open(), threading.Lock(), store._Files._fill, store.Store._expand
-            m.store.reset_stats()
-
+            turn, fill, expand = threading.Lock(), store._Files._fill, store.Store._expand
             free, debt = [0.0], [0.0]
 
             def slow(files, fd, offset, out):                                 # done when all that was asked before is
@@ -425,13 +424,20 @@ class Both:
                     time.sleep(debt[0])
                     debt[0] -= time.monotonic() - t0
                 return w
-            with patch.object(store._Files, "_fill", slow), patch.object(store.Store, "_expand", busy):
-                t0 = time.monotonic()
-                m.forward_many(texts)
-                took = time.monotonic() - t0
-            st = m.store.stats()
-            self.assertEqual((st["prefetched"], st["hint_errors"]), (st["misses"], 0))
-            self.assertLess(took, max(disk, work) + 0.3 * min(disk, work) + 1.5 * bare, (disk, work, bare, st))
+            for last in (False, False, True):
+                m = self.open()
+                m.store.reset_stats()
+                free[0] = debt[0] = 0.0
+                with patch.object(store._Files, "_fill", slow), patch.object(store.Store, "_expand", busy):
+                    t0 = time.monotonic()
+                    m.forward_many(texts)
+                    took = time.monotonic() - t0
+                st = m.store.stats()
+                self.assertEqual((st["prefetched"], st["hint_errors"]), (st["misses"], 0))
+                most = max(disk, work) + 0.3 * min(disk, work) + 1.5 * bare
+                if took < most:
+                    break
+                self.assertFalse(last, (took, most, disk, work, bare, st))
 
     def test_waits_for_the_gpu(self):
         """Each .tolist(), .item(), .cpu() or .to(device) makes a GPU finish first. A single token waits once per layer, for

@@ -483,7 +483,8 @@ describe('Big models on every screen', { skip: pw ? false : 'Playwright is not i
     assert.match(map.last, /^L44\./);
     assert.ok(map.n >= 22 && !map.over, `${map.n} layer numbers, ${map.over} of them on top of another`);
     assert.ok(map.pill <= 34, `the model’s name takes ${map.pill} px of a 40 px bar`);
-    for (const v of ['start', 'atlas', 'trace', 'skills', 'strands', 'weights', 'workshop']) {
+    for (const [i, v] of ['start', 'atlas', 'trace', 'skills', 'strands', 'weights', 'workshop', 'start', 'atlas', 'trace', 'skills', 'strands', 'weights', 'workshop'].entries()) {
+      if (i === 7) await page.addStyleTag({ content: '#main *{letter-spacing:.9px}' });      // and with a wider font, as other computers have
       await page.evaluate((x) => go(x), v); await page.waitForTimeout(150);
       const wide = await page.evaluate(() => document.querySelector('#main').scrollWidth - document.querySelector('#main').clientWidth);
       assert.ok(wide <= 1, `${v} is ${wide} px wider than the window`);
