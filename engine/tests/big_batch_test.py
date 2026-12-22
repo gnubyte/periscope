@@ -412,7 +412,8 @@ class Both:
             def slow(files, fd, offset, out):                                 # done when all that was asked before is
                 with turn:
                     free[0] = until = max(free[0], time.monotonic()) + disk * len(out) / n
-                time.sleep(max(0.0, until - time.monotonic()))
+                if until - time.monotonic() > 0.01:                           # (nor a nap for each of 963 rows)
+                    time.sleep(max(0.0, until - time.monotonic()))
                 fill(files, fd, offset, out)
 
             def busy(s, raw, t):
