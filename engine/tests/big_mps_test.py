@@ -17,7 +17,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 
 import big_glm_test as G  # noqa: E402
 import big_qwen4_test as Q  # noqa: E402
-from periscope.big import quants  # noqa: E402
+from periscope.big import metal, quants  # noqa: E402
 from periscope.big.glm5next import Glm5Next  # noqa: E402
 from periscope.big.qwen4exp import Qwen4Exp  # noqa: E402
 from periscope.gguf_io import GGUFSet, import_gguf  # noqa: E402
@@ -74,6 +74,28 @@ class OnAppleGPU(unittest.TestCase):
     def test_every_quantization_expands_on_the_gpu(self):
         """`check` compares the GPU with the CPU; a type it turns down would be expanded on the CPU, slowly."""
         self.assertEqual([t.name for t in quants.EXPAND if not quants.check(t, "mps")], [])
+
+    def test_metal_kernels(self):
+        """Every type has its kernels here, and they give the CPU's numbers for shapes that don't divide evenly."""
+        self.assertEqual([t.name for t in metal._DECODE if not metal.ready(t)], [])
+        rng, worst = np.random.default_rng(2), {}
+        for t in metal._DECODE:
+            if t.name == "F8_E4M3":                                  # made-up bytes hold codes that aren't numbers
+                continue
+            block, size = quants.SIZES[t]
+            for rows, chunks in ((1, 1), (3, 33), (130, 40)):
+                width = max(block, 32) * chunks
+                raw = torch.from_numpy(quants.sample_blocks(t, rows * width // block, seed=rows)).reshape(rows, -1)
+                w = quants.expand(raw, t)
+                far = float((metal.expand(raw.to("mps"), t).cpu() - w).abs().max() / w.abs().max())
+                self.assertLess(far, 1e-6, t.name)
+                x = torch.from_numpy(rng.standard_normal((11, width), np.float32))
+                size_of = x.norm(dim=1, keepdim=True) * w.norm(dim=1)
+                for n in (1, 2, 8, 11):
+                    d = (metal.mul(raw.to("mps"), t, x[:n].to("mps")).cpu() - x[:n] @ w.T).abs() / size_of[:n]
+                    worst[t.name] = max(worst.get(t.name, 0), float(d.max()))
+        print(f"  farthest product, of |x| |w|: {max(worst.values()):.1e} ({max(worst, key=worst.get)})")
+        self.assertLess(max(worst.values()), 2e-6)
 
     def test_a_strands_gradients(self):
         for key in MODELS:
