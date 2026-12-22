@@ -23,6 +23,7 @@ from periscope.big import metal, quants  # noqa: E402
 from periscope.big.glm5next import Glm5Next  # noqa: E402
 from periscope.big.qwen4exp import Qwen4Exp  # noqa: E402
 from periscope.gguf_io import GGUFSet, total_memory  # noqa: E402
+from periscope.strands import attach, detach  # noqa: E402
 
 GT = quants.GT
 DEV = sys.argv[1] if len(sys.argv) > 1 else "mps" if torch.backends.mps.is_available() else "cpu"
@@ -106,6 +107,35 @@ def model(key, folder):
     return make(GGUFSet.open(path), device=DEV, budget=3e9, log=lambda *_: None), path
 
 
+def many(m, groups):
+    """What a pass over many tokens costs, as in training and for a batch of questions: the second of two, with nothing
+    kept expanded, once just forward and once there and back with an adapter on every layer."""
+    m.store._expanded, m.store.budget = 0, 3e9
+    rng = np.random.default_rng(3)
+    names = [f"blk.{i}.{n}.weight" for i in range(m.L) for n in ("attn_output", "attn_qkv_gate", "attn_kv_a_mqa", "ffn_down_shexp")
+             if m.has(i, n + ".weight")]
+    for tokens, texts, learn in ((64, 1, False), (512, 4, False), (1024, 4, False), (512, 4, True)):
+        batch = [[int(i) for i in rng.integers(5, 260, tokens // texts)] for _ in range(texts)]
+        lw = attach(m, names, 8, 16.0) if learn else {}
+        for _ in range(2):
+            m.store.reset_stats()
+            t0 = time.perf_counter()
+            if learn:
+                with torch.enable_grad():
+                    (-sum(x.sum() for x in type(m).logprobs_many.__wrapped__(m, batch))).backward()
+                assert all(p.grad is not None for w in lw.values() for p in w.trainable())
+            else:
+                m.forward_many(batch, logits_for="none")
+            sync()
+            took = time.perf_counter() - t0
+        s, products = m.store.stats(), m.pass_cost(tokens, texts, m.L if learn else 0)["products"]
+        print(f"  {tokens:4d} tokens in {texts}{' there and back' if learn else ''}: {took:.2f} s for four layers, "
+              f"{s['weights_expanded'] / 1e9:.2f}G weights expanded, {products / 1e12:.2f}T products, {s['bytes_read'] / 1e9:.2f} GB read",
+              flush=True)
+        if learn:
+            detach(m, names)
+
+
 def main():
     torch.set_grad_enabled(False)
     print(f"torch {torch.__version__} on {DEV}, {total_memory() / 1e9:.0f} GB of memory")
@@ -160,6 +190,7 @@ def main():
                     print(where(lambda: [token() for _ in range(8)], 8), flush=True)
                 if step > 3:
                     break
+            many(m, groups)
             m.store.close()
             os.remove(path)
 
