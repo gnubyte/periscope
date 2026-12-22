@@ -10,8 +10,9 @@ name: CI
 #   mac      the big models (Qwen4, GLM-5.3-Flash) on Apple's GPU, on tiny files: same numbers as on the CPU.
 #   py310    the oldest Python the app accepts (3.10, app/main.js): the engine must compile and start on it, because
 #            the Windows download runs the engine from source on the user's own Python.
-#   lora     the LoRA tests, with transformers, peft and trl (engine/requirements-lora-dev.txt).
-#   app      the Workshop screen in headless Chromium against the stub engine (app/tests/workshop.test.js).
+#   lora     the LoRA tests, with transformers, peft and trl (engine/requirements-lora-dev.txt), and once more the tests
+#            of the big models that compare them with transformers and peft where those are installed.
+#   app      the screens in headless Chromium against the stub engine (app/tests/workshop.test.js, big-screens.js).
 #
 # When a job fails, times out or is cancelled, a step at its end prints the failing output as annotations (readable
 # on the run page and through the check-runs API), and the logs are kept as an artifact (Actions > the run >
@@ -52,7 +53,7 @@ jobs:
     name: Engine tests
     if: ${{ !inputs.mac }}
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -102,7 +103,9 @@ jobs:
 
       - name: Run the engine tests
         working-directory: engine
-        timeout-minutes: 50   # about 20 minutes normally; each test file may take 15 (run-tests.sh)
+        timeout-minutes: 65   # about 30 minutes normally; each test file may take 20 (run-tests.sh)
+        env:
+          TEST_FILE_TIMEOUT: '1200'   # big_train_test.py trains tiny models for 5 minutes and more
         run: |
           # Every test file except the LoRA ones (the lora job runs those) and the Apple GPU one (the mac job).
           files=()
@@ -173,7 +176,8 @@ jobs:
         timeout-minutes: 20
         run: |
           bash ../.github/scripts/run-tests.sh python "$LOGS/mac-tests" \
-            tests/big_store_test.py tests/big_qwen4_test.py tests/big_glm_test.py tests/big_tokenizer_test.py
+            tests/big_store_test.py tests/big_qwen4_test.py tests/big_glm_test.py tests/big_tokenizer_test.py \
+            tests/big_batch_test.py tests/old_families_test.py
 
       - name: Show why it failed
         if: failure() || cancelled()
@@ -246,7 +250,7 @@ jobs:
     name: LoRA tests
     if: ${{ !inputs.mac }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -272,8 +276,9 @@ jobs:
 
       - name: Run the LoRA tests
         working-directory: engine
-        timeout-minutes: 25   # about 3 minutes normally
+        timeout-minutes: 40   # about 12 minutes normally; each test file may take 20 (run-tests.sh)
         env:
+          TEST_FILE_TIMEOUT: '1200'
           # No downloads: the tests build their tiny models themselves. The llama.cpp converter checks
           # (PERISCOPE_LLAMA_CPP) are not set up here, so those parts skip or return early.
           HF_HUB_OFFLINE: '1'
@@ -281,7 +286,8 @@ jobs:
           TOKENIZERS_PARALLELISM: 'false'
         run: |
           bash ../.github/scripts/run-tests.sh python "$LOGS/lora-tests" \
-            tests/lora_fuse_test.py tests/lora_merge_test.py tests/train_export_test.py tests/lora_recipe_test.py
+            tests/lora_fuse_test.py tests/lora_merge_test.py tests/train_export_test.py tests/lora_recipe_test.py \
+            tests/big_qwen4_test.py tests/big_tokenizer_test.py tests/big_train_test.py
 
       - name: Show why it failed
         if: failure() || cancelled()
@@ -299,7 +305,7 @@ jobs:
     name: App tests (Workshop screen)
     if: ${{ !inputs.mac }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -346,7 +352,7 @@ jobs:
         run: npx playwright install --with-deps chromium 2>&1 | tee "$LOGS/playwright-install.log"
 
       - name: Run the Workshop screen tests
-        timeout-minutes: 10   # under a minute normally
+        timeout-minutes: 20   # about 5 minutes normally
         run: |
           PERISCOPE_PY="$(command -v python)" node --test app/tests/workshop.test.js 2>&1 | tee "$LOGS/workshop-test.log"
           # Everything is installed here, so a skipped test means something didn't start: count it as a failure.

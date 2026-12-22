@@ -269,6 +269,27 @@ def resume(E, rid: str) -> dict:
     raise RuntimeError(f"Compile {a.get('name')} again with the same settings: it goes on from step {a['step']}.")
 
 
+def _in_turn(E, kind: str, work) -> dict:
+    """`work(job)` as a job that takes turns with the pack jobs on a big model: a strand that started while a compile is
+    tested would take the place of the one the questions are for."""
+    from .engine import wait_for
+    from .packs.jobs import model_lock
+    m = E.model
+
+    def alone(job):
+        if not getattr(m, "big", False):
+            return work(job)
+        lock = model_lock(E)
+        wait_for(lock, job, "Waiting for another training to finish")
+        try:
+            if E.model is not m:
+                raise RuntimeError("Another model was opened before this could start. Open the first one again and start it anew.")
+            return work(job)
+        finally:
+            lock.release()
+    return E.run_job(kind, alone)
+
+
 def _new_fit(sig: dict, fit: dict, how: str) -> dict:
     one = next(iter(fit["lws"].values()))
     return {"signature": sig, "targets": fit["analysis"]["targets"], "rank": one.r, "alpha": one.alpha, "curve": fit["curve"],
@@ -308,7 +329,7 @@ def build(E, body: dict) -> dict:
         if fit["report"]["stopped"] or not fit["report"]["learned"]:
             job.msg = f"{name}: {fit['report']['text']}"
         return st.StrandStore.summary(s)
-    return E.run_job("strand", work)
+    return _in_turn(E, "strand", work)
 
 
 def refit(E, sid: str, body: dict) -> dict:
@@ -340,7 +361,7 @@ def refit(E, sid: str, body: dict) -> dict:
         if fit["report"]["stopped"] or not fit["report"]["learned"]:
             job.msg = f"{s2['name']}: {fit['report']['text']}"
         return st.StrandStore.summary(s2)
-    return E.run_job("strand-refit", work)
+    return _in_turn(E, "strand-refit", work)
 
 
 # ---------------------------------------------------------------------------------------------------- apply
@@ -374,6 +395,9 @@ def apply(E, sid: str, mode: str, k: float = 1.0) -> dict:
     fit = s["fits"][key]
     deltas = strands.load_delta(sid, key)
     if mode == "live":
+        if _merged(E, sid):
+            raise RuntimeError(f"{s['name']} is merged into the weights, so it is on already: live as well, it would count "
+                               "twice. Undo its edits in Weights first.")
         with E.gpu:
             st.detach(m)
             lws = st.attach(m, fit["targets"], int(fit["rank"]), float(fit["alpha"]), deltas)
@@ -384,15 +408,27 @@ def apply(E, sid: str, mode: str, k: float = 1.0) -> dict:
     if mode == "merge":
         # Deposit it: each projection's delta becomes a Periscope weight edit, so the Weights screen shows it, saving
         # keeps it, and Export writes it into a new GGUF (and Ollama model).
+        before, was = E.project["edits"], getattr(E, "strand_live", None)
         with E.gpu:
             st.detach(m)
         E.strand_live = None
-        E.project["edits"] = [e for e in E.project["edits"] if not (e.get("op") == "strand" and e.get("strand") == sid)]
+        E.project["edits"] = [e for e in before if not (e.get("op") == "strand" and e.get("strand") == sid)]
         for t in fit["targets"]:
             E.project["edits"].append({"tensor": t, "op": "strand", "strand": sid, "key": key, "k": float(k),
                                        "rank": int(fit["rank"]), "alpha": float(fit["alpha"]), "name": s["name"],
                                        "id": uuid.uuid4().hex[:6], "created": time.time()})
-        E.reapply_edits(set(fit["targets"]))
+        try:
+            E.reapply_edits(set(fit["targets"]))
+        except Exception as e:
+            # Merged, a big model's matrices are held in memory whole, and that can be too much. Nothing was changed then:
+            # an edit left in the project would keep the model from opening the next time.
+            E.project["edits"] = before
+            if was:
+                apply(E, was["id"], "live", was["k"])
+            if not getattr(m, "big", False):
+                raise
+            raise RuntimeError(f"{e} The strand does the same while it is live, and Export saves it as an adapter without "
+                               "merging it.") from e
         E.save_project()
         return {**status(E), "merged": fit["targets"], "why": why}
     raise RuntimeError(f"Unknown mode {mode}")
@@ -416,9 +452,22 @@ def status(E) -> dict:
 # ---------------------------------------------------------------------------------------------------- try it
 
 
-def try_strand(E, sid: str, prompt: str, max_new: int = 120, k: float = 1.0) -> dict:
+def start_try(E, sid: str, prompt: str, max_new: int = 120, k: float = 1.0) -> dict:
+    """`try_strand` in the background: with a big model, two answers can take minutes."""
+    E.require()
+    return E.run_job("try", lambda job: try_strand(E, sid, prompt, max_new, k, job), 2 * E._expect("trace", tokens=max_new))
+
+
+def _merged(E, sid: str) -> bool:
+    return any(e.get("op") == "strand" and e.get("strand") == sid for e in E.project["edits"])
+
+
+def try_strand(E, sid: str, prompt: str, max_new: int = 120, k: float = 1.0, job=None) -> dict:
     """The same question with the strand off and on, side by side."""
     m, tok = E.require(), E.tok
+    if _merged(E, sid):
+        raise RuntimeError("This strand is merged into the weights, so there is no model without it to compare with. Undo its "
+                           "edits in Weights first.")
     strands, _ = _stores(E)
     s = strands.get(sid)
     key, why = fit_for(E, s)
@@ -428,15 +477,21 @@ def try_strand(E, sid: str, prompt: str, max_new: int = 120, k: float = 1.0) -> 
     ids = tok.encode(tok.chat_prompt(prompt))
     prior = {n: W for n, W in m.W.items() if isinstance(W, st.LoRAWeight)}
     with E.gpu:
-        st.detach(m)
-        base = m.generate(ids, max_new=max_new, stop_ids=tok.stop_ids)
-        lws = st.attach(m, fit["targets"], int(fit["rank"]), float(fit["alpha"]), strands.load_delta(sid, key))
-        for lw in lws.values():
-            lw.k = float(k)
-        tuned = m.generate(ids, max_new=max_new, stop_ids=tok.stop_ids)
-        st.detach(m)
-        for n, W in prior.items():   # put back whatever was live before
-            m.W[n] = W
+        try:
+            st.detach(m)
+            if job is not None:
+                job.msg = "Writing the answer without the strand"
+            base = E.write(ids, max_new, job, 0.0, 0.5)
+            lws = st.attach(m, fit["targets"], int(fit["rank"]), float(fit["alpha"]), strands.load_delta(sid, key))
+            for lw in lws.values():
+                lw.k = float(k)
+            if job is not None:
+                job.msg = "Writing it with the strand"
+            tuned = E.write(ids, max_new, job, 0.5, 0.5)
+        finally:                         # put back whatever was live before, also when this was stopped or failed
+            st.detach(m)
+            for n, W in prior.items():
+                m.W[n] = W
     return {"prompt": prompt, "without": tok.decode(base), "with": tok.decode(tuned), "why": why,
             "changed": sum(1 for a, b in zip(base, tuned) if a != b) + abs(len(base) - len(tuned)), "n": max(len(base), len(tuned))}
 

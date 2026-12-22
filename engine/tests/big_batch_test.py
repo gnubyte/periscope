@@ -668,6 +668,22 @@ class StoreParts(unittest.TestCase):
             s.coming([("no such tensor", 1)])
             self.assertEqual(s.stats()["hint_errors"], 1)
 
+    def test_a_reader_that_cant_be_started_isnt_counted(self):
+        """A computer that is out of threads for a moment: once it has some again, reading goes on."""
+        s = self.open(1e9)
+        s.stall = 1.0
+        W, start = s.matrix("output.weight"), threading.Thread.start
+
+        def none_left(t):
+            if t.name == "periscope-weights":
+                raise RuntimeError("can't start new thread")
+            start(t)
+        with patch.object(threading.Thread, "start", none_left):
+            for _ in range(2 * store.READERS):
+                with self.assertRaisesRegex(RuntimeError, "thread"):
+                    W.full()
+        self.assertEqual(tuple(W.full().shape), tuple(W.shape))
+
     def test_scan_keeps_a_part_instead_of_nothing(self):
         """Round after round over more experts than fit: plain "least recently used" would never find one again."""
         s = self.open(None)

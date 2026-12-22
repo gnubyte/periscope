@@ -284,6 +284,8 @@ def score_compiled(pack: Pack, url: str, model_name: str, fingerprint: str | Non
     beside = _BESIDE.get(url)
     parallel = parallel or (2 if beside is None else beside.most)
     more = {} if beside is None else {"timeout": 7 * 86400.0}          # its answers come when they come
+    if beside is not None:                                             # both models, closed-book and with the facts
+        beside.total += 4 * len(evaluate._select_probes(pack, None, limit, lambda s: None)[3])
     base_t = evaluate.Target(base_url=url, model=model_name, **more)
     comp_t = evaluate.Target(base_url=url, model=model_name + "@compiled", **more)
 
@@ -363,6 +365,9 @@ class SideBySide:
         self.loan = m.store.lend(each * self.most)
         self.waiting: list[SimpleNamespace] = []
         self.wake, self.over, self.words, self.done = threading.Condition(), False, 0, 0
+        # For the time left: how many questions there will be (whoever asks them says so), the passes made and their time,
+        # and the words of the answers that ended.
+        self.total, self.passes, self.spent, self.ended = 0, 0, 0.0, 0
         threading.Thread(target=self._work, daemon=True).start()
 
     def stop_if_asked(self):
@@ -413,7 +418,8 @@ class SideBySide:
     def _pass(self, busy, compiled) -> list:
         """One word more for each; those that aren't done yet."""
         import torch
-        m, stop = self.E.model, self.E.tok.stop_ids
+        from ..openai_api import stop_ids
+        t0, m, stop = time.monotonic(), self.E.model, stop_ids(self.E.gf.arch(), self.E.tok)
         for q in busy:
             q.state = q.state or m.new_state()
         with self.E.gpu:
@@ -434,14 +440,29 @@ class SideBySide:
                 q.out.append(t)
                 self.words += 1
             if t in stop or len(q.out) >= q.most:
-                self.done += 1
+                self.done, self.ended = self.done + 1, self.ended + len(q.out)
                 q.state = None
                 q.answer.set_result(q.out)
             else:
                 left.append(q)
+        self.passes, self.spent = self.passes + 1, self.spent + time.monotonic() - t0
         if self.job is not None and hasattr(self.job, "msg"):
-            self.job.msg = f"asking {len(busy)} questions side by side · {self.done} answered, {self.words} words so far"
+            asked = f"asking {len(busy)} question{'s' if len(busy) > 1 else ''} side by side · {self.done} "
+            if self.total:
+                self.st._say(self.job, f"{asked}of {self.total} answered", getattr(self.job, "progress", 0.0),
+                             self._left(busy))
+            else:
+                self.job.msg = f"{asked}answered, {self.words} words so far"
         return left
+
+    def _left(self, busy) -> float:
+        """Seconds until every question is answered, at the pace of the passes so far. How long an answer gets: as long as
+        those that ended (as if one of 60 words had ended before); one that is longer already gets a quarter more."""
+        usual = min(max(q.most for q in busy), (self.ended + 60) / (self.done + 1))
+        to_go = [max(usual - len(q.out), len(q.out) / 4, 1) for q in busy if q.state is not None]
+        others = max(0, self.total - self.done - len(to_go))
+        side = max(1, min(self.most, others + len(to_go)))
+        return self.spent / self.passes * max([(sum(to_go) + others * usual) / side, *to_go])
 
 
 _BESIDE: dict[str, SideBySide] = {}            # by the URL local_server gave out
@@ -465,9 +486,7 @@ def _chat_side_by_side(E, beside: SideBySide):
             out = await asyncio.wrap_future(beside.ask(ids, most, float(body.get("temperature") or 0.0), compiled))
         except RuntimeError as e:
             return openai_api._err(500, str(e), "server_error")
-        text = E.tok.decode(out)
-        for end in st.END_OF_TURN.values():
-            text = text.split(end)[0]
+        text = openai_api.reply_text(E.gf.arch(), E.tok, out)
         return JSONResponse({
             "id": "chatcmpl-periscope-" + uuid.uuid4().hex[:8], "object": "chat.completion", "created": int(time.time()),
             "model": wanted, "choices": [{"index": 0, "message": {"role": "assistant", "content": text.strip()},

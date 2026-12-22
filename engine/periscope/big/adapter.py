@@ -499,9 +499,11 @@ def import_adapter(E, path, name: str | None = None) -> dict:
     from .. import strands as st
     m = E.require()
     got = read(path, E.gf)
-    missing = [n for n in got["deltas"] if n not in m.W or not hasattr(m.W[n], "mm")]
-    if missing:
-        raise AdapterError(f"Periscope can't apply a change to {missing[0]}.")
+    known = set(st.attachable(m))
+    missing = [n for n in got["deltas"] if n not in known]
+    if missing:                                     # llama.cpp would apply it: leaving it out would show another model
+        raise AdapterError(f"Periscope can't apply a change to {missing[0]}" + (
+            f" (nor to {len(missing) - 1} other of the {len(got['deltas'])} matrices in this adapter)" if missing[1:] else "") + ".")
     # one rank for the whole strand: pad with zeros what has less
     r = max(A.shape[0] for A, _ in got["deltas"].values())
     deltas = {}

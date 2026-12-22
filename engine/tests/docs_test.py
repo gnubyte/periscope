@@ -150,7 +150,7 @@ class Docs(unittest.TestCase):
     def test_the_readme_says_what_is_recommended(self):
         """Its paragraph on which way is recommended when: true for each memory size, a small pack and a big one."""
         hours = {}
-        for name, shapes in (("qwen4", shapes_of.qwen4()), ("glm", shapes_of.glm("IQ2_XXS")), ("glm", shapes_of.glm("Q4_K"))):
+        for name, bits, shapes in (("qwen4", 4, shapes_of.qwen4()), ("glm", 2, shapes_of.glm("IQ2_XXS")), ("glm", 4, shapes_of.glm("Q4_K"))):
             for gb in MACS:
                 with mock.patch.object(V, "_device", return_value="mps"), \
                         mock.patch("periscope.gguf_io.GGUFSet.open", return_value=contextlib.nullcontext(shapes)):
@@ -161,14 +161,14 @@ class Docs(unittest.TestCase):
                     est = V.local_estimate(info, examples=examples, tokens=150, probes=24, godot=True)
                     middle = (est["seconds"][0] * est["seconds"][1]) ** 0.5 / 3600
                     self.assertEqual(V.recommend(info, est)["method"], "local-lora" if middle <= 24 else "retrieval")
-                    hours.setdefault((name, examples if name == "glm" else 0, name == "glm" and examples > 100 and gb < 64),
-                                     []).append(middle)
+                    long = name == "glm" and bits == 4 and examples > 100 and gb < 96
+                    hours.setdefault((name, examples if name == "glm" else 0, long), []).append(middle)
         self.assertEqual({k: (round(min(v)), round(max(v))) for k, v in hours.items() if not k[2]},
-                         {("qwen4", 0, False): (1, 6), ("glm", 100, False): (5, 17), ("glm", 3000, False): (15, 24)})
+                         {("qwen4", 0, False): (0, 4), ("glm", 100, False): (3, 10), ("glm", 3000, False): (11, 23)})
         self.assertGreater(min(hours["glm", 3000, True]), 24)
         text = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
-        for said in ("1 to 6 hours in the middle, from 16 to 128 GB", "5 to 17 hours for a small one",
-                     "15 to 24 hours from 64 GB up, and more than a day below that"):
+        for said in ("at most 4 hours in the middle, from 16 to 128 GB", "3 to 10 hours for a small one",
+                     "11 to 23 hours, or more than a day for the 4-bit file with less than 96 GB"):
             self.assertIn(said, text)
 
     def test_links_between_the_pages_lead_somewhere(self):

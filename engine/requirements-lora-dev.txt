@@ -1,5 +1,6 @@
 # For the LoRA tests only (CI's "lora" job): lora_merge_test, train_export_test and lora_recipe_test train and merge
-# tiny models with these. The app doesn't need them.
+# tiny models with these, and big_qwen4_test, big_tokenizer_test and big_train_test compare Periscope's Qwen4 and
+# GLM-5.3-Flash with them. The app doesn't need them.
 #
 #   pip install torch --index-url https://download.pytorch.org/whl/cpu   # CPU-only torch is enough
 #   pip install -r requirements.txt -r requirements-lora-dev.txt

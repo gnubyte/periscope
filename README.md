@@ -62,7 +62,7 @@ version. No other computer is needed, and nothing leaves yours.
 
 | Model | Download | On your drive |
 |---|---|---|
-| Qwen4 35B-A3B | a 4-bit GGUF such as `UD-Q4_K_XL` or `Q4_K_M` (from `unsloth/Qwen4-35B-A3B-GGUF` or `ggml-org/Qwen4-35B-A3B-GGUF`) | about 22 GB, plus the 15 GB n-gram table the model looks words up in, which is never loaded whole |
+| Qwen4 35B-A3B | a 4-bit GGUF such as `UD-Q4_K_XL` or `Q4_K_M` (from `unsloth/Qwen4-35B-A3B-GGUF` or `ggml-org/Qwen4-35B-A3B-GGUF`) | about 25 GB, plus an 11.5 GB n-gram table the model looks words up in, which is never loaded whole |
 | GLM-5.3-Flash | a 2-bit GGUF such as `UD-IQ2_XXS` | about 85 GB; a 4-bit one is about 180 GB, opens too, and reads twice as much for each word |
 
 - Keep all parts of a split file (`-00001-of-0000N.gguf`) in one folder and open any of them. Nothing has to be merged; if
@@ -71,33 +71,33 @@ version. No other computer is needed, and nothing leaves yours.
   several times slower.
 - Qwen4's n-gram table must be in the GGUF (or its parts). A GGUF made without it, with the table in a file of its own,
   isn't read yet, and neither are `.safetensors` downloads.
-- The names above are what publishers called these files when this was written; Hugging Face couldn't be reached to check
-  the sizes.
+- The names above are what publishers called these files when this was written. Qwen4's sizes are those of Unsloth's
+  `UD-Q4_K_XL`; GLM-5.3-Flash's are worked out from its number of weights, not read off a download.
 
 ### How fast, and what it takes
 
-**These are estimates, not measurements**: Periscope works them out from the shapes in the file, each Mac's stated memory
-bandwidth and a drive that reads 3 to 6 GB a second. No MacBook Pro has run either model yet. When a model is open, the
-app measures its real speed and uses that instead.
+**These are estimates, not measurements**: Periscope works them out from the shapes in the file, what a small M1 Mac was
+measured to do (the low ends) scaled up to a MacBook Pro's chip (the high ends), and a drive that reads 2 to 6 GB a second.
+No MacBook Pro has run either model yet. When a model is open, the app measures its real speed and uses that instead.
 
 <!-- speeds: engine/tests/docs_test.py --write -->
-| Qwen4 35B-A3B at 4 bits: memory | of its 20 GB, in memory | tokens a second | one pass | training an adapter | and testing it |
+| Qwen4 35B-A3B at 4 bits: memory | of its 24 GB, in memory | tokens a second | one pass | training an adapter | and testing it |
 |---|---|---|---|---|---|
-| 16 GB | about 8 GB | 0.34 to 1.6 | 5 to 32 seconds | 16 minutes to 1.5 hours | 39 minutes to 9.1 hours |
-| 24 GB | about 14 GB | 0.34 to 1.6 | 5 to 32 seconds | 16 minutes to 1.5 hours | 39 minutes to 9.1 hours |
-| 32 GB | nearly all | 0.46 to 2.7 | 3 to 24 seconds | 8.8 to 75 minutes | 21 minutes to 7.1 hours |
-| 48 GB | all of it | 0.92 to 4.4 | 3 to 14 seconds | 8.8 to 50 minutes | 21 minutes to 4.3 hours |
-| 64 to 128 GB | all of it | 1.3 to 5.1 | 2 to 7 seconds | 7 to 32 minutes | 16 minutes to 2.3 hours |
+| 16 GB | about 8 GB | 1.3 to 8.2 | 3 to 18 seconds | 9.5 minutes to 1.5 hours | 20 minutes to 5.3 hours |
+| 24 GB | about 14 GB | 1.3 to 8.2 | 2 to 18 seconds | 7.2 minutes to 1.5 hours | 14 minutes to 5.3 hours |
+| 32 GB | about 20 GB | 1.4 to 9.0 | 1 to 16 seconds | 4.9 to 88 minutes | 7.9 minutes to 5 hours |
+| 48 GB | all of it | 2.6 to 9.0 | 1 to 4 seconds | 4.9 to 59 minutes | 7.9 minutes to 2 hours |
+| 64 to 128 GB | all of it | 2.8 to 9.3 | 1 to 3 seconds | 4.6 to 55 minutes | 7.2 minutes to 1.7 hours |
 
 | GLM-5.3-Flash at 2 bits: memory | of its 84 GB, in memory | tokens a second | one pass | training an adapter | and testing it |
 |---|---|---|---|---|---|
-| 16 GB | about 8 GB | 0.08 to 0.37 | 49 seconds to 4 minutes | 2.2 to 11 hours | 4.7 hours to 2.1 days |
-| 24 GB | about 14 GB | 0.08 to 0.37 | 49 seconds to 4 minutes | 2.2 to 11 hours | 4.7 hours to 2.1 days |
-| 32 GB | about 20 GB | 0.12 to 0.71 | 25 seconds to 2.9 minutes | 71 minutes to 8.3 hours | 2.4 hours to 1.5 days |
-| 48 GB | about 36 GB | 0.12 to 0.71 | 25 seconds to 2.9 minutes | 71 minutes to 8.3 hours | 2.4 hours to 1.5 days |
-| 64 GB | about 48 GB | 0.20 to 0.95 | 18 seconds to 1.8 minutes | 55 minutes to 5.6 hours | 1.8 to 24 hours |
-| 96 GB | about 74 GB | 0.20 to 0.95 | 18 seconds to 1.8 minutes | 55 minutes to 5.6 hours | 1.8 to 24 hours |
-| 128 GB | all of it | 0.30 to 1.1 | 18 seconds to 1.1 minutes | 55 minutes to 3.8 hours | 1.8 to 15 hours |
+| 16 GB | about 8 GB | 0.52 to 2.8 | 13 seconds to 1.6 minutes | 48 minutes to 8.1 hours | 88 minutes to 24 hours |
+| 24 GB | about 14 GB | 0.52 to 3.1 | 13 seconds to 1.6 minutes | 48 minutes to 8.1 hours | 87 minutes to 24 hours |
+| 32 GB | about 20 GB | 0.55 to 3.4 | 11 seconds to 1.4 minutes | 43 minutes to 7.5 hours | 78 minutes to 22 hours |
+| 48 GB | about 36 GB | 0.55 to 4.4 | 8 seconds to 1.4 minutes | 37 minutes to 7.5 hours | 63 minutes to 22 hours |
+| 64 GB | about 48 GB | 0.60 to 6.0 | 6 seconds to 1.1 minutes | 32 minutes to 7 hours | 51 minutes to 19 hours |
+| 96 GB | about 74 GB | 0.60 to 6.5 | 5 seconds to 1.1 minutes | 30 minutes to 7 hours | 47 minutes to 19 hours |
+| 128 GB | all of it | 1.8 to 6.5 | 5 to 26 seconds | 30 minutes to 5.2 hours | 47 minutes to 10 hours |
 <!-- end of speeds -->
 
 A token is about three quarters of a word. *One pass* is a trip through all of the model's weights, the unit everything
@@ -108,17 +108,17 @@ four, and because nobody knows yet how often the next word needs an expert that 
 
 | What you do | What it costs |
 |---|---|
-| Open the file | seconds to read its index, then two short passes to measure the speed |
+| Open the file | seconds to read its index, then two short passes and up to four words to measure the speed |
 | Ask or trace | a pass for the question (less for a short one), then the tokens a second above |
 | Map the model (labels) | about 1.3 passes: all the sample texts go through together |
 | Skills | 1 pass, or 2 with parts frozen; the layer-by-layer sweep takes one per layer, 41 or 46 |
 | Freeze, steer, edit weights | nothing by itself: the next word is simply computed with it |
-| Train a strand or an adapter | 3 passes a step, for 40 to 300 steps of 8 examples, plus about 30 |
+| Train a strand or an adapter | the time of about 3 passes a step (there and back again), for 40 to 300 steps of 8 examples, plus about 30 |
 | Test it | about one pass for every word of the longest answer, less when the model doesn't need all its experts |
 | Export | an adapter: seconds. The whole model as a new file: the time and the space of copying it, asked first |
 
-Anything that takes longer than about 20 seconds says how long first, shows the time left while it runs, and can be
-stopped. A training run that was stopped or interrupted goes on where it was.
+Once a model is open, anything that takes longer than about 20 seconds says how long first, shows the time left while it
+runs, and can be stopped. A training run that was stopped or interrupted goes on where it was.
 
 ### Your private version, step by step
 
@@ -154,7 +154,7 @@ python -m periscope.packs variant show my-qwen4
 
 The build trains one small **adapter** (a LoRA, under 200 MB) on all the packs together, next to the untouched model file.
 Then the base and the trained model answer the same held-out questions, without and with the facts in front of them, and
-write Godot scripts that a real Godot 4 judges. It ends with **KEEP** or **DON'T KEEP** and the reasons. On KEEP, start it
+if that went well, write Godot scripts that a real Godot 4 judges. It ends with **KEEP** or **DON'T KEEP** and the reasons. On KEEP, start it
 with the `llama-server.sh` the build wrote (or paste the command it printed) and point Vision at it:
 
 ```bash
@@ -170,20 +170,19 @@ Leave *Use my knowledge packs in chats* on in Vision as well. An adapter is good
 safest in front of the model.
 
 **Which way is recommended when.** Training here, unless the middle of the estimate is longer than a day. For Qwen4 that
-is always: 1 to 6 hours in the middle, from 16 to 128 GB. For GLM-5.3-Flash it depends on the pack: 5 to 17 hours for a small
-one, on any of these Macs; with a few thousand examples 15 to 24 hours from 64 GB up, and more than a day below that, so
-there retrieval alone comes first (your packs in every chat, no training, no time at all). A DGX Spark or rented GPUs
+is always: at most 4 hours in the middle, from 16 to 128 GB. For GLM-5.3-Flash it depends on the pack: 3 to 10 hours for a
+small one, on any of these Macs; with a few thousand examples 11 to 23 hours, or more than a day for the 4-bit file with less
+than 96 GB, so there retrieval alone comes first (your packs in every chat, no training, no time at all). A DGX Spark or rented GPUs
 are the choice when your Mac is needed meanwhile or you want a 16-bit LoRA: [docs/private-lora.md](docs/private-lora.md).
 Neither is needed.
 
 ### What is tested, and what isn't
 
 - **The arithmetic**: tiny random models of both architectures, in every layout llama.cpp's converter writes, give the same
-  logits as Hugging Face transformers and llama.cpp (within 0.0002), whole, in pieces and word by word; all 23
-  quantization types expand to the same numbers as ggml; LoRA gradients match transformers' own. Two Qwen4 layers at
-  their real size match llama.cpp too.
-- **The size**: files with GLM-5.3-Flash's real shapes and no content (182 GB that take no space) open in a second and
-  stay within the memory they were given.
+  logits as Hugging Face transformers and llama.cpp (within 0.0002), whole, in pieces and word by word; the 23
+  number formats Periscope expands itself give the same numbers as ggml; LoRA gradients match transformers' own.
+- **The size**: files with the real shapes of both and no content (181 GB for a 4-bit GLM-5.3-Flash, taking no space) are
+  read and planned within seconds. That a model keeps to its share of the memory is checked on small files.
 - **An Apple GPU**: CI runs both tiny models on a GitHub Mac's GPU, where logits and gradients agree with the CPU's.
 - **The whole path**: inspect, plan, train, test, KEEP or DON'T KEEP, adapter and rebuild on tiny models of both, split
   files included (`engine/tests/variant_test.py`). One of them, a tiny Qwen4 in two files, was
@@ -280,7 +279,7 @@ See [docs/teach-your-models.md](docs/teach-your-models.md) (the whole journey), 
 - **Evidence from PDFs.** *Add PDFs…* renders every page (PDFium), sends it as an image to the reader model — any OpenAI-compatible server, Ollama by default (`gemma3:4b` reads images) — and keeps its Markdown reading; with no reader, or if a page fails, the PDF's text layer is used. The reader also writes question-and-answer pairs per page. Pages train as documents (next-token loss), the pairs as chat answers.
 - **Where it goes.** The analysis screen shows the gradient probe per projection (the strand is trained on roughly the top two thirds of layers by pull, or a number you set), the most active parts on accepted-answer tokens (with their labels once the model is mapped), and the loss curve.
 - **Across models.** A strand keeps its evidence and one delta per model it was fitted on (keyed by model, checked by tensor shapes). Same family and shapes: the delta applies as it is. Anything else: *Re-fit* trains a new delta on the loaded model from the same evidence. Raw weights don't carry across architectures; the evidence does.
-- **Cost.** Training runs locally through a dequantised copy of each weight per step (the int8 kernel has no backward), so it is slower than inference: minutes for a 1–4B model with the default 60 steps, rank 8, 384-token examples. Qwen4 and GLM-5.3-Flash take a step for 8 examples at once (3 passes over the file, rank 16, 40 to 300 steps): from minutes to a night, said before it starts, and a run that was stopped goes on later.
+- **Cost.** Training runs locally through a dequantised copy of each weight per step (the int8 kernel has no backward), so it is slower than inference: minutes for a 1–4B model with the default 60 steps, rank 8, 384-token examples. Qwen4 and GLM-5.3-Flash take a step for 8 examples at once (there and back through the file, about as long as 3 passes; rank 16, 40 to 300 steps): from minutes to a night, said before it starts, and a run that was stopped goes on later.
 
 Tested end to end on tiny random GGUF models (`engine/tests/strands_test.py`, which needs no download): capture → analysis → training → live → merged → exported GGUF → re-fit on a model of another shape → `.strand` round trip, and PDFs read through a stand-in vision server.
 
@@ -297,7 +296,7 @@ Switch to **Technical** for the original terminology.
 - **Architectures:** running a model needs a hookable implementation of its architecture: `qwen35`, `gemma3`, `granitemoe`, `qwen4exp` and `glm5-next` today (`engine/periscope/qwen35.py`, `transformer.py`, `big/`). Other models appear in the picker, but disabled; that includes older GLM and DeepSeek models, whose blocks are different.
 - **Qwen4 and GLM-5.3-Flash:** never run on their real files or on a MacBook Pro; every speed given is an estimate until the model is open and measured. A model that doesn't fit in memory answers slowly (GLM-5.3-Flash on 16 GB: a few words a minute), and llama.cpp is the faster way to chat with one: Periscope is for looking inside and training. llama.cpp's CPU build rounds activations to 8 bits, so its answers and Periscope's can differ in a near-tie.
 - **Ollama listing:** Periscope also scans Ollama's model folders directly (`~/.ollama/models`, `$OLLAMA_MODELS`, the folder in Ollama's server log, or `$PERISCOPE_MODEL_DIRS`). So models stored on an external drive still open if Ollama started before the drive was mounted. Exporting an edited model back into Ollama (`ollama create`) needs Ollama to see that folder: quit and reopen Ollama.
-- **Model files:** for Qwen 3.5, Gemma 3 and Granite MoE, Periscope needs about 1 byte of memory per weight (it keeps weights as int8 so every one can be read and edited), so a 27B model needs about 30 GB. Qwen4 and GLM-5.3-Flash stay in their own quantization and run in 16 GB. It can't open `.safetensors`-only models yet, nor a Qwen4 GGUF whose n-gram table is in a separate file. For Qwen 3.5 files from llama.cpp that have more value heads than key heads (the 4B and larger), the head order follows Hugging Face's layout. That path is implemented but has only been tested on Ollama's files and on a llama.cpp 2B file.
+- **Model files:** for Qwen 3.5, Gemma 3 and Granite MoE, Periscope needs about 1 byte of memory per weight (it keeps weights as int8 so every one can be read and edited), so a 27B model needs about 30 GB. Qwen4 and GLM-5.3-Flash stay in their own quantization and run in 16 GB. It can't open `.safetensors`-only models yet, nor a Qwen4 GGUF whose n-gram table is in a separate file. Qwen 3.5 files from llama.cpp with more value heads than key heads (the 4B and larger) are read in the order llama.cpp's converter writes; that is tested against llama.cpp on tiny models, not on a real 4B file of its making.
 - **Steering strength:** k = 4 is about one typical "topic shift" at that layer. Small models drift fast: at k = 4, Gemma 3 1B answers in Chinese when nudged toward Multilingual.
 - **Cross-architecture transplant:** module weight patches need identical shapes, such as two fine-tunes of the same base. Strands go further: across architectures they re-fit a delta from the evidence they carry, which is retraining, not copying weights.
 - **Strands learn from little data.** A few dozen accepted answers move a model's style and habits; they don't teach it new skills reliably. Check the result with *Compare with and without* and the Skills profile before merging it.
@@ -307,7 +306,7 @@ Switch to **Technical** for the original terminology.
 
 ## Run it (development)
 
-Requirements: [Ollama](https://ollama.com) with at least one supported model pulled (`ollama pull gemma3:1b`, `ollama pull granite3.1-moe:1b` or `ollama pull qwen3.5:4b`), Python 3.10+ (the tests run on 3.12) and Node 20+.
+Requirements: a model of a supported family, as a `.gguf` file from anywhere or pulled with [Ollama](https://ollama.com) (`ollama pull gemma3:1b`, `ollama pull granite3.1-moe:1b` or `ollama pull qwen3.5:4b`), Python 3.10+ (the tests run on 3.12) and Node 20+.
 
 ```bash
 cd engine
@@ -356,7 +355,7 @@ cd engine
 .venv/bin/python tests/api_smoke.py        # needs a running engine on :8977
 ```
 
-This runs labeling, trace, breakpoints, compare, skills, and weight edit and undo. The knowledge-pack, Godot, LoRA and cloud modules have unit tests in `engine/tests/` (`*_test.py`); the Godot ones need a Godot 4 binary (`GODOT_BIN`), and the heavier LoRA tests skip, with the reason, unless their tools are there. CI (`.github/workflows/ci.yml`) runs them on pull requests and pushes to main: the engine tests with `engine/requirements-dev.txt` and Godot 4.8, the LoRA tests with `engine/requirements-lora-dev.txt`, and the Workshop screen test (`node --test app/tests/workshop.test.js`). It also checks that the engine compiles and starts on Python 3.10, the oldest version the app accepts. The tests of Qwen4 and GLM-5.3-Flash (`big_*_test.py`) build tiny random models of both themselves, and CI runs some of them on a Mac's GPU too. `docs_test.py` checks that every command in this README and the guides is one the command line accepts, and that the speeds above are what the engine works out today (`python tests/docs_test.py --write` updates them). Strands have their own test, which builds tiny random models itself and needs no running engine:
+This runs labeling, trace, breakpoints, compare, skills, and weight edit and undo. The knowledge-pack, Godot, LoRA and cloud modules have unit tests in `engine/tests/` (`*_test.py`); the Godot ones need a Godot 4 binary (`GODOT_BIN`), and the heavier LoRA tests skip, with the reason, unless their tools are there. CI (`.github/workflows/ci.yml`) runs them on pull requests and pushes to main: the engine tests with `engine/requirements-dev.txt` and Godot 4.8, the LoRA tests with `engine/requirements-lora-dev.txt`, and the screens' tests (`node --test app/tests/workshop.test.js`, which includes `big-screens.js`). It also checks that the engine compiles and starts on Python 3.10, the oldest version the app accepts. The tests of Qwen4 and GLM-5.3-Flash (`big_*_test.py`) build tiny random models of both themselves; CI runs some of them on a Mac's GPU too, and those that compare with transformers and peft also where these are installed (the LoRA job). `docs_test.py` checks that every command in this README and the guides is one the command line accepts, and that the speeds above are what the engine works out today (`python tests/docs_test.py --write` updates them). Strands have their own test, which builds tiny random models itself and needs no running engine:
 
 ```bash
 .venv/bin/python -m unittest tests/strands_test.py -v

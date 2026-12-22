@@ -30,15 +30,20 @@ PASS = 0.5e9               # of which for the tokens of a pass; a pass over many
 FLOOR = 0.25e9             # the smallest cache that is any use
 ROWS_ONLY = ("per_layer_token_embd.weight",)          # read a few rows per token, straight from the file
 
-# Bandwidths in bytes per second, (low, high). Stated, not measured here: Apple's figures for the MacBook Pro's drive are
-# 3 to 7 GB/s in one long read, and expert-sized reads get less; for memory they are 100 to 546 GB/s, by chip.
+# Bytes per second a drive gives, (low, high). Stated, not measured here: Apple's figures for the MacBook Pro's drive are
+# 3 to 7 GB/s in one long read, and expert-sized reads get less.
 DRIVE = (2.0e9, 6.0e9)
 EXTERNAL = (0.4e9, 2.5e9)
-MEMORY = ((24, (100e9, 200e9)), (48, (150e9, 400e9)), (1 << 20, (300e9, 546e9)))    # up to this many GB of memory
-TRAFFIC = 22               # bytes moved per weight to expand a 4-bit block and multiply it, counted from quants._q4_k
-TRAFFIC_HOT = 4            # and when the weight is kept as float32
-EFFICIENCY = (0.35, 0.7)   # of the memory bandwidth reached. A guess: nobody has measured this on a Mac yet
-OVERHEAD = (0.4, 0.1)      # seconds per token to hand thousands of small operations to the GPU. A guess too
+# What a Mac's GPU does in a second, (low, high), by its memory: the more of it, the bigger the chip. Measured with
+# tests/big_speed.py on GitHub's Macs only (an M1 with 8 GPU cores, shared with others; four runs): weights multiplied by
+# a token straight from their bytes 37 to 63e9, weights expanded 6 to 10e9, and 4 to 8 ms per layer and token for all the
+# rest. The low ends are that computer on its slow days; the high ones what 2 to 6 times its cores and memory bandwidth
+# would give.
+GPUS = ((24, {"weights": (35e9, 150e9), "expanded": (6e9, 25e9)}),              # up to this many GB
+        (48, {"weights": (45e9, 300e9), "expanded": (8e9, 50e9)}),
+        (1 << 20, {"weights": (80e9, 400e9), "expanded": (12e9, 60e9)}))
+CUDA = {"weights": (5e9, 30e9), "expanded": (5e9, 30e9)}       # not measured: each expanded first, on its way through the memory
+LAYER = (8e-3, 2.5e-3)     # seconds per layer and token to hand the work to the GPU and wait for it
 CPU_WEIGHTS = (0.3e9, 1.5e9)   # weights expanded and multiplied per second without a GPU (measured: 0.35e9, 2 cores)
 
 
@@ -70,6 +75,7 @@ def sizes(gf) -> dict:
             out["weights_always"] += count
             if len(t.shape) == 1 or count < 1 << 16:
                 out["resident"] += count * 4          # norms and the like stay in memory as float32
+    out["layers"] = min(layers, int(meta.get(f"{arch}.block_count") or 0))
     out["streamed"] = out["always"] + out["experts"]
     out["file"] = out["streamed"] + out["rows"] + out["unused"]
     return out
@@ -137,7 +143,7 @@ def pass_cost(s: dict, tokens: int, texts: int = 1, experts: tuple = (0, 0), lay
 
 
 # The slowest a computer is taken to be at each of these before it was measured, in seconds per piece: a processor, and
-# Apple's GPUs (an M1's took 15e9 weights a second and at least 1.8e11 products).
+# Apple's GPUs (an M1's took 6e9 weights a second, and 1.8e11 products of a pass with gradients).
 SLOWEST = {"weights": 1 / 0.2e9, "bytes": 1 / 0.1e9, "products": 1 / 2e9, "runs": 2.0}
 SLOWEST_GPU = {**SLOWEST, "weights": 1 / 4e9, "products": 1 / 1e11}
 
@@ -222,6 +228,11 @@ def _span(lo: float, hi: float) -> str:
     return _num(lo) if _num(lo) == _num(hi) else f"{_num(lo)} to {_num(hi)}"
 
 
+def gpu(total: float, kind: str = "mps") -> dict:
+    """What the GPU of a computer with `total` bytes of memory does in a second: {"weights", "expanded": (low, high)}."""
+    return next(v for g, v in GPUS if total <= g * 1.05 * GIB) if kind == "mps" else CUDA
+
+
 def plan(gf, total: float | None = None, device=None, drive: float | None = None) -> dict:
     """What opening this model on a computer with `total` bytes of memory (None: this one) comes to. `device`: "mps",
     "cpu" or "cuda" (None: a Mac's GPU). `drive`: measured bytes per second (`measure_drive`), else stated figures."""
@@ -250,14 +261,12 @@ def plan(gf, total: float | None = None, device=None, drive: float | None = None
     external = any(str(q).startswith(("/Volumes/", "/media/", "/mnt/")) for q in gf.paths)
     speed = (drive * 0.8, drive) if drive else EXTERNAL if external else DRIVE
 
-    spare = max(0.0, room - 1.02 * s["streamed"])                     # kept as float32 instead: the always-used ones first
-    hot = min(1.0, spare / max(1, 4 * s["weights_always"]))
+    weights = s["weights_always"] + s["weights_active"]
     if kind == "cpu":
-        work = [(s["weights_always"] * (1 - hot) + s["weights_active"]) / w for w in CPU_WEIGHTS]
+        spare = max(0.0, room - 1.02 * s["streamed"])                 # kept as float32 instead: the always-used ones first
+        work = [(weights - s["weights_always"] * min(1.0, spare / max(1, 4 * s["weights_always"]))) / w for w in CPU_WEIGHTS]
     else:
-        bw = next(v for g, v in MEMORY if total <= g * 1.05 * GIB) if kind == "mps" else (300e9, 1000e9)
-        moved = (s["weights_always"] * (1 - hot) + s["weights_active"]) * TRAFFIC + s["weights_always"] * hot * TRAFFIC_HOT
-        work = [moved / (w * e) + o for w, e, o in zip(bw, EFFICIENCY, OVERHEAD)]
+        work = [weights / w + s["layers"] * o for w, o in zip(gpu(total, kind)["weights"], LAYER)]
     slow, fast = work[0] + most / speed[0], max(work[1], read / speed[1])         # reading and working can overlap
     tps = (1 / slow, 1 / fast)
     left = s["streamed"] - min(s["streamed"], room)                   # a long prompt uses nearly every expert once

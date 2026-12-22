@@ -284,8 +284,7 @@ def encode_example(tok, arch: str, ex: dict, max_len: int, pair: bool = False) -
             target = split_reasoning(target)[1]     # the prompt already ends with the (empty) thinking block
         target = target.strip()
     fam = family(arch, tok)
-    # GLM's turns have no end of their own: the next turn's opening ends them. (Not in END_OF_TURN, because openai_api
-    # cuts every model's reply at every text in there.)
+    # GLM's turns have no end of their own: the next turn's opening ends them (openai_api.end_of_turn does the same).
     end = "<|user|>" if fam == "glm" else END_OF_TURN.get(fam, "")
     p_ids = tok.encode(prompt)
     t_ids = tok.encode(target + end)
@@ -886,8 +885,10 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
                 loss.backward()
                 got += float(loss.detach())
                 continue
-            except RuntimeError as e:
-                if "out of memory" not in str(e).lower() or len(part) == 1:
+            except Exception as e:
+                # PyTorch keeps what `backward` hadn't done yet, and with it the whole pass, until this thread's next one.
+                torch.zeros(1, requires_grad=True).sum().backward()
+                if not isinstance(e, RuntimeError) or "out of memory" not in str(e).lower() or len(part) == 1:
                     raise
             # The estimate of the memory it takes didn't hold: this part again in halves, and smaller passes from now on.
             loss, room[0], half = None, sum(cost[id(it)] for it in part) // 2, (len(part) + 1) // 2
@@ -925,9 +926,9 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
         with torch.no_grad():
             for i, p in enumerate(params):
                 p.copy_(torch.from_numpy(arrays[f"p{i}"]))
-        if meta["step"]:
-            sd = opt.state_dict()
-            sd["state"] = {i: {"step": torch.tensor(float(meta["step"])), "exp_avg": torch.from_numpy(arrays[f"m{i}"]),
+        if "m0" in arrays:
+            sd = opt.state_dict()                         # (its own count of steps: one without a finite loss isn't in it)
+            sd["state"] = {i: {"step": torch.tensor(float(meta["adam"])), "exp_avg": torch.from_numpy(arrays[f"m{i}"]),
                                "exp_avg_sq": torch.from_numpy(arrays[f"v{i}"])} for i in range(len(params))}
             opt.load_state_dict(sd)
         curve, looks, step, spent, since, batch = (meta[k] for k in ("curve", "looks", "step", "spent", "since", "batch"))
@@ -965,7 +966,20 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
             cpu |= {f"b{i}": a for i, a in enumerate(best[2])}
         run.save({"step": step, "steps": steps, "curve": curve, "looks": looks, "spent": spent, "since": since,
                   "batch": batch, "best": best and [best[0], best[1]], "refs": [it["ref"] for it in pairs],
+                  "adam": max((float(v["step"]) for v in opt.state.values()), default=0.0),
                   "targets": list(targets), "rank": r}, cpu)
+
+    def weigh():
+        """The look that is due after this step, and whether the delta is the best so far. Asked again when a run goes on:
+        a stop may have come in the middle of the look."""
+        nonlocal best, since
+        if not eval_every or (step % eval_every and step != steps) or looks[-1][0] == step:
+            return
+        _, _, h = glance(step)
+        if held and (best is None or h < best[1]):
+            best, since = (step, h, [p.detach().cpu().numpy().copy() for p in params]), 0
+        elif held:
+            since += 1
 
     began, first, stopped, why, bad = time.monotonic(), step, False, "", 0
     times: list[float] = []
@@ -974,7 +988,11 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
         if eval_every and not looks:
             _say(job, "looking at the examples before training", 0.3, pace and after + pace * (steps - step))
             glance(0)
+        weigh()
         while step < steps:
+            if patience and since >= patience:
+                why = f"It ended by itself at step {step}: since step {best[0]} the examples it wasn't trained on got worse."
+                break
             _check(job)
             t0 = time.monotonic()
             items = [encoded[_order(n, seed, step * batch + j)] for j in range(batch)]
@@ -993,20 +1011,12 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
                                        "A lower learning rate usually helps.")
             curve.append(round(loss, 4))
             step += 1
-            if eval_every and (step % eval_every == 0 or step == steps):
-                _, _, h = glance(step)
-                if held and (best is None or h < best[1]):
-                    best, since = (step, h, [p.detach().cpu().numpy().copy() for p in params]), 0
-                elif held:
-                    since += 1
+            weigh()
             times.append(time.monotonic() - t0)
             _say(job, f"training {step}/{steps} · loss {curve[-1]:.3f}", 0.3 + 0.65 * step / steps,
                  after + (steps - step) * sorted(times[-9:])[len(times[-9:]) // 2] if big else None)
             if (step - 1) % 10 == 0:
                 log(f"step {step - 1}: loss {curve[-1]:.4f}")
-            if patience and since >= patience:
-                why = f"It ended by itself at step {step}: since step {best[0]} the examples it wasn't trained on got worse."
-                break
             if step - kept_step >= 5 or time.monotonic() - kept_at > 60:
                 spent += time.monotonic() - began
                 began = time.monotonic()

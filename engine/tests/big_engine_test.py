@@ -13,6 +13,7 @@ import base64
 import json
 import math
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -39,7 +40,8 @@ from periscope.big import memory  # noqa: E402
 from periscope.big.store import StoreError  # noqa: E402
 from periscope.data import CORPUS, NEUTRAL, PROBES  # noqa: E402
 from periscope.engine import CAT_KEYS, Engine, parse_comp  # noqa: E402
-from periscope.gguf_io import GGUFFile, GGUFSet  # noqa: E402
+from periscope.gguf_io import GGUFFile, GGUFSet, import_gguf  # noqa: E402
+from periscope.packs import variant  # noqa: E402
 from periscope.qwen35 import Intervention, Recorder  # noqa: E402
 from tiny_model import write_tiny_gemma  # noqa: E402
 
@@ -161,7 +163,9 @@ class Env(unittest.TestCase):
         return st
 
     def fails(self, path, body, *words):
-        msg = self.post(path, body, 400)["error"]
+        r = self.http.post(path, json=body, headers={"Origin": "file://"})
+        self.assertEqual((r.status_code, r.headers.get("Access-Control-Allow-Origin")), (400, "*"), r.text[:500])  # the app can read it
+        msg = r.json()["error"]
         for w in words:
             self.assertIn(w, msg)
         return msg
@@ -261,6 +265,20 @@ class Loading(Env):
         while threading.active_count() > threads and time.time() < until:
             time.sleep(0.02)
         self.assertLessEqual(threading.active_count(), threads, threading.enumerate())
+
+    def test_a_model_that_is_being_trained_stays(self):
+        """But a variant build may open the model it is made from: it is itself among the jobs that train."""
+        q, g = Q.write_tiny_qwen4(self.dir / "q.gguf"), G.write_tiny_glm(str(self.dir / "g.gguf"))
+        self.load(g)
+        go = threading.Event()
+        job = self.E.run_job("variant-build", lambda job: go.wait(60))
+        try:
+            self.fails("/load", {"name": "x", "path": str(q)}, "being trained")
+            variant._ensure_loaded(self.E, str(q), lambda s: None)
+            self.assertEqual(self.E.gf.arch(), "qwen4exp")
+        finally:
+            go.set()
+        self.wait(job)
 
     def test_a_job_of_the_old_model_ends(self):
         self.load(Q.write_tiny_qwen4(self.dir / "q2.gguf"))
@@ -363,6 +381,20 @@ class Everything:
         self.assertGreater(self.get("/estimate", op="export")["bytes"], 0)
         self.assertIn("Unknown operation", self.get("/estimate", 400, op="fly")["error"])
         self.get("/estimate", 400, op="trace", tokens=0)
+
+    def test_the_plan_of_a_variant_goes_by_the_measured_speed(self):
+        """Of the model that is open; of any other file, by its shapes."""
+        with mock.patch.dict(os.environ, {"KNOWLEDGE_PACKS": str(self.dir / "packs")}):
+            self.post("/packs", {"name": "Taste"})
+            ask = {"packs": ["taste"]}
+            mine = self.post("/variants/plan", {**ask, "model_path": self.E.gf.path})["local"]
+            other = self.dir / "other"
+            other.mkdir(exist_ok=True)
+            copies = [shutil.copy(p, other) for p in self.E.gf.paths]
+            guess = self.post("/variants/plan", {**ask, "model_path": sorted(copies)[0]})["local"]
+        self.assertEqual((mine["measured"], guess["measured"]), (True, False))
+        self.assertIn("from its measured speed", mine["text"])
+        self.assertIn("an estimate", guess["text"])
 
     def test_an_estimate_holds(self):
         """On a computer of known speed, what the first passes took foretells what labeling and training will take."""
@@ -657,6 +689,11 @@ class Everything:
         x = self.post("/labels/name", {"id": cid})
         self.assertEqual(x["method"], "LLM-named from top examples")
         self.assertIsInstance(x["label"], str)
+        self.assertEqual(self.wait(self.post("/labels/name", {"id": cid, "stream": True}))["result"], x)
+        with self.slowly():
+            job = self.post("/labels/name", {"id": cid, "stream": True})
+            self.post(f"/jobs/{job['id']}/stop")
+            self.assertTrue(self.wait(job)["stopped"])
 
     def test_stopping_the_labels(self):
         self.labels()
@@ -930,7 +967,8 @@ class Everything:
         self.assertGreater(gap(self.short()[-1], short[-1]), 2 * self.llama_close)       # (they do change the answer)
 
     def test_exports_that_can_not_be_done(self):
-        self.fails("/export", {"name": "x"}, "No weight edits")
+        with mock.patch("shutil.disk_usage", lambda p: mock.Mock(free=1000)):      # and not: make room for it first
+            self.fails("/export", {"name": "x"}, "No weight edits")
         self.edit_some()
         self.fails("/export", {"name": "x", "form": "adapter"}, "made by hand", "full copy")
         self.fails("/export", {"name": "x", "form": "pdf"}, "pdf")
@@ -969,12 +1007,141 @@ class Everything:
                     "fits": {key: {"signature": sig, "targets": names, "rank": 2, "alpha": 4.0, "curve": [], "created": 1.0}}})
         return sid
 
+    def test_with_and_without_a_strand(self):
+        """The same as a job, which shows how far it is and can be stopped; what was live before is live again after."""
+        plain, sid = self.logits(), self.strand(3)
+        self.post(f"/strands/{sid}/apply", {"mode": "live", "k": 0.5})
+        try:
+            live = self.logits()
+            self.assertGreater(gap(live, plain), 0.02)
+            ask, seen = {"prompt": PROMPT, "max_new": 6, "k": 1.0}, []
+            both = self.post(f"/strands/{sid}/try", ask)
+            with self.slowly():
+                job = self.wait(self.post(f"/strands/{sid}/try", {**ask, "stream": True}), seen)
+            self.assertEqual(job["result"], both)
+            self.assertTrue(any(0 < j["progress"] < 1 and j["eta"] > 0 for j in seen), seen)
+            with self.slowly():
+                job = self.post(f"/strands/{sid}/try", {**ask, "max_new": 1000, "stream": True})
+                time.sleep(0.1)
+                self.post(f"/jobs/{job['id']}/stop")
+                self.assertTrue(self.wait(job)["stopped"])
+            self.assertLess(gap(self.logits(), live), self.rounding)
+        finally:
+            self.post(f"/strands/{sid}/apply", {"mode": "off"})
+        self.assertLess(gap(self.logits(), plain), self.rounding)
+
+    def test_a_training_that_was_stopped_is_listed_and_goes_on(self):
+        """The Strands screen shows it (also after the app or the computer went down) and starts it again."""
+        said = "\n".join(json.dumps({"format": "periscope.trace/1", "chat": "c", "title": "t", "model": "m", "turn": i,
+                                     "messages": [{"role": "user", "content": q}], "response": a, "verdict": "accepted"})
+                         for i, (q, a) in enumerate([("say it", "yes yes"), ("and again", "yes")]))
+        cap = self.post("/strands/captures/import", {"jsonl": said, "name": "said"})["path"]
+        with self.slowly():
+            job = self.post("/strands/build", {"name": "yes", "captures": [cap], "steps": 12, "rank": 2, "targets": "mixer",
+                                               "layers": "all"})
+            while "training 3/" not in self.get(f"/jobs/{job['id']}")["msg"]:
+                time.sleep(0.01)
+            self.post(f"/jobs/{job['id']}/stop")
+            first = self.wait(job)["result"]["id"]
+        try:
+            left, = self.get("/strands")["unfinished"]
+            self.assertEqual((left["name"], left["kind"], left["steps"], left["here"]), ("yes", "strand", 12, True))
+            done = self.wait(self.post("/strands/resume", {"id": left["id"]}))
+            self.assertIsNone(done["error"])
+            fit, = self.get(f"/strands/{first}")["fits"].values()
+            self.assertEqual((done["result"]["id"], fit["training"]["steps"], fit["training"]["resumed_from"]),
+                             (first, 12, left["step"]))
+            self.assertEqual(self.get("/strands")["unfinished"], [])
+            self.fails("/strands/resume", {"id": left["id"]}, "isn't there any more")
+        finally:
+            self.post(f"/strands/{first}/apply", {"mode": "off"})
+
+    def test_while_the_model_is_trained_or_tested(self):
+        """Nobody changes it by hand, another strand waits its turn, and what waits can be stopped."""
+        from periscope.packs import jobs
+        sid, go, name = self.strand(5), threading.Event(), "blk.1.ffn_down_exps.weight"
+        cap = self.post("/strands/captures/import", {"name": "one", "jsonl": json.dumps({
+            "format": "periscope.trace/1", "chat": "c", "title": "t", "model": "m", "turn": 1, "verdict": "accepted",
+            "messages": [{"role": "user", "content": "say it"}], "response": "yes"})})["path"]
+        build = {"name": "later", "captures": [cap], "steps": 2, "rank": 2, "layers": "all", "hold_out": 0}
+
+        def until(job, msg):
+            t = time.time()
+            while (j := self.get(f"/jobs/{job['id']}"))["msg"] != msg:
+                self.assertLess(time.time() - t, 20, j)
+                time.sleep(0.01)
+        test = jobs.start(self.E, "pack-compile", lambda job: go.wait(60))        # between two questions of a scorecard
+        until(test, "pack-compile started")
+        try:
+            for path, body in (("/edits", {"tensor": name, "op": "zero", "expert": 1}), ("/edits/remove", {"tensor": name}),
+                               (f"/strands/{sid}/apply", {"mode": "live"}), (f"/strands/{sid}/apply", {"mode": "off"})):
+                self.fails(path, body, "being trained")
+            first, second = self.post("/strands/build", build), self.post("/strands/build", build)
+            until(second, "Waiting for another training to finish")
+            self.post(f"/jobs/{second['id']}/stop")
+            self.assertTrue(self.wait(second)["stopped"])
+            self.assertFalse(self.get(f"/jobs/{first['id']}")["done"])
+            with self.E.gpu:
+                trace = self.post("/trace", {"prompt": PROMPT, "max_new": 2, "stream": True})
+                until(trace, "Waiting until the model is free")
+                self.post(f"/jobs/{trace['id']}/stop")
+                self.assertTrue(self.wait(trace)["stopped"])
+        finally:
+            go.set()
+        done = self.wait(first)
+        self.assertIsNone(done["error"])
+        self.assertEqual(self.E.strand_live["id"], done["result"]["id"])
+        self.post(f"/strands/{sid}/apply", {"mode": "off"})
+
+    def test_a_strand_too_big_to_merge(self):
+        """Refused, it leaves nothing behind that would keep the model from opening the next time."""
+        self.edit_some()
+        edits, sid = list(self.E.project["edits"]), self.strand(4)
+        self.post(f"/strands/{sid}/apply", {"mode": "live", "k": 0.5})
+        try:
+            live = self.logits()
+            with mock.patch.object(self.E, "_edits_room", lambda: (int(6e9), int(1e9))):
+                self.fails(f"/strands/{sid}/apply", {"mode": "merge"}, "6.0 GB", "1.0 GB", "adapter")
+            self.assertEqual((self.E.project["edits"], self.E.strand_live["id"], self.E.strand_live["k"]), (edits, sid, 0.5))
+            self.assertLess(gap(self.logits(), live), self.rounding)
+        finally:
+            self.post(f"/strands/{sid}/apply", {"mode": "off"})
+
+    def test_an_adapter_with_more_than_a_strand_can_hold(self):
+        """llama.cpp would apply all of it, so opening it without a part would show another model than the one it makes."""
+        from periscope.big import adapter
+        gf, r = self.E.gf, np.random.default_rng(0)
+        ab = {n: tuple(r.standard_normal(s).astype(np.float32) for s in ((2, i), (o, 2)))
+              for n in ("output.weight", f"blk.{self.m.L - 1}.ffn_gate_inp.weight") for o, i in [adapter.shape_of(gf, n)]}
+        path = adapter.write_gguf(self.dir / "all.lora.gguf", gf.arch(), ab, 2.0, gf=gf)
+        before = len(self.get("/strands")["strands"])
+        self.fails("/strands/import", {"path": path}, "output.weight", "1 other of the 2")
+        self.assertEqual(len(self.get("/strands")["strands"]), before)
+
+    def test_saved_edits_that_can_not_be_made(self):
+        """The model opens without them, says so, and keeps them in a file."""
+        plain = self.logits()
+        self.edit_some()
+        E, edits, d = self.E, list(self.E.project["edits"]), self.E.proj_dir()
+        with mock.patch.object(E, "_edits_room", lambda: (int(6e9), int(1e9) if E.project["edits"] else int(7e9))):
+            self.assertIn("6.0 GB", E.load_project())
+        self.assertLess(gap(self.logits(), plain), self.rounding)
+        self.assertEqual((E.project["edits"], json.loads((d / "edits-left-out.json").read_text())), ([], edits))
+        self.assertIsNone(E.load_project())                          # they fit again: they are made again
+        self.assertEqual(E.project["edits"], edits)
+        E.project["edits"].append({**edits[0], "tensor": "blk.0.gone.weight"})
+        E.save_project()
+        self.assertIn("blk.0.gone.weight", E.load_project())
+        self.assertLess(gap(self.logits(), plain), self.rounding)
+
     def test_export_an_adapter(self):
         """A strand, live or merged, goes out as a LoRA file of llama.cpp's; two merged ones as one file."""
         plain, none, a, b = self.logits(), self.short(), self.strand(1), self.strand(2)
         self.post(f"/strands/{a}/apply", {"mode": "live", "k": 0.7})
         try:
             live, one_short = self.logits(), self.short()
+            size = self.E.export_size("adapter")["bytes"]
+            self.assertEqual(size, 4 * 2 * sum(sum(self.m.W[n].shape) for n in next(iter(self.get(f"/strands/{a}")["fits"].values()))["targets"]))
             job = self.wait(self.post("/export", {"name": "one strand"}))
             self.assertIsNone(job["error"], job)
             one = job["result"]
@@ -986,11 +1153,20 @@ class Everything:
         self.assertLess(gap(self.logits(), plain), self.rounding)
         self.post(f"/strands/{a}/apply", {"mode": "merge", "k": 0.7})
         self.assertLess(gap(self.logits(), live), 1e-3)
+        self.fails(f"/strands/{a}/apply", {"mode": "live"}, "merged", "twice")
+        self.fails(f"/strands/{a}/try", {"prompt": PROMPT}, "merged")
+        self.post(f"/strands/{b}/apply", {"mode": "live", "k": 1.0})          # one merged, the other live: both
+        mixed = self.wait(self.post("/export", {"name": "merged and live"}))["result"]
+        self.fails("/export", {"name": "x", "form": "full"}, "live", "Merge it")
         self.post(f"/strands/{b}/apply", {"mode": "merge", "k": 1.0})
         merged = self.logits()
         self.assertGreater(gap(merged, live), 0.02)
         two = self.wait(self.post("/export", {"name": "two strands"}))["result"]
         self.assertEqual(two["form"], "adapter")
+        both_ways = [{t.name: t.data.copy() for t in import_gguf().GGUFReader(x["path"]).tensors} for x in (two, mixed)]
+        self.assertEqual(both_ways[0].keys(), both_ways[1].keys())
+        for n, x in both_ways[0].items():
+            self.assertTrue(np.array_equal(x, both_ways[1][n]), n)
         full = self.wait(self.post("/export", {"name": "strands in full", "form": "full"}))["result"]
         if LLAMA:
             both = self.short()

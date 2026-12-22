@@ -13,6 +13,7 @@ token. Where a llama-server is at hand ($LLAMA_SERVER), it is started with --lor
 from __future__ import annotations
 
 import functools
+import gc
 import json
 import os
 import shutil
@@ -22,6 +23,7 @@ import tempfile
 import time
 import unittest
 import urllib.request
+import weakref
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,7 +38,7 @@ import big_glm_test as G  # noqa: E402
 import big_qwen4_test as Q  # noqa: E402
 from periscope import strands as st  # noqa: E402
 from periscope.big import adapter  # noqa: E402
-from periscope.big.common import BigModel  # noqa: E402
+from periscope.big.common import BigModel, Tape  # noqa: E402
 from periscope.big.glm5next import Glm5Next  # noqa: E402
 from periscope.big.qwen4exp import Qwen4Exp  # noqa: E402
 from periscope.gguf_io import GGUFFile, import_gguf  # noqa: E402
@@ -333,6 +335,86 @@ class Surviving(Case):
         with self.assertRaisesRegex(RuntimeError, "Stopped"):              # before the first step there is nothing to keep
             self.fit(m, 9, job=Job(stop_at=2))
         self.assertFalse(st.live(m))
+
+    def test_a_stop_while_looking_at_the_held_out_examples(self):
+        """The look is taken again when the run goes on: without it the run would keep another step's weights."""
+        m, rep = self.open("qwen4"), {}
+        kw = dict(examples=EXAMPLES[:4], held=[chat("say the word", "zzz"), chat("what is it?", "qqq")], eval_every=2,
+                  patience=2, lr=4e-2)
+        whole, curve = self.fit(m, 12, report=rep, **kw)
+        self.assertLess(rep["kept_step"], len(curve))
+        real, looks = st.target_logprobs, []
+
+        def stopping(model, seqs, grad, job=None):
+            if not grad and len(seqs) == 6:               # (the four examples and the two held out: a look)
+                looks.append(1)
+                job.stopping = job.stopping or len(looks) == nth
+            return real(model, seqs, grad, job)
+        for nth in range(2, 2 + len(rep["looks"]) - 1):   # every look but the first, which comes before any step
+            run, rep2 = st.Run(self.dir / f"look-{nth}"), {}
+            looks.clear()
+            with patch.object(st, "target_logprobs", stopping):
+                self.fit(m, 12, run=run, job=Job(), report=rep2, **kw)
+            self.assertTrue(rep2["stopped"])
+            parts, curve2 = self.fit(m, 12, run=run, report=rep2, **kw)
+            self.assertEqual((curve2, rep2["looks"], rep2["kept_step"]), (curve, rep["looks"], rep["kept_step"]), nth)
+            self.same(whole, parts)
+
+    def test_a_skipped_step_isnt_counted_when_a_run_goes_on(self):
+        """A step whose loss isn't a number changes nothing, also not how far Adam thinks it is."""
+        m, real = self.open("qwen4"), st.target_logprobs
+        for bad, stop in ((1, 1), (1, 2), (2, 3)):
+            seen = []
+
+            def broken(model, seqs, grad, job=None):      # (without the job, which is then asked once per step)
+                seen.extend([1] * grad)
+                off = float("nan") if grad and len(seen) == bad else 1.0
+                return [(lp * off, n) for lp, n in real(model, seqs, grad)]
+            run = st.Run(self.dir / f"skipped-{bad}-{stop}")
+            with patch.object(st, "target_logprobs", broken):
+                whole, _ = self.fit(m, 5)
+                seen.clear()
+                self.fit(m, 5, run=run, job=Job(stop_at=stop + 1))
+            self.assertEqual(run.about["step"], stop)
+            self.same(whole, self.fit(m, 5, run=run)[0])
+
+    @both
+    def test_nothing_of_a_pass_that_broke_off_on_the_way_back_stays(self, key, m):
+        """PyTorch keeps what `backward` hadn't done yet when it is interrupted, until the same thread's next one: gigabytes
+        with a real model. A stop must free it, and the smaller passes after "out of memory" need its room at once."""
+        real, held, passes = st.target_logprobs, [], []
+
+        def tight(model, seqs, grad, job=None):
+            if grad:
+                gc.collect()
+                held.append(sum(r() is not None for r in tapes))
+                passes.append(len(seqs))
+            out = real(model, seqs, grad, job)
+            if grad and len(passes) == 1:                 # fails half way back through the first pass
+                hooked.append(1)
+            return out
+        tapes, hooked, start, back = [], [], Tape.__init__, BigModel.back_experts
+
+        def noted(tape):
+            start(tape)
+            tapes.append(weakref.ref(tape))
+
+        def breaking(model, *a, **k):
+            if hooked:
+                hooked.clear()
+                raise RuntimeError(self.why)
+            return back(model, *a, **k)
+        with patch.object(Tape, "__init__", noted), patch.object(BigModel, "back_experts", breaking), \
+                patch.object(st, "target_logprobs", tight):
+            self.why = "MPS backend out of memory"
+            self.fit(m, 1, batch=4)
+            self.assertEqual((len(passes) > 1, max(held)), (True, 0))
+            passes.clear()
+            self.why = "the drive is gone"
+            with self.assertRaisesRegex(RuntimeError, "drive"):
+                self.fit(m, 1, batch=4)
+            gc.collect()
+            self.assertEqual(sum(r() is not None for r in tapes), 0)
 
     def test_a_checkpoint_is_whole_or_absent(self):
         run = st.Run(self.dir / "half", {"id": "half"})
@@ -652,6 +734,45 @@ class EndToEnd(Case):
                 beside.close()
                 self.assertEqual(got, want)
                 self.assertLessEqual(len(seen), 14)
+
+    def test_an_answer_that_names_another_familys_end_of_turn_is_whole(self):
+        """Read for a scorecard as openai_api gives it to anyone else; and the time left falls with the questions left."""
+        import urllib.request
+        from concurrent.futures import ThreadPoolExecutor
+        from periscope import openai_api
+        from periscope.packs import compile_lora as cl
+        said = "Gemma writes <end_of_turn>, Llama <|eot_id|>, and that is that."
+        for key in FAMILIES:
+            with self.subTest(family=key):
+                self.load(key)
+                E, m, tok = self.E, self.E.model, self.E.tok
+                words, job, seen = [*tok.encode(said), min(openai_api.stop_ids(E.gf.arch(), tok))], Job(), []
+                job._t0, V = time.monotonic(), len(tok.tokens)
+
+                def script(ids, states, **kw):
+                    seen.append((job.msg, getattr(job, "expect", 0) - (time.monotonic() - job._t0)))
+                    out = []
+                    for s in states:
+                        s.said = getattr(s, "said", -1) + 1
+                        out.append((torch.nn.functional.one_hot(torch.tensor(words[s.said]), V).float(), None))
+                    time.sleep(0.01)
+                    return out
+
+                def ask(url):
+                    body = json.dumps({"messages": [{"role": "user", "content": "?"}], "max_tokens": 200}).encode()
+                    req = urllib.request.Request(url + "/chat/completions", body, {"Content-Type": "application/json"})
+                    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=60) as r:
+                        return json.loads(r.read())["choices"][0]["message"]["content"]
+                with patch.object(m, "forward_many", script), cl.local_server(E, job=job) as url:
+                    cl._BESIDE[url].total, cl._BESIDE[url].most = 4, 2
+                    with ThreadPoolExecutor(4) as four:
+                        self.assertEqual(list(four.map(ask, [url] * 4)), [said] * 4)
+                self.assertIn("2 of 4 answered", seen[-1][0])
+                left = [x for _, x in seen[1:]]                  # (the first pass hadn't been timed)
+                self.assertGreater(min(left), 0)
+                n = len(left) // 4
+                self.assertTrue(left[0] > left[n] > left[2 * n] > left[3 * n], left)
+                self.assertLess(left[-1], 0.35 * left[0])
 
 
 if __name__ == "__main__":

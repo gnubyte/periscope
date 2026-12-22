@@ -1106,19 +1106,24 @@ class Shapes:
 
 
 def qwen4(experts=256, path="/Users/me/model.gguf"):
-    """Qwen4 35B-A3B at Q4 with its 15 GB engram table (the big tensors; the rest is noise)."""
-    D, ts = 2048, [("token_embd.weight", (2048, 248320), "Q4_K"), ("output.weight", (2048, 248320), "Q6_K"),
-                   ("output_norm.weight", (2048,), "F32"), ("per_layer_token_embd.weight", (128, 208_000_000), "Q4_K")]
-    for l in range(40):
-        b = f"blk.{l}."
-        ts += [(b + "ffn_gate_exps.weight", (D, 512, experts), "Q4_K"), (b + "ffn_up_exps.weight", (D, 512, experts), "Q4_K"),
-               (b + "ffn_down_exps.weight", (512, D, experts), "Q4_K"), (b + "ffn_gate_inp.weight", (D, experts), "F32"),
-               (b + "ffn_gate_shexp.weight", (D, 512), "Q6_K"), (b + "ffn_up_shexp.weight", (D, 512), "Q6_K"),
-               (b + "ffn_down_shexp.weight", (512, D), "Q6_K"), (b + "attn_qkv.weight", (D, 9216), "Q6_K"),
-               (b + "attn_output.weight", (4096, D), "Q6_K")]
-        ts += [(b + f"hc_{k}.weight", s, "Q8_0") for k, s in (("attn_up", (320, 8192)), ("attn_down", (8192, 320)),
-                                                              ("ffn_up", (320, 8192)), ("ffn_down", (8192, 320)))]
-    return Shapes("qwen4exp", {"block_count": 40, "expert_count": experts, "expert_used_count": 10}, ts, path)
+    """Qwen4 35B-A3B with the release's shapes (256 experts, 8 of them a token, streams of rank 256, an n-gram table of
+    160,003,584 rows; 512, 10 and 320 are transformers' defaults, not the model's), quantized about as UD-Q4_K_XL is:
+    24.7 GB and its 11.5 GB table. Block 41 is the MTP one, which Periscope leaves out."""
+    D, R, ts = 2048, 256, [("token_embd.weight", (2048, 248320), "Q5_K"), ("output.weight", (2048, 248320), "Q8_0"),
+                           ("output_norm.weight", (2048,), "F32"), ("per_layer_token_embd.weight", (128, 160_003_584), "Q4_0")]
+    for l in range(41):
+        b, up, down = f"blk.{l}.", "Q4_K" if l % 5 < 3 else "Q5_K", "Q5_K" if l % 2 else "Q6_K"
+        ts += [(b + "ffn_gate_exps.weight", (D, 512, experts), up), (b + "ffn_up_exps.weight", (D, 512, experts), up),
+               (b + "ffn_down_exps.weight", (512, D, experts), down), (b + "ffn_gate_inp.weight", (D, experts), "F32"),
+               (b + "ffn_gate_shexp.weight", (D, 512), "Q8_0"), (b + "ffn_up_shexp.weight", (D, 512), "Q8_0"),
+               (b + "ffn_down_shexp.weight", (512, D), "Q8_0")]
+        ts += [(b + k + ".weight", s, "Q8_0") for k, s in (
+            (("attn_q", (D, 4096)), ("attn_k", (D, 512)), ("attn_v", (D, 512)), ("attn_output", (4096, D))) if l % 4 == 3 else
+            (("attn_qkv_gate", (D, 12288)), ("ssm_out", (4096, D))))]
+        ts += [(b + f"hc_{k}.weight", s, "Q8_0") for k, s in (("attn_up", (R, 8192)), ("attn_down", (8192, R)),
+                                                              ("ffn_up", (R, 8192)), ("ffn_down", (8192, R)))]
+    return Shapes("qwen4exp", {"block_count": 41, "nextn_predict_layers": 1, "expert_count": experts, "expert_used_count": 8},
+                  ts, path)
 
 
 def glm(t="Q3_K"):
@@ -1146,8 +1151,11 @@ class Plan(unittest.TestCase):
         self.assertAlmostEqual(s["active"], s["experts"] * 8 / 288, delta=200)
         self.assertGreater(s["unused"], s["experts"] / 43)                                     # the MTP block
         q = memory.sizes(qwen4())
-        self.assertGreater(q["rows"], 14e9)                                                    # the engram table
+        table = 160_003_584 * 72                                                               # 128 four-bit weights a row
+        self.assertAlmostEqual((q["file"] - table) / 1e9, 24.7, delta=0.3)                     # Unsloth's file, 24.72 GB
+        self.assertAlmostEqual((q["rows"] - table) / 1e9, 0.35, delta=0.01)                    # the words' own table
         self.assertLess(q["always"], 3e9)
+        self.assertAlmostEqual(sum(t.n for t in qwen4().tensors.values()) / 1e9, 56, delta=1)  # as published
         self.assertEqual(q["file"], sum(p.n_bytes for p in qwen4().places.values()))
 
     def test_every_mac_opens_both(self):

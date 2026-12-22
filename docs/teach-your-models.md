@@ -354,9 +354,10 @@ python -m periscope.packs variant inspect ~/models/GLM-5.3-Flash-1210-Q8_0.gguf
 
 For the two big ones `inspect` also says what they take here: how much of the file fits in memory, seconds per pass and
 tokens per second, the time and disk space of training and testing, and which way it recommends with the reason in
-numbers. Until the model has been opened on this computer these are estimates from the shapes in the file. **local-lora**
-is recommended unless the middle of that estimate is longer than a day; then retrieval comes first and training stays on
-offer. A split download opens by any of its parts, with all of them in one folder.
+numbers. These are estimates from the shapes in the file: only the app, while it has the model open, works them out from
+the speed it measured, and a build says the time again once it has. **local-lora** is recommended unless the middle of
+that estimate is longer than a day; then retrieval comes first and training stays on offer. A split download opens by
+any of its parts, with all of them in one folder.
 
 Then plan, have it explained, build, and rebuild later:
 
@@ -420,11 +421,12 @@ What the build does, in order:
 1. **Says how long it takes**, measured on this computer once the model is open, and how much disk space the adapter
    needs (under 200 MB). The model file is used as it is and never written to.
 2. **Trains one adapter** (rank 16) on the accepted answers and corrections of all the packs: 40 to 300 steps of 8
-   examples, 3 passes over the model each, with a tenth of the examples held back to see when more training stops
-   helping. A run that was stopped or interrupted goes on from its last saved step when you build again.
+   examples, each there and back through the whole model (about the time of 3 passes). Up to 8 examples are held back to
+   see when more training stops helping, and only of facts that three or more examples teach. A run that was stopped or
+   interrupted goes on from its last saved step when you build again.
 3. **Tests it**: up to `--questions` held-out questions, which it was never trained on, asked of the base and of the
-   trained model, without and with the packs' facts in front of them, and when a pack is about Godot and Godot 4 is
-   installed, up to `--godot-tasks` behaviour tests that a real Godot judges. 0 questions means all of them.
+   trained model, without and with the packs' facts in front of them. If they say KEEP, a pack is about Godot and Godot 4
+   is installed, both also write up to `--godot-tasks` scripts that a real Godot judges. 0 questions means all of them.
 4. **KEEP or DON'T KEEP**, with the reasons. It is kept when closed-book answers got at least 5 points better, answers with
    the facts at hand and answers that must not change didn't get worse, and it didn't pass fewer Godot tasks than the base.
    KEEP writes `my-qwen4.lora.gguf` and a `llama-server.sh`; DON'T KEEP writes no adapter (`--force` does anyway).

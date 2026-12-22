@@ -1,5 +1,5 @@
 // The part of the stand-in engine (stub-engine.js) that has a model open: two big models at their real shapes (Qwen4
-// 35B-A3B: 40 layers of 512 experts; GLM-5.3-Flash: 45 layers of 288 experts, the first 3 dense), and two small ones
+// 35B-A3B: 40 layers of 256 experts; GLM-5.3-Flash: 45 layers of 288 experts, the first 3 dense), and two small ones
 // (Qwen 3.5 and Granite MoE) that must keep looking the way they always did.
 //
 // Shapes are the engine's (engine.py structure/trace/story/lens/..., strand_jobs.py, server.py) plus the names the big
@@ -35,15 +35,15 @@ function b64f16(a) {
 /* ------------------------------------------------------------------ the models */
 // memory.plan() of each file on a 64 GB Mac (its own sentences, with the figures plan() gave for these sizes)
 const PLANS = {
-  qwen4: { budget: 47e9, total_memory: 64 * GIB, usable: 51e9, refused: false, estimate: true, fits: true, read_per_token: 0, read_per_token_max: 0, tokens_per_second: [1.512, 5.819], prompt_seconds: [0, 10],
-    drive: [2.5e9, 7e9], drive_measured: false, sizes: { experts: 18.7e9, active: 0.37e9, always: 1.9e9, rows: 15.2e9, unused: 0, resident: 20e6, streamed: 20.6e9, file: 35.8e9 },
-    text: 'The 21 GB of weights this model works with fit in this Mac’s 64 GB of memory, so after their first use nothing is read again. Its 15 GB of lookup tables stay on the drive. Estimated speed: 1.5 to 5.8 tokens per second.' },
+  qwen4: { budget: 47e9, total_memory: 64 * GIB, usable: 51e9, refused: false, estimate: true, fits: true, read_per_token: 0, read_per_token_max: 0, tokens_per_second: [1.441, 5.53], prompt_seconds: [0, 11.8],
+    drive: [2e9, 6e9], drive_measured: false, sizes: { experts: 21.2e9, active: 0.66e9, always: 2.4e9, rows: 11.9e9, unused: 0.57e9, resident: 8192, streamed: 23.6e9, file: 36.1e9 },
+    text: 'The 24 GB of weights this model works with fit in this Mac’s 64 GB of memory, so after their first use nothing is read again. Its 12 GB of lookup tables stay on the drive. Estimated speed: 1.4 to 5.5 tokens per second.' },
   glm: { budget: 47e9, total_memory: 64 * GIB, usable: 51e9, refused: false, estimate: true, fits: false, read_per_token: 3.1e9, read_per_token_max: 4.2e9, tokens_per_second: [0.168, 0.953], prompt_seconds: [18, 80],
     drive: [2.5e9, 7e9], drive_measured: false, sizes: { experts: 149.8e9, active: 4.2e9, always: 8.9e9, rows: 0.5e9, unused: 0, resident: 30e6, streamed: 158.7e9, file: 159.2e9 },
     text: 'This model works with 159 GB of weights and 48 GB fit in this Mac’s 64 GB of memory, so it reads up to 4.2 GB from the drive for every token. Estimated speed: 0.17 to 0.95 tokens per second, and about 18 to 80 seconds more for the first word after a long prompt.' },
 };
 const FAMILY = {
-  qwen4exp: { name: 'Qwen4', kind: 'moe', plain: 'A big mixture of experts: 512 small specialists in every layer, of which each word uses 10. Periscope reads them from your drive when a word needs them.' },
+  qwen4exp: { name: 'Qwen4', kind: 'moe', plain: 'A big mixture of experts: 256 small specialists in every layer, of which each word uses 8. Periscope reads them from your drive when a word needs them.' },
   'glm5-next': { name: 'GLM-5.3', kind: 'moe', plain: 'A very big mixture of experts: 288 specialists in every layer after the first 3, of which each word uses 8. Most of it stays on your drive while it runs.' },
   qwen35: { name: 'Qwen 3.5', kind: 'hybrid', plain: "Mixes two kinds of layers: fast 'running summary' layers (DeltaNet) and, every 4th layer, full attention that can look back at any earlier word." },
   granitemoe: { name: 'Granite MoE', kind: 'moe', plain: 'A mixture of experts: each layer has a pool of small specialist networks and a router that sends each word to just a few of them. You can see which experts every word used.' },
@@ -54,11 +54,11 @@ function shapesQwen4(l) {
   const add = (n, d, ...s) => out.push({ name: p + n, dtype: d, shape: s });
   if (attn) { add('attn_q.weight', 'Q6_K', D, 8192); add('attn_k.weight', 'Q6_K', D, 512); add('attn_v.weight', 'Q6_K', D, 512); add('attn_output.weight', 'Q6_K', 4096, D); add('indexer.q_proj.weight', 'Q8_0', D, 512); add('indexer.k_proj.weight', 'Q8_0', D, 128); }
   else { add('attn_qkv_gate.weight', 'Q6_K', D, 12288); add('ssm_beta_alpha.weight', 'Q8_0', D, 64); add('ssm_conv1d.weight', 'F32', 4, 8192); add('ssm_out.weight', 'Q6_K', 4096, D); add('ssm_a', 'F32', 32); }
-  for (const w of ['attn', 'ffn']) { add(`hc_${w}_norm.weight`, 'F32', 8192); add(`hc_${w}_down_inject.weight`, 'Q8_0', 8192, 324); add(`hc_${w}_up.weight`, 'Q8_0', 320, 8192); }
+  for (const w of ['attn', 'ffn']) { add(`hc_${w}_norm.weight`, 'F32', 8192); add(`hc_${w}_down_inject.weight`, 'Q8_0', 8192, 260); add(`hc_${w}_up.weight`, 'Q8_0', 256, 8192); }
   if (l === 1) { add('ple_key.weight', 'Q8_0', D, 8192); add('ple_value.weight', 'Q8_0', D, D); add('ple_conv1d.weight', 'F32', 4, 8192); }
-  add('ffn_gate_inp.weight', 'F32', D, 512);
+  add('ffn_gate_inp.weight', 'F32', D, 256);
   add('ffn_gate_shexp.weight', 'Q6_K', D, 512); add('ffn_up_shexp.weight', 'Q6_K', D, 512); add('ffn_down_shexp.weight', 'Q6_K', 512, D);
-  add('ffn_gate_exps.weight', 'Q4_K', D, 512, 512); add('ffn_up_exps.weight', 'Q4_K', D, 512, 512); add('ffn_down_exps.weight', 'Q4_K', 512, D, 512);
+  add('ffn_gate_exps.weight', 'Q4_K', D, 512, 256); add('ffn_up_exps.weight', 'Q4_K', D, 512, 256); add('ffn_down_exps.weight', 'Q4_K', 512, D, 256);
   return out;
 }
 function shapesGlm(l) {
@@ -87,10 +87,10 @@ function shapesGranite(l) {
 }
 
 const MODELS = {
-  qwen4: { name: 'Qwen4-35B-A3B-UD-Q4_K_XL', path: '/m/Qwen4-35B-A3B-UD-Q4_K_XL.gguf', arch: 'qwen4exp', big: true, moe: true, params: 56e9, L: 40, H: 16, E: 512, K: 10,
-    hp: { layers: 40, d_model: 2048, ffn: 512, heads: 16, kv_heads: 2, head_dim: 256, vocab: 248320, rope_dim: 64, rope_base: 1e7, full_attention_interval: 4, streams: 4, stream_rank: 320, ssm_key_heads: 16, ssm_value_heads: 32, ssm_state: 128,
-      experts: 512, experts_per_token: 10, expert_ffn: 512, sparse_attention_budget: 2048, sparse_attention_block: 4, engram_layer: 1, engram_rows: 160000512, engram_ngram: 3, engram_heads: 16, engram_width: 128, context: 1048576 },
-    type: (l) => (l % 4 === 3 ? 'attn' : 'deltanet'), mixer: (l) => (l % 4 === 3 ? [16, 256] : [32, 128]), ffn: () => ({ n: 512, kind: 'expert' }), engram: 1, shapes: shapesQwen4, speed: { tokens_per_second: 2.4, pass_seconds: 0.42 }, device: 'mps' },
+  qwen4: { name: 'Qwen4-35B-A3B-UD-Q4_K_XL', path: '/m/Qwen4-35B-A3B-UD-Q4_K_XL.gguf', arch: 'qwen4exp', big: true, moe: true, params: 56e9, L: 40, H: 16, E: 256, K: 8,
+    hp: { layers: 40, d_model: 2048, ffn: 512, heads: 16, kv_heads: 2, head_dim: 256, vocab: 248320, rope_dim: 64, rope_base: 1e7, full_attention_interval: 4, streams: 4, stream_rank: 256, ssm_key_heads: 16, ssm_value_heads: 32, ssm_state: 128,
+      experts: 256, experts_per_token: 8, expert_ffn: 512, sparse_attention_budget: 2048, sparse_attention_block: 4, engram_layer: 1, engram_rows: 160003584, engram_ngram: 3, engram_heads: 16, engram_width: 128, context: 1048576 },
+    type: (l) => (l % 4 === 3 ? 'attn' : 'deltanet'), mixer: (l) => (l % 4 === 3 ? [16, 256] : [32, 128]), ffn: () => ({ n: 256, kind: 'expert' }), engram: 1, shapes: shapesQwen4, speed: { tokens_per_second: 2.4, pass_seconds: 0.42 }, device: 'mps' },
   glm: { name: 'GLM-5.3-Flash-UD-Q3_K_XL', path: '/m/GLM-5.3-Flash-UD-Q3_K_XL-00001-of-00004.gguf', arch: 'glm5-next', big: true, moe: true, params: 320e9, L: 45, H: 64, E: 288, K: 8,
     hp: { layers: 45, d_model: 4096, ffn: 12288, heads: 64, kv_heads: 64, head_dim: 256, vocab: 154880, rope_dim: 0, streams: 4, kda_head_dim: 128, kv_rank: 512, mla_layers: Array.from({ length: 11 }, (_, i) => 4 * i + 3), indexer_layers: [3, 11, 19, 27, 35, 43],
       attention_budget: 2048, attention_pool: 16, dense_layers: 3, experts: 288, experts_per_token: 8, expert_ffn: 2048, shared_experts: 1, context: 1048576 },
@@ -189,7 +189,7 @@ function story(o, tr, j) {
 /* ------------------------------------------------------------------ making a variant here (packs/variant.py) */
 // variant._memory_plan's figures for these two in a 64 GB Mac, as the engine worked them out from sizes like PLANS'
 const PASS = {
-  qwen4exp: { pass_seconds: [2.104, 7.66], tokens_per_second: [1.515, 5.832], ops: [0.000772, 0.005147], layers: 40, width: 2048, streamed: 20.6e9, fits: true },
+  qwen4exp: { pass_seconds: [1.98, 7.207], tokens_per_second: [1.441, 5.53], ops: [0.000639, 0.004257], layers: 40, width: 2048, streamed: 23.6e9, fits: true },
   'glm5-next': { pass_seconds: [18.37, 146.1], tokens_per_second: [0.147, 0.778], ops: [0.00412, 0.02747], layers: 45, width: 4096, streamed: 158.7e9, fits: false },
 };
 const JUDGE = { questions: 24, godot_tasks: 4 };
@@ -270,7 +270,7 @@ function modelRoutes(st, method, p, u, b, slow) {
   const G = method === 'GET', mo = o.m, comps = () => (o.labels || {}).components || {};
   if (G && p === '/structure') return [200, structure(o)];
   if (p === '/project') { Object.assign(o.project, b); return [200, o.project]; }
-  if (p === '/labels/run') return [200, slow('labels', st.slowMs, () => label(o), ['Reading 30 of 104 sample texts', 'Reading 80 of 104 sample texts', 'Scoring selectivity', 'Computing output effects'])];
+  if (p === '/labels/run') return [200, slow('labels', st.slowMs, () => label(o), ['Reading 20 of 54 sample texts', 'Reading 40 of 54 sample texts', 'Scoring selectivity', 'Computing output effects'])];
   if (p === '/labels/name') { const e = comps()[b.id]; return e ? [200, e] : [400, { error: 'Run labeling first' }]; }
   if (p === '/trace') {
     const id = `t${st.nextId++}`, n = Math.max(1, Math.min(b.max_new || 160, st.answerWords || 9999, ANSWER.length));
@@ -332,15 +332,16 @@ function modelRoutes(st, method, p, u, b, slow) {
     return [200, slow('export', st.slowMs, () => (full ? { form: 'full', path: `${dir}/${b.name}.gguf`, tensors: [...new Set(o.project.edits.map((e) => e.tensor))], bytes: PLANS[o.kind].sizes.file, serve }
       : { form: 'adapter', path: `${dir}/${b.name}/${b.name}.lora.gguf`, folder: `${dir}/${b.name}`, base: mo.path, size: adapterBytes(o), bytes: adapterBytes(o), tensors: 24, command: serve, serve, script: 'llama-server.sh', text: '' }), [full ? 'Writing 12 of 36 GB' : 'Writing the adapter'])];
   }
-  if (G && p === '/strands') return [200, { strands: o.strands, documents: [], captures: [{ path: '/v/captures/chat.jsonl', folder: '/v/captures', title: 'Movement for my platformer', model: mo.name, route: 'local', episodes: 12, verdicts: { accepted: 9, corrected: 2, unrated: 1 }, modified: Date.now() / 1000, pairs: 2 }], status: { live: o.live, merged: [...new Map(o.project.edits.filter((e) => e.op === 'strand').map((e) => [e.strand, { id: e.strand, name: e.name }])).values()] }, settings: { reader: { base_url: 'http://127.0.0.1:11434/v1', model: '', saved: false } } }];
-  if (p === '/strands/build') return [200, slow('strand', st.slowMs, () => {
+  if (G && p === '/strands') return [200, { strands: o.strands, documents: [], captures: [{ path: '/v/captures/chat.jsonl', folder: '/v/captures', title: 'Movement for my platformer', model: mo.name, route: 'local', episodes: 12, verdicts: { accepted: 9, corrected: 2, unrated: 1 }, modified: Date.now() / 1000, pairs: 2 }], status: { live: o.live, merged: [...new Map(o.project.edits.filter((e) => e.op === 'strand').map((e) => [e.strand, { id: e.strand, name: e.name }])).values()] }, unfinished: st.unfinished || [], settings: { reader: { base_url: 'http://127.0.0.1:11434/v1', model: '', saved: false } } }];
+  if (p === '/strands/build' || p === '/strands/resume') return [200, slow('strand', st.slowMs, () => {
+    st.unfinished = (st.unfinished || []).filter((x) => x.id !== b.id);
     const id = `s${st.nextId++}`, n = b.steps || 40, report = { steps: n, planned: n, batch: 8, examples: 10, held_out: 1, kept_step: n, stopped: false, learned: true, text: `${n} steps of 8 examples: loss 2.10 → 0.62. On 1 examples it wasn't trained on: 2.05 → 1.31, so what it learned carries over.` }, targets = ['blk.7.attn_output.weight', 'blk.11.attn_output.weight'];
     const s = { id, name: b.name || 'strand', created: Date.now() / 1000, evidence: { examples: 9, accepted: 9, pairs: 2, docs: 0, qa: 0 }, sources: { captures: b.captures, documents: [] }, config: { steps: b.steps, rank: b.rank }, note: '', models: [mo.name],
       analysis: { model: 'k', saliency: Object.fromEntries(Array.from({ length: mo.L }, (_, l) => [`blk.${l}.attn_output.weight`, Math.max(0.05, Math.sin(l / 5) ** 2)])), targets, components: [{ id: 'L7.H3', score: 0.7, label: null, cat: null }], pairs: 2 },
       fits: { k: { signature: { name: mo.name, arch: mo.arch }, targets, rank: b.rank || 8, alpha: 2 * (b.rank || 8), ...(mo.big ? { training: report } : {}), curve: Array.from({ length: n }, (_, i) => +(0.6 + 1.5 * Math.exp(-i / 18)).toFixed(3)), created: Date.now() / 1000, how: 'trained' } } };
     o.strands.unshift(s); o.live = { id, key: 'k', k: 1 }; return s;
   }, ['analysing where the accepted behaviour lives (gradient probe)', 'training · step 21/60'])];
-  if ((m = /^\/strands\/([^/]+)(?:\/(\w+))?$/.exec(p)) && !['settings', 'captures', 'documents', 'import'].includes(m[1])) {
+  if ((m = /^\/strands\/([^/]+)(?:\/(\w+))?$/.exec(p)) && !['settings', 'captures', 'documents', 'import', 'resume'].includes(m[1])) {
     const s = o.strands.find((x) => x.id === m[1]); if (!s) return [400, { error: 'No such strand' }];
     const status = () => ({ live: o.live, merged: [...new Map(o.project.edits.filter((e) => e.op === 'strand').map((e) => [e.strand, { id: e.strand, name: e.name }])).values()] });
     if (G) return [200, { ...s, applies: { key: 'k', why: 'fitted on this model' }, status: status() }];

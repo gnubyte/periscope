@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
+import torch
 from gguf import GGUFWriter
 
 HERE = Path(__file__).resolve().parent
@@ -141,6 +142,7 @@ def load(E, path):
 class VariantTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        torch.set_num_threads(1)                 # the models are tiny: on a busy computer threads mostly wait for each other
         cls.tmp = Path(tempfile.mkdtemp(prefix="periscope-variant-"))
         cls._env = {k: os.environ.get(k) for k in ("PERISCOPE_DATA", "KNOWLEDGE_PACKS")}
         os.environ["PERISCOPE_DATA"] = str(cls.tmp / "data")      # no settings.json: nothing here names a teacher
@@ -222,12 +224,12 @@ class VariantTest(unittest.TestCase):
         shapes = shapes_of.qwen4()
         table = shapes.tensors["per_layer_token_embd.weight"].n
         self.assertEqual(q["params"], sum(t.n for t in shapes.tensors.values()))
-        experts = sum(t.n for n, t in shapes.tensors.items() if "_exps" in n)
-        self.assertEqual(q["active_params"], q["memory_plan"]["sizes"]["weights_always"] + experts * 10 // 256)
+        experts = sum(t.n for n, t in shapes.tensors.items() if "_exps" in n and not n.startswith("blk.40."))   # not the MTP block's
+        self.assertEqual(q["active_params"], q["memory_plan"]["sizes"]["weights_always"] + experts * 8 // 256)
         self.assertEqual(q["size_label"], "35B-A3B")
-        self.assertIn("27B in its per-layer n-gram table", q["params_note"])
+        self.assertIn("20B in its per-layer n-gram table", q["params_note"])
         self.assertEqual((q["memory_plan"]["table"], q["memory_plan"]["layers"], q["memory_plan"]["width"]), (table, 40, 2048))
-        self.assertIn("Qwen4, 62B parameters, 3.4B active", V._model_words(q))
+        self.assertIn("Qwen4, 56B parameters, 3.2B active", V._model_words(q))
         self.assertEqual(q["quant"], "Q4_K_M")
         self.assertTrue(q["fingerprint"].startswith("qwen4exp:"))
         self.assertIn(f"llama-server -m {self.qwen4}", q["serve_command"])
@@ -274,7 +276,7 @@ class VariantTest(unittest.TestCase):
                     self.assertLess(info["memory_needed"], 8e9)
                     est = V.local_estimate(info, examples=100, probes=60, godot=True, folder=self.tmp)
                     (low, high), mp = est["seconds"], info["memory_plan"]
-                    self.assertTrue(600 < low < high < 8 * 86400, (path, gb, est["seconds"]))
+                    self.assertTrue(300 < low < high < 8 * 86400, (path, gb, est["seconds"]))
                     self.assertTrue(0 < mp["pass_seconds"][0] < mp["pass_seconds"][1] < 400, mp["pass_seconds"])
                     self.assertEqual((est["parts"]["training"]["steps"], est["parts"]["training"]["batch"]), (40, 8))
                     self.assertEqual(est["parts"]["questions"], {**est["parts"]["questions"], "asked": 24, "answers": 96})
@@ -298,7 +300,7 @@ class VariantTest(unittest.TestCase):
                                      {"local-lora", "retrieval", "external-lora"})
             mine = V.recommend(V.inspect_model(self.qwen4, memory=48 * 2 ** 30))
             self.assertEqual(mine["method"], "local-lora")
-            self.assertIn("all 20 GB of weights it works with fit in 48 GB", mine["why"])
+            self.assertIn("all 24 GB of weights it works with fit in 48 GB", mine["why"])
             tight = V.inspect_model(self.glm, memory=16 * 2 ** 30)
             self.assertEqual(V.recommend(tight)["method"], "local-lora")
             tight = V.recommend(tight, V.local_estimate(tight, examples=2000))        # days: 300 steps of it
@@ -1198,6 +1200,30 @@ class VariantTest(unittest.TestCase):
         # A rebuild may also choose the method.
         res = V.rebuild(None, "q-lora", self.qwen4, store=store, method="external-lora")
         self.assertEqual((res["method"], res["lora"]["model"]), ("external-lora", "qwen4"))
+
+    def test_a_variant_of_0_2_0_still_knows_its_base(self):
+        """0.2.0 wrote down another id for the same file when llama-quantize had made it (fingerprint.py, `padded`). After
+        an update that file is no new base: the adapter trained for it stays, and so do the scores."""
+        store = self.store("packs-old-ids")
+        pack = self.taste(store)
+        V.build(None, V.plan(self.qwen4, ["taste"], store, name="q-old", data=self.data, memory=PLENTY, check=False,
+                             method="external-lora"), store=store)
+        rec = V.get_variant(store, "q-old")
+        path = Path(rec["path"]) / "variant.json"
+        raw = json.loads(path.read_text())
+        old = raw["base"]["signature"].pop("padded")["id"]
+        self.assertNotEqual(old, raw["base"]["fingerprint"])
+        raw["base"]["fingerprint"] = raw["base"]["signature"]["fingerprint"] = raw["lora"]["base_fingerprint"] = old
+        path.write_text(json.dumps(raw))
+        (Path(rec["lora"]["path"]) / "adapter").mkdir()
+        res = V.rebuild(None, "q-old", store=store)
+        self.assertFalse([n for n in res["notes"] if "train again" in n], res["notes"])
+        self.assertFalse([h for h in V.get_variant(store, "q-old")["history"] if "rebased" in h["what"]])
+        pack.save_scorecard({"id": "old", "at": "2026-10-01T00:00:00Z", "fingerprint": old,
+                              "conditions": {"closed": {"accuracy": 0.5}}})
+        fresh = V.plan(self.qwen4, ["taste"], store, name="q-old", data=self.data, memory=PLENTY, check=False,
+                       method="retrieval")
+        self.assertEqual(len(V._latest_scores(fresh)), 1)
 
     def test_record_eval_keeps_the_verdict(self):
         from periscope.packs import adapter_eval as ae
