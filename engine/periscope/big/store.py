@@ -421,6 +421,10 @@ class Matrix:
             return self.edited[torch.as_tensor(rows, device=self.edited.device)]
         return self.store.read(self.name) if rows is None else self.store.rows(self.name, rows)
 
+    def soon(self, rows):
+        """`full(rows)`, begun now: calling what this returns gives them, as often as wanted."""
+        return (lambda: self.full(rows)) if self.edited is not None else self.store.rows_soon(self.name, rows)
+
     def mm(self, x: torch.Tensor) -> torch.Tensor:
         """x [..., in] -> [..., out], float32."""
         sh, w = x.shape, self.edited
@@ -949,10 +953,16 @@ class Store:
 
     def rows(self, name: str, rows) -> torch.Tensor:
         """float32 [*rows.shape, width]: only these rows are read (rows counted over all axes but the last)."""
+        return self.rows_soon(name, rows)()
+
+    def rows_soon(self, name: str, rows):
+        """`rows`, begun now: the readers fetch them while something else is computed, and calling what this returns waits
+        for them and gives the tensor (as often as wanted; the raw bytes are held until then). A failed read is raised
+        by that call."""
         idx = rows.detach().cpu().numpy() if isinstance(rows, torch.Tensor) else np.asarray(rows)
         inf, idx = self._info(name), idx.astype(np.int64)
         if idx.size == 0:
-            return torch.zeros(*idx.shape, inf.width, device=self.device)
+            return lambda: torch.zeros(*idx.shape, inf.width, device=self.device)
         if idx.min() < -inf.rows or idx.max() >= inf.rows:
             bad = int(idx.max() if idx.max() >= inf.rows else idx.min())
             raise IndexError(f"{name} has {inf.rows} rows; asked for row {bad}")
@@ -960,14 +970,19 @@ class Store:
         raw = np.empty((len(want), inf.row_bytes), dtype=np.uint8)
         cut = np.flatnonzero(np.diff(want) != 1) + 1                                 # runs of neighbours are one read
         runs = list(zip(np.r_[0, cut].tolist(), np.r_[cut, len(want)].tolist()))
-        self._read_runs(inf, name, want, raw, runs)
-        w = self._expand(self._upload([raw])[0], inf.type)
-        if not np.array_equal(back.reshape(-1), np.arange(len(want))):
-            w = w.index_select(0, torch.from_numpy(back.reshape(-1).astype(np.int32)).to(self.device))
-        return w.view(*idx.shape, inf.width)
+        there = self._read_runs(inf, name, want, raw, runs)
+
+        def get():
+            there()
+            w = self._expand(self._upload([raw])[0], inf.type)
+            if not np.array_equal(back.reshape(-1), np.arange(len(want))):
+                w = w.index_select(0, torch.from_numpy(back.reshape(-1).astype(np.int32)).to(self.device))
+            return w.view(*idx.shape, inf.width)
+        return get
 
     def _read_runs(self, inf, name, want, raw, runs):
-        """Rows go through the system's file cache (they are small and often the same) and are split over the readers."""
+        """Rows go through the system's file cache (they are small and often the same) and are split over the readers.
+        Returns at once; what it returns waits until they are all there."""
         with self._lock:
             if self._files.closed:
                 raise StoreError("This model was closed.")
@@ -988,13 +1003,18 @@ class Store:
                     ld.done.set()
             loads.append(ld)
             self._pool.submit(job)
-        t0 = time.monotonic()
-        for ld in loads:
-            self._wait(ld)
-        with self._lock:
-            self._st["read_seconds"] += time.monotonic() - t0
-            self._st["bytes_read"] += raw.nbytes
-            self._st["rows_read"] += len(want)
+
+        def wait():
+            t0 = time.monotonic()
+            for ld in loads:
+                self._wait(ld)
+            with self._lock:
+                self._st["read_seconds"] += time.monotonic() - t0
+                if loads:
+                    self._st["bytes_read"] += raw.nbytes
+                    self._st["rows_read"] += len(want)
+                loads.clear()
+        return wait
 
     # ---- handles
     def matrix(self, name: str) -> Matrix:

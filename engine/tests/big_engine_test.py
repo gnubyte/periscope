@@ -306,6 +306,11 @@ class Everything:
         r["read"] = torch.cat(rec.read, 1)
         return out, r
 
+    @property
+    def rounding(self):
+        """How far apart two runs of the same weights may be: a GPU rounds differently from the bytes and expanded."""
+        return 1e-6 if self.m.device.type == "cpu" else 2e-5
+
     def logits(self, ivs=None, ids=None):
         ids = ids or self.ids
         return self.m.forward(ids, self.m.new_state(), None, ivs, "all")[0].log_softmax(-1).cpu().numpy()
@@ -469,7 +474,7 @@ class Everything:
             self.assertEqual(job["result"][k], whole[k])
         for k in ("ffn", "mix", "ffn_out"):                       # (on a GPU not to the last bit: what is kept expanded differs)
             a, b = (f16(r[k], (self.m.L, whole["T"], -1)) for r in (job["result"], whole))
-            self.assertLess(gap(a, b), 1e-2 if self.m.device.type != "cpu" else 1e-6)
+            self.assertLess(gap(a, b), 1e-2 if self.m.device.type != "cpu" else self.rounding)
         self.assertEqual(job["partial"]["text"], whole["text"])
         self.assertEqual(len(job["partial"]["seconds"]), len(job["partial"]["pieces"]))
         for a, b in zip(seen, seen[1:]):
@@ -787,7 +792,7 @@ class Everything:
 
         self.load(self.path)                                                      # opened again: the edits are still there
         self.setUpAgain()
-        self.assertLess(gap(self.logits(), got), 1e-6)
+        self.assertLess(gap(self.logits(), got), self.rounding)
         first = self.E.project["edits"][0]["id"]
         self.post("/edits/remove", {"id": first})
         self.assertEqual(sorted(self.E._weight(name).edited), [1, 4, 5])
@@ -978,7 +983,7 @@ class Everything:
             self.assertIn("--lora", one["serve"])
         finally:
             self.post(f"/strands/{a}/apply", {"mode": "off"})
-        self.assertLess(gap(self.logits(), plain), 1e-6)
+        self.assertLess(gap(self.logits(), plain), self.rounding)
         self.post(f"/strands/{a}/apply", {"mode": "merge", "k": 0.7})
         self.assertLess(gap(self.logits(), live), 1e-3)
         self.post(f"/strands/{b}/apply", {"mode": "merge", "k": 1.0})

@@ -44,10 +44,11 @@ class State(Memory):
     gram: torch.Tensor | None = None            # inputs the engram's dilated convolution still reaches back to
     toks: tuple = ()                            # last (n-gram size - 1) token ids: the next chunk's hashes need them
     rows: object = None                         # engram rows of the tokens being run
+    recall: object = None                       # gives them, read ahead (None: they are read when their turn comes)
 
     def done(self):
         super().done()
-        self.rows = None
+        self.rows = self.recall = None
 
 
 def causal_conv(x, w, hist, dil=1):
@@ -351,12 +352,14 @@ class Qwen4Exp(BigModel):
             seq = list(st.toks) + [int(i) for i in ids]
             st.rows = row_ids(self.engram, seq)[len(st.toks):]          # [T, engram heads]
             st.toks = tuple(seq[len(seq) - min(len(seq), self.engram.ngram_size - 1):])
+            st.recall = self.W[f"{ENGRAM}.weight"].soon(torch.from_numpy(st.rows)) if len(ids) <= self.span else None
 
     def add_engram(self, l, x, st):
         """x plus what the engram recalls for each token's n-grams: a value gated per stream by how well the stream
         matches the rows' key, and the same through a causal convolution over the last tokens."""
         T, sh = x.shape[0], (self.hc, self.D)
-        e = self.W[f"{ENGRAM}.weight"].full(torch.from_numpy(st.rows[st.at:st.at + T])).reshape(T, -1)
+        e = (st.recall() if st.recall and T == len(st.rows) else
+             self.W[f"{ENGRAM}.weight"].full(torch.from_numpy(st.rows[st.at:st.at + T]))).reshape(T, -1)
         if f"{ENGRAM}.scale" in self.W:
             e = e * self.W[f"{ENGRAM}.scale"]
         key = rms(self.w(l, "ple_key.weight").mm(e).view(T, *sh), self.vec(l, "ple_norm_key.weight").view(sh), self.eps)

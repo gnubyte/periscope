@@ -27,6 +27,7 @@ import unittest
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -573,6 +574,15 @@ class Handles(Base):
             self.assertEqual(tuple(st.rows("token_embd.weight", []).shape), (0, 64))
             with self.assertRaisesRegex(IndexError, "900"):
                 st.rows("token_embd.weight", [900])
+            before = st.stats()
+            soon = st.rows_soon("token_embd.weight", idx)                                  # begun now, and given twice
+            self.assertTrue(same(soon(), E[idx]) and same(soon(), E[idx]))
+            self.assertEqual(st.stats()["rows_read"] - before["rows_read"], len(np.unique(idx)))
+            self.assertTrue(same(st.matrix("token_embd.weight").soon(idx)(), E[idx]))
+            with patch.object(st._files, "read_each", side_effect=OSError("gone")):
+                soon = st.rows_soon("token_embd.weight", idx)
+                with self.assertRaisesRegex(S.StoreError, "token_embd"):                # only by who asks for them
+                    soon()
             self.assertTrue(st.has("output.weight"))
             self.assertFalse(st.has("nothing"))
 
