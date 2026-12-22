@@ -410,8 +410,9 @@ class Both:
             free, debt = [0.0], [0.0]
 
             def slow(files, fd, offset, out):                                 # done when all that was asked before is
-                with turn:
-                    free[0] = until = max(free[0], time.monotonic()) + disk * len(out) / n
+                with turn:                                                    # (a drive with requests waiting doesn't stop
+                    now = time.monotonic()                                    # because a computer woke its readers late)
+                    free[0] = until = (free[0] if now - free[0] < 0.1 else now) + disk * len(out) / n
                 if until - time.monotonic() > 0.01:                           # (nor a nap for each of 963 rows)
                     time.sleep(max(0.0, until - time.monotonic()))
                 fill(files, fd, offset, out)

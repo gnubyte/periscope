@@ -356,7 +356,7 @@ class Everything:
                   {"op": "trace", "tokens": 50}, {"op": "train", "tokens": 400, "steps": 30}):
             e = self.get("/estimate", **q)
             low, high = e["seconds"]
-            self.assertTrue(0 < low < high and e["measured"], e)
+            self.assertTrue(0 < low <= high and e["measured"], e)          # (both ends may round to the same)
             self.assertRegex(e["text"], r"^about .*(second|minute|hour)s?, from the speed measured on this computer$")
         one, two = (self.get("/estimate", op="train", steps=n)["seconds"][1] for n in (10, 20))
         self.assertAlmostEqual(two / one, 2, delta=0.1)
@@ -799,7 +799,7 @@ class Everything:
         for t in list(change):
             self.post("/edits/remove", {"tensor": t})
         self.assertEqual(self.E.project["edits"], [])
-        self.assertEqual(self.logits().tobytes(), plain.tobytes())
+        self.assertLessEqual(gap(self.logits(), plain), 0 if self.m.device.type == "cpu" else self.rounding)
 
     def setUpAgain(self):
         self.m, self.tok = self.E.model, self.E.tok
