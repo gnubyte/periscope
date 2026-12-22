@@ -40,7 +40,7 @@ import numpy as np
 import torch
 
 from ..gguf_io import import_gguf, total_memory
-from . import memory, quants
+from . import memory, metal, quants
 
 gguf = import_gguf()
 
@@ -466,6 +466,7 @@ class Store:
         self.block = PIECE if self.gpu else 1 << 20    # weights expanded per matmul: what a CPU's cache holds
         self.batch = 1 << 26 if self.gpu else 1 << 20  # weights expanded per batched matmul (float32: 4 bytes each)
         self._expanded = expanded
+        self.metal = self.device.type == "mps" and hasattr(torch.mps, "compile_shader")
         self.reset_stats()
         self.budget = budget
         end = getattr(gf.merged() if hasattr(gf, "merged") else getattr(gf, "reader", None), "endianess", None)
@@ -495,7 +496,7 @@ class Store:
             room = self._budget - self.ahead_max
             hot = self._expanded
             if hot is None:                            # nothing is worth more than not having to read the file again
-                hot = room - 1.02 * self._streamed
+                hot = 0 if self.metal else room - 1.02 * self._streamed           # Metal is as fast from the bytes
             self._hot.resize(min(room, max(0.0, hot)))
             self._raw.resize(room - self._hot.limit)
             self._drop_hints(self.ahead_max)
@@ -669,6 +670,16 @@ class Store:
             self._st["weights_expanded"] += w.numel()
         return w
 
+    def _direct(self, inf, tokens: int) -> bool:
+        """Multiply from the bytes, without expanding them? On a Mac's GPU, for a few tokens (big/metal.py)."""
+        return self.metal and tokens <= metal.FEW and metal.fits(inf.type, inf.width) and metal.ready(inf.type)
+
+    def _from_bytes(self, raw, inf, x, out=None):
+        """x @ W.T from W's bytes."""
+        with self._lock:
+            self._st["weights_expanded"] += raw.shape[0] * inf.width
+        return metal.mul(raw, inf.type, x, out)
+
     def _worth(self, k) -> bool:
         """Keep this piece expanded, if there is room? Matrices yes (they come back with every token), an expert the
         second time it is used."""
@@ -731,6 +742,12 @@ class Store:
         return out
 
     def _mul(self, name, part, x, back: bool = False):
+        inf = self._info(name)
+        if not back and self._direct(inf, x.shape[0]):
+            keys, ys = self._keys(name, part), []
+            for i in range(0, len(keys), 4):
+                ys += [self._from_bytes(raw, inf, x) for raw in self._fetch(keys[i:i + 4])]
+            return ys[0] if len(ys) == 1 else torch.cat(ys, 1)
         return self._times(x, self._blocks(name, part), back)
 
     def _many(self, name, es, x, back: bool = False):
@@ -743,6 +760,13 @@ class Store:
         if len(keys[0]) > 1:                                               # experts of several pieces, one by one
             return torch.stack([self._mul(name, e, x[i], back) for i, e in enumerate(es)])
         keys, ys = [k[0] for k in keys], [None] * len(es)
+        if not back and self._direct(inf, x.shape[1]):
+            out = torch.empty((len(es), x.shape[1], rows), device=x.device)
+            window = max(1, (256 << 20) // max(1, inf.row_bytes * rows))
+            for a in range(0, len(es), window):
+                for i, raw in enumerate(self._fetch(keys[a:a + window]), a):
+                    self._from_bytes(raw, inf, x[i], out[i])
+            return out
         b = max(1, self.batch // (rows * inf.width))
         hot = self._expanded_now(keys)
         window = max(b, (256 << 20) // max(1, inf.row_bytes * rows))       # read together: 256 MB at most

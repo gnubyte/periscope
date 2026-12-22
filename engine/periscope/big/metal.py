@@ -268,15 +268,18 @@ def expand(raw: torch.Tensor, t) -> torch.Tensor:
     return out
 
 
-def mul(raw: torch.Tensor, t, x: torch.Tensor) -> torch.Tensor:
-    """x [tokens, width] @ W.T for W's bytes `raw` [rows, bytes per row]: float32 [tokens, rows]."""
+def mul(raw: torch.Tensor, t, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    """x [tokens, width] @ W.T for W's bytes `raw` [rows, bytes per row]: float32 [tokens, rows], or written to `out`."""
     t = quants.as_type(t)
     rows, size, n = raw.shape[0], raw.shape[1], x.shape[0]
     x, raw = x.float().contiguous(), raw.contiguous()
     lib = _lib(t)
+    if out is None:
+        out = torch.empty((n, rows), dtype=torch.float32, device=x.device)
     if n > FEW:
-        return torch.cat([mul(raw, t, part) for part in x.split(FEW)])
-    out = torch.empty((n, rows), dtype=torch.float32, device=x.device)
+        for a in range(0, n, FEW):
+            mul(raw, t, x[a:a + FEW], out[a:a + FEW])
+        return out
     if n and rows:
         (lib.multiply_one if n == 1 else lib.multiply_few)(
             raw, x, out, (rows, x.shape[1] // 32, n, size), threads=(-(-rows // ROWS) * 32,), group_size=(32,),

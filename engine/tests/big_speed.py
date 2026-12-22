@@ -2,7 +2,7 @@
 their real widths, 4-bit, with made-up weights and only as many experts as fit here. What a token costs doesn't depend on
 how many experts there are, so four layers' time gives the whole model's.
 
-    python tests/big_speed.py [device]          # about two minutes; prints what big/memory.py assumes next to it
+    python tests/big_speed.py [device]          # about two minutes
 """
 import os
 import sys
@@ -19,7 +19,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 
 import big_glm_test as G  # noqa: E402
 import big_qwen4_test as Q  # noqa: E402
-from periscope.big import memory, quants  # noqa: E402
+from periscope.big import metal, quants  # noqa: E402
 from periscope.big.glm5next import Glm5Next  # noqa: E402
 from periscope.big.qwen4exp import Qwen4Exp  # noqa: E402
 from periscope.gguf_io import GGUFSet, total_memory  # noqa: E402
@@ -76,6 +76,20 @@ def timed(fn, at_least=1.5, least=3):
     return float(np.median(took))
 
 
+def where(fn, times, lines=16) -> str:
+    """The Python functions a token spends its time in; waiting for the GPU shows up in whatever asks for a number."""
+    import cProfile
+    import io
+    import pstats
+    sync()
+    prof = cProfile.Profile()
+    prof.runcall(fn)
+    out = io.StringIO()
+    st = pstats.Stats(prof, stream=out)
+    rows = sorted(((tt, nc, f) for f, (_, nc, tt, _, _) in st.stats.items()), reverse=True)[:lines]
+    return "\n".join(f"      {tt / times * 1e3:7.2f} ms {nc / times:7.1f} calls  {Path(f[0]).name}:{f[1]} {f[2][:90]}" for tt, nc, f in rows)
+
+
 def bandwidth():
     a = torch.zeros(1 << 28, device=DEV)                                  # 1 GB, read and written
     b = torch.empty_like(a)
@@ -102,15 +116,16 @@ def main():
         shape = (8192, 4096)
         raw = torch.from_numpy(blocks(np.empty(shape, np.uint8), t)).to(DEV)
         x = torch.randn(1, 4096, device=DEV)
-        rate[t] = shape[0] * shape[1] / timed(lambda: x @ quants.expand(raw, t).T, 0.7)
-        print(f"  {t.name:8s} expanded and multiplied: {rate[t] / 1e9:6.2f}G weights/s", flush=True)
+        direct = DEV == "mps" and metal.ready(t)
+        rate[t] = shape[0] * shape[1] / timed(lambda: metal.mul(raw, t, x) if direct else x @ quants.expand(raw, t).T, 0.7)
+        print(f"  {t.name:8s} {'multiplied from its bytes' if direct else 'expanded and multiplied'}: {rate[t] / 1e9:6.2f}G weights/s", flush=True)
     w = torch.randn(8192, 4096, device=DEV)
     print(f"  float32  multiplied:              {w.numel() / timed(lambda: x @ w.T, 0.7) / 1e9:6.2f}G weights/s")
     with tempfile.TemporaryDirectory() as d:
         for key, (name, groups, vocab) in WHOLE.items():
             m, path = model(key, d)
             ids = [int(i) for i in np.random.default_rng(3).integers(5, 260, 256)]
-            for how, keep in (("nothing kept expanded", 0), ("the weights every token needs kept expanded", None)):
+            for how, keep in (("nothing kept expanded", 0), ("as Periscope runs it", None)):
                 m.store._expanded, m.store.budget = keep, 3e9 if keep == 0 else 4.5e9
                 st = m.new_state()
                 t0 = time.perf_counter()
@@ -129,17 +144,16 @@ def main():
                 each = s["weights_expanded"] / (n[0] - 2)
                 whole = step * groups + vocab / rate[GT.Q4_K]
                 work = (each * groups + vocab) / rate[GT.Q4_K]
-                print(f"{name}, {how}: four layers take {step * 1e3:.0f} ms for a token ({each / 1e9:.3f}G weights expanded), "
+                print(f"{name}, {how}: four layers take {step * 1e3:.0f} ms for a token ({each / 1e9:.3f}G weights), "
                       f"{prompt:.2f} s for {len(ids)} tokens, read from the file or not: {s['bytes_read'] / 1e9:.2f} GB\n"
                       f"  so the whole model, all in memory: {whole:.2f} s per token = {1 / whole:.2f} tokens/s, of which "
-                      f"about {work:.2f} s is expanding and multiplying", flush=True)
+                      f"about {work:.2f} s is the multiplying itself", flush=True)
+                if keep is None:
+                    print(where(lambda: [token() for _ in range(8)], 8), flush=True)
                 if step > 3:
                     break
             m.store.close()
             os.remove(path)
-    if DEV == "mps":
-        print(f"big/memory.py assumes {memory.TRAFFIC} bytes moved per weight, {memory.EFFICIENCY} of the bandwidth reached, "
-              f"{memory.OVERHEAD} s of everything else; here: {rate[GT.Q4_K] * memory.TRAFFIC / bw:.2f} of the bandwidth")
 
 
 if __name__ == "__main__":
