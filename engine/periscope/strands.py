@@ -348,16 +348,41 @@ class LoRAWeight:
         return getattr(self.__dict__["base"], name)
 
 
-def candidate_targets(model) -> list[str]:
-    """The projections a strand may live in: each layer's mixer output and FFN down projection (not experts)."""
-    names = []
-    for l in range(model.L):
-        for suffix in ("attn_output.weight", "ssm_out.weight", "ffn_down.weight"):
-            n = f"blk.{l}.{suffix}"
-            W = model.W.get(n)
-            if W is not None and hasattr(W, "mm") and getattr(W, "shape", None) and len(W.shape) == 2:
-                names.append(n)
-    return names
+# What a mixer writes into the stream (and a plain FFN): where a strand lives unless asked otherwise.
+OUTPUTS = ("attn_output", "ssm_out", "ffn_down")
+# What a mixer reads the stream with. An option ("mixer"): several times the matrices, so slower steps and a bigger
+# adapter, for when the outputs alone don't learn enough. The names are those of every layout of the GGUFs.
+INPUTS = ("attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_qkv_gate", "attn_q_a", "attn_q_b", "attn_kv_a_mqa")
+# Never: routed experts and their router (each expert sees a few tokens of a batch, too little to learn from, and a
+# router that moves sends tokens to experts that never saw them), the n-gram tables, the index of the sparse attention
+# (it picks, so no gradient reaches it) and the residual streams' own mixing.
+OFF_LIMITS = re.compile(r"_exps|gate_inp|indexer|ple_|engram|hc_|per_layer|norm")
+
+
+def attachable(model) -> list[str]:
+    """Every projection a low-rank delta can be put on, here and in llama.cpp's LoRA loader: single matrices of a layer."""
+    return [n for n, W in model.W.items() if n.startswith("blk.") and n.endswith(".weight") and not OFF_LIMITS.search(n)
+            and hasattr(W, "mm") and not isinstance(W, torch.Tensor) and len(getattr(W, "shape", None) or ()) == 2]
+
+
+def candidate_targets(model, what: str | list[str] = "output") -> list[str]:
+    """The projections a strand may live in. `what`: "output", each layer's mixer output (and FFN down projection, where
+    it isn't made of experts); "mixer", the mixer's other matrices too; or a list of names or name parts
+    (["attn_output", "ffn_down_shexp"]), each of which must be one a delta can be put on."""
+    names = {n: None for n in attachable(model)}
+    if isinstance(what, str) and what not in ("output", "mixer"):
+        what = [w.strip() for w in what.split(",") if w.strip()]
+    if not isinstance(what, str):
+        out = [n for n in names if n in what or n.split(".", 2)[2].removesuffix(".weight") in what]
+        for w in what:
+            if not any(n == w or n.split(".", 2)[2].removesuffix(".weight") == w for n in out):
+                raise RuntimeError(f"A strand can't live in {w}: this model has no single matrix of that name to train.")
+        return sorted(out, key=lambda n: (int(n.split(".")[1]), n))
+    # The few layers of a big model whose FFN is one plain matrix are at its bottom: training them would make every step
+    # go back through the whole model.
+    parts = [p for p in OUTPUTS if p != "ffn_down" or not (getattr(model, "big", False) and getattr(model, "n_exp", 0))]
+    parts += INPUTS if what == "mixer" else ()
+    return [n for l in range(model.L) for p in parts if (n := f"blk.{l}.{p}.weight") in names]
 
 
 def attach(model, names: list[str], r: int, alpha: float, deltas: dict | None = None) -> dict[str, LoRAWeight]:
@@ -386,34 +411,67 @@ def live(model) -> dict[str, LoRAWeight]:
     return {n: W for n, W in model.W.items() if isinstance(W, LoRAWeight)}
 
 
-def train_forward(model, ids: list[int]) -> torch.Tensor:
-    """Logits for every position, with gradients (the model's `forward` is wrapped in no_grad for inference)."""
-    fwd = type(model).forward
-    fwd = getattr(fwd, "__wrapped__", fwd)
-    with torch.enable_grad():
-        logits, _ = fwd(model, ids, model.new_state(), None, None, logits_for="all")
-    return logits
+def _check(job):
+    """Raise if the user stopped the job (engine.Job.check)."""
+    f = getattr(job, "check", None)
+    if f is not None:
+        f()
+
+
+def _through(model, texts: list[list[int]], see, recs=None, job=None) -> None:
+    """Send texts through a big model side by side, without gradients: `see(i, l, x)` gets text i's streams after layer l.
+    A stop takes effect within a layer."""
+    def hook(i):
+        def f(l, x):
+            _check(job)
+            see(i, l, x)
+        return {"streams": f}
+    model.forward_many(texts, None, recs, None, "none", [hook(i) for i in range(len(texts))])
+
+
+def target_logprobs(model, seqs: list[tuple[list[int], int]], grad: bool, job=None) -> list[tuple[torch.Tensor, int]]:
+    """For each (ids, start): the sum of the log-probabilities of ids[start:], and how many tokens that is.
+
+    A big model takes them all in one pass there and one back: its weights come from the drive and are expanded as they are
+    used, and that serves every text. A stop takes effect within a layer, on the way back too."""
+    if not getattr(model, "big", False):
+        fwd = getattr(type(model).forward, "__wrapped__", type(model).forward)
+        out = []
+        for ids, start in seqs:
+            with torch.enable_grad() if grad else torch.no_grad():
+                logits, _ = fwd(model, ids, model.new_state(), None, None, logits_for="all")
+                lp = logits[start - 1:-1].float().log_softmax(-1)
+                tgt = torch.tensor(ids[start:], device=lp.device)
+                out.append((lp.gather(1, tgt[:, None])[:, 0].sum(), len(ids) - start))
+        return out
+
+    def look(l, x):
+        _check(job)
+        if x.requires_grad:
+            x.register_hook(lambda g: _check(job))
+    hooks = [{"streams": look}] + [None] * (len(seqs) - 1) if seqs and hasattr(job, "check") else None
+    with torch.enable_grad() if grad else torch.no_grad():
+        # (the method as it is: wrapped in no_grad it is for inference)
+        lps = type(model).logprobs_many.__wrapped__(model, [ids for ids, _ in seqs], [s for _, s in seqs], hooks=hooks)
+        return [(lp.sum(), len(lp)) for lp in lps]
 
 
 def target_logprob(model, ids: list[int], start: int, grad: bool) -> tuple[torch.Tensor, int]:
     """Sum of log-probabilities of tokens ids[start:], and how many there are."""
-    if grad:
-        logits = train_forward(model, ids)
-    else:
-        with torch.no_grad():
-            logits, _ = model.forward(ids, model.new_state(), None, None, logits_for="all")
-    lp = logits[start - 1:-1].float().log_softmax(-1)
-    tgt = torch.tensor(ids[start:], device=lp.device)
-    return lp.gather(1, tgt[:, None])[:, 0].sum(), len(ids) - start
+    return target_logprobs(model, [(ids, start)], grad)[0]
 
 
 # ====================================================================================== analysis (hooks)
 
 
-def saliency(model, tok, arch, examples: list[dict], max_len: int = 384, n: int = 6, log=print) -> dict[str, float]:
+def saliency(model, tok, arch, examples: list[dict], max_len: int = 384, n: int = 6, log=print,
+             what: str | list[str] = "output", job=None) -> dict[str, float]:
     """Gradient probe: with a zero delta on every candidate projection, how strongly the loss on the accepted answers
-    pulls on each one (‖∂L/∂B‖, normalised by the projection's size). The strand goes where the pull is."""
-    names = candidate_targets(model)
+    pulls on each one (‖∂L/∂B‖, normalised by the projection's size). The strand goes where the pull is.
+
+    A big model takes the examples in one pass, so there it is the pull of all of them together, which is the pull a
+    delta that has to serve them all will feel. The others add up the pulls of one example at a time."""
+    names = candidate_targets(model, what)
     probes = attach(model, names, r=4, alpha=4.0)
     params = []
     for lw in probes.values():
@@ -422,6 +480,15 @@ def saliency(model, tok, arch, examples: list[dict], max_len: int = 384, n: int 
     score = {n_: 0.0 for n_ in names}
     used = 0
     try:
+        if getattr(model, "big", False):
+            seqs = [enc for ex in examples[:n] if (enc := encode_example(tok, arch, ex, max_len))]
+            log(f"analysing {len(seqs)} examples in one pass")
+            for part in _parts(seqs, _tokens, tokens_at_once(model)):
+                sum(-lp / max(cnt, 1) for lp, cnt in target_logprobs(model, part, True, job)).backward()
+            for name, lw in probes.items():
+                if lw.B.grad is not None:
+                    score[name] = float(lw.B.grad.norm()) / math.sqrt(lw.B.shape[0])
+            used, examples = len(seqs), []
         for ex in examples[:n]:
             enc = encode_example(tok, arch, ex, max_len)
             if not enc:
@@ -443,6 +510,17 @@ def saliency(model, tok, arch, examples: list[dict], max_len: int = 384, n: int 
 
 
 def pick_targets(sal: dict[str, float], model, layers: str | int = "auto") -> list[str]:
+    """The projections to train: the ones the probe ranks highest. `layers`: how many ("auto": two thirds of the model's
+    layers), or "all". Where several matrices of a mixer are candidates, whole layers are ranked and all of theirs taken."""
+    if layers == "all":
+        return sorted(sal, key=lambda n: (int(n.split(".")[1]), n))
+    if any(n.split(".")[2] in INPUTS for n in sal):
+        by: dict[int, list[str]] = {}
+        for n in sal:
+            by.setdefault(int(n.split(".")[1]), []).append(n)
+        k = int(layers) if str(layers).isdigit() else round(len(by) * 2 / 3)
+        best = sorted(by, key=lambda l: -sum(sal[n] for n in by[l]))[: max(1, k)]
+        return [n for l in sorted(best) for n in sorted(by[l])]
     ranked = sorted(sal, key=lambda k: -sal[k])
     if isinstance(layers, int) or (isinstance(layers, str) and layers.isdigit()):
         k = max(1, int(layers))
@@ -452,11 +530,13 @@ def pick_targets(sal: dict[str, float], model, layers: str | int = "auto") -> li
 
 
 @torch.no_grad()
-def contrast(model, tok, arch, examples: list[dict], max_len: int = 384, n: int = 8) -> dict:
+def contrast(model, tok, arch, examples: list[dict], max_len: int = 384, n: int = 8, job=None) -> dict:
     """Recorder pass over the accepted answers (and, for pairs, the rejected ones): the components most active on
     accepted answer tokens compared with the context, and the accepted-minus-rejected residual direction per layer."""
     from .qwen35 import Recorder
     L = model.L
+    if getattr(model, "big", False):
+        return _contrast_together(model, tok, arch, examples[:n], max_len, job)
     comp_score = None
     resid_c, resid_r, n_pairs, n_used = None, None, 0, 0
     for ex in examples[:n]:
@@ -467,11 +547,7 @@ def contrast(model, tok, arch, examples: list[dict], max_len: int = 384, n: int 
         rec = Recorder(L, keep_resid=True)
         model.forward(ids, model.new_state(), rec, None, logits_for="none")
         R = rec.cat()
-        mix, ffn = R["mix"].float(), R["ffn"].float()           # [L, T, H] / [L, T, G]
-        tgt = slice(start, len(ids))
-        ctx = slice(0, start)
-        s = torch.cat([mix[:, tgt].mean(1) / (mix[:, ctx].mean(1) + 1e-6),
-                       ffn[:, tgt].mean(1) / (ffn[:, ctx].mean(1) + 1e-6)], 1)   # [L, H+G]
+        s = _lift(R, start)                                      # [L, H+G]
         comp_score = s if comp_score is None else comp_score + s
         n_used += 1
         if ex.get("pair"):
@@ -486,6 +562,53 @@ def contrast(model, tok, arch, examples: list[dict], max_len: int = 384, n: int 
                 resid_c = vecs[0] if resid_c is None else resid_c + vecs[0]
                 resid_r = vecs[1] if resid_r is None else resid_r + vecs[1]
                 n_pairs += 1
+    return _contrast_result(model, comp_score, n_used, resid_c, resid_r, n_pairs)
+
+
+def _lift(R: dict, start: int) -> torch.Tensor:
+    """[L, components]: how much more active each one is on the answer than on what came before it."""
+    mix, ffn = R["mix"].float(), R["ffn"].float()
+    return torch.cat([a[:, start:].mean(1) / (a[:, :start].mean(1) + 1e-6) for a in (mix, ffn)], 1)
+
+
+def _contrast_together(model, tok, arch, examples, max_len, job) -> dict:
+    """`contrast` for a big model: all the texts in one pass, and of the residual stream only the mean over each answer
+    kept, layer by layer."""
+    from .qwen35 import Recorder
+    seqs, rec_at, pairs = [], [], []                  # texts, those whose components are recorded, (accepted, rejected)
+
+    def add(enc):
+        if enc not in seqs:
+            seqs.append(enc)
+        return seqs.index(enc)
+    for ex in examples:
+        enc = encode_example(tok, arch, ex, max_len)
+        if enc:
+            rec_at.append(add(enc))
+        c, r = (encode_chosen_for_pair(tok, arch, ex, max_len), encode_example(tok, arch, ex, max_len, pair=True)) \
+            if enc and ex.get("pair") else (None, None)
+        if c and r:
+            pairs.append((add(c), add(r)))
+    means = {i: [None] * model.L for p in pairs for i in p}
+    lift = None
+    for part in _parts(list(enumerate(seqs)), lambda q: _tokens(q[1]), tokens_at_once(model, grad=False)):
+        recs = [Recorder(model.L) if i in rec_at else None for i, _ in part]
+
+        def see(j, l, x):
+            i, (_, start) = part[j]
+            if l >= 0 and i in means:
+                means[i][l] = model.mean(x)[start:].float().mean(0).cpu()
+        _through(model, [ids for _, (ids, _) in part], see, recs, job)
+        for (i, (_, start)), rec in zip(part, recs):
+            if rec is not None:
+                s = _lift(rec.cat(), start) * rec_at.count(i)
+                lift = s if lift is None else lift + s
+    rc, rr = (sum(torch.stack(means[p[k]]) for p in pairs) for k in (0, 1)) if pairs else (None, None)
+    return _contrast_result(model, lift, len(rec_at), rc, rr, len(pairs))
+
+
+def _contrast_result(model, comp_score, n_used, resid_c, resid_r, n_pairs) -> dict:
+    L = model.L
     out = {"components": [], "steer": None, "pairs": n_pairs}
     if comp_score is not None:
         comp_score = comp_score / n_used
@@ -502,16 +625,177 @@ def contrast(model, tok, arch, examples: list[dict], max_len: int = 384, n: int 
     return out
 
 
+# ====================================================================================== training: how much, how many
+
+LOOK = 8                    # examples whose loss is taken before and after (of the training set, and held out)
+BATCH = 8                   # examples per step of a big model, memory permitting
+
+
+def defaults(model, n: int) -> dict:
+    """How a strand is trained when nobody says otherwise, on `n` examples.
+
+    Small families: what Periscope has always done, one example per step.
+
+    Big ones: a step is a pass over the whole file, there and back, and costs about the same for one example as for
+    eight; so eight per step, and few steps. Rank 16 on the mixers' outputs, twice the small families': each matrix has to
+    carry more, because the experts, where most weights are, stay frozen. (An expert sees a few tokens of a batch, llama.cpp
+    wants a separate delta for each, and attention-only LoRA is what is usually done on mixtures of experts.) alpha is
+    2 x rank and the learning rate 3e-4 as before, inside the 1e-4 to 5e-4 people use for LoRA with Adam, but warmed up over
+    the first steps, because Adam's first steps are its wildest, and let down to a tenth along a cosine, because with so few
+    steps the last ones shouldn't still be jumping about. Three rounds over the examples, 40 to 300 steps. None of these
+    was tuned on the real models: the held-out loss and the score afterwards decide whether they were right."""
+    if not getattr(model, "big", False):
+        return {"rank": 8, "alpha": 16.0, "lr": 3e-4, "beta": 0.1, "steps": 60, "batch": 1, "warmup": 0, "final_lr": 1.0,
+                "hold_out": 0.0, "eval_every": 0, "patience": 0, "targets": "output", "layers": "auto"}
+    return {"rank": 16, "alpha": 32.0, "lr": 3e-4, "beta": 0.1, "steps": None, "rounds": 3, "batch": None, "warmup": None,
+            "final_lr": 0.1, "hold_out": 0.1, "eval_every": None, "patience": 3, "targets": "output", "layers": "auto"}
+
+
+def settings(model, sizes: list[int], cfg: dict | None = None) -> dict:
+    """`defaults` with what `cfg` asks for and the rest worked out. `sizes`: the tokens of each example (`example_size`)."""
+    n = max(1, len(sizes))
+    d = defaults(model, n)
+    out = {**d, **{k: v for k, v in (cfg or {}).items() if v is not None}}
+    if "alpha" not in (cfg or {}) and "rank" in (cfg or {}) and getattr(model, "big", False):
+        out["alpha"] = 2.0 * int(out["rank"])
+    if out["batch"] is None:
+        room, sizes = tokens_at_once(model), sorted(sizes, reverse=True)
+        out["batch"] = next((b for b in range(min(BATCH, n), 1, -1) if sum(sizes[:b]) <= room), 1)
+    out["batch"] = max(1, min(int(out["batch"]), n))
+    if out["steps"] is None:
+        out["steps"] = max(40, min(300, math.ceil(out["rounds"] * n / out["batch"])))
+    if out["warmup"] is None:
+        out["warmup"] = max(2, round(out["steps"] * 0.05))
+    if out["eval_every"] is None:
+        out["eval_every"] = max(5, out["steps"] // 8)
+    return out
+
+
+def _tokens(seq) -> int:
+    return len(seq[0])
+
+
+def example_size(item: dict) -> int:
+    """The tokens a step has to read for an encoded example, its pair included."""
+    return sum(map(_tokens, _texts([item])[0]))
+
+
+def tokens_at_once(model, grad: bool = True) -> float:
+    """How many tokens a big model may take in one pass on this computer (big/common.py): with gradients, what goes into
+    every layer is kept for the way back."""
+    return model.batch_tokens(model.L if grad else 0) if getattr(model, "big", False) else math.inf
+
+
+def _parts(items: list, size, room: float) -> list[list]:
+    """The items in groups that fit in `room` together (at least one each)."""
+    out, used = [], 0.0
+    for it in items:
+        n = size(it)
+        if not out or used + n > room:
+            out.append([])
+            used = 0.0
+        out[-1].append(it)
+        used += n
+    return out
+
+
+def hold_out(examples: list[dict], share: float, seed: int = 0) -> tuple[list[dict], list[dict]]:
+    """(examples to train on, examples to check on): about `share` of them, at most LOOK. Only one of three or more that
+    teach the same thing (the same fact or page) is ever set aside, so nothing goes untaught."""
+    by: dict[str, list[int]] = {}
+    for i, ex in enumerate(examples):
+        if ex.get("source") and not ex.get("pair"):
+            by.setdefault(str(ex["source"]), []).append(i)
+    rng = np.random.default_rng(seed)
+    spare = [g[int(rng.integers(len(g)))] for g in by.values() if len(g) >= 3]
+    n = min(LOOK, round(share * len(examples)), len(spare))
+    held = set(rng.permutation(spare)[:n].tolist()) if n >= 2 else set()
+    return [ex for i, ex in enumerate(examples) if i not in held], [examples[i] for i in sorted(held)]
+
+
+# ====================================================================================== training: a run on disk
+
+
+def _read_json(path: Path, default=None):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+class Run:
+    """A training run on disk: the delta, the optimizer and the counters, written every few steps, so that a crash, a
+    drive pulled out or a stop costs a few steps and not the evening. The same evidence and settings on the same model
+    find their run again (`Runs.open`) and go on from there, to the same numbers an undisturbed run gives."""
+
+    def __init__(self, folder: Path, about: dict | None = None):
+        self.dir = Path(folder)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.about = {"created": time.time(), **_read_json(self.dir / "about.json", {}), **(about or {})}
+        self.write("about.json", self.about)
+
+    def write(self, name: str, data) -> None:
+        """All of it or nothing: a file under its name is always complete."""
+        raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+        part = self.dir / (name + ".partial")
+        with open(part, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, self.dir / name)
+
+    def once(self, name: str, work):
+        """What `work()` gave the first time this run asked (anything JSON can hold)."""
+        got = _read_json(self.dir / name)
+        if got is None:
+            got = work()
+            self.write(name, got)
+        return got
+
+    def save(self, meta: dict, arrays: dict[str, np.ndarray]) -> None:
+        buf = io.BytesIO()
+        np.savez(buf, __meta__=np.frombuffer(json.dumps(meta).encode(), np.uint8), **arrays)
+        self.write("state.npz", buf.getvalue())
+        self.about.update(step=meta["step"], steps=meta["steps"], updated=time.time())
+        self.write("about.json", self.about)
+
+    def load(self) -> tuple[dict, dict] | None:
+        try:
+            with np.load(self.dir / "state.npz") as z:
+                arrays = {k: z[k] for k in z.files}
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+            return None
+        return json.loads(arrays.pop("__meta__").tobytes()), arrays
+
+    def remove(self) -> None:
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class Runs:
+    """The runs that haven't been finished (`<data>/training`)."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+
+    def open(self, key: dict, about: dict, fresh: bool = False) -> Run:
+        """The run of exactly this `key` (model, evidence, settings), new or found again."""
+        rid = hashlib.sha256(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()[:12]
+        if fresh:
+            shutil.rmtree(self.root / rid, ignore_errors=True)
+        for old in self.list()[8:]:                       # each is as big as four adapters
+            shutil.rmtree(self.root / old["id"], ignore_errors=True)
+        return Run(self.root / rid, {"id": rid, **about})
+
+    def list(self) -> list[dict]:
+        out = [a for f in self.root.glob("*/about.json") if (a := _read_json(f)) and a.get("step")]
+        return sorted(out, key=lambda a: -a.get("updated", 0))
+
+
 # ====================================================================================== training
 
 
-def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8, alpha: float = 16.0, steps: int = 60,
-          lr: float = 3e-4, beta: float = 0.1, max_len: int = 384, init: dict | None = None, job=None, log=print,
-          seed: int = 0) -> tuple[dict[str, LoRAWeight], list[float]]:
-    """Fit a low-rank delta on `targets`: next-token loss on accepted answers and documents, plus DPO on pairs
-    (the reference is the same model with the delta off). Returns the live LoRA weights and the loss curve."""
-    torch.manual_seed(seed)
-    encoded = []
+def encode_all(tok, arch: str, examples: list[dict], max_len: int) -> list[dict]:
+    out = []
     for ex in examples:
         enc = encode_example(tok, arch, ex, max_len)
         if not enc:
@@ -522,48 +806,289 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
             rj = encode_example(tok, arch, ex, max_len, pair=True)
             if c and rj:
                 item["pair"] = (c, rj)
-        encoded.append(item)
+        out.append(item)
+    return out
+
+
+def _texts(items: list[dict], share: bool = True) -> tuple[list[tuple], list[list[int]]]:
+    """The texts a step has to read for these examples, and for each example which are its own: [accepted] or [accepted,
+    accepted as asked in the pair, rejected]. A text needed twice (a pack's pairs ask the same question) is read once."""
+    seqs, where = [], []
+    for it in items:
+        mine = []
+        for q in [(it["ids"], it["start"]), *it.get("pair", ())]:
+            q = (q[0], q[1])
+            if not (share and q in seqs):
+                seqs.append(q)
+            mine.append(seqs.index(q) if share else len(seqs) - 1)
+        where.append(mine)
+    return seqs, where
+
+
+def _order(n: int, seed: int, at: int) -> int:
+    """Which example comes `at`-th: every round goes through all of them in another order."""
+    turn = at // n
+    return int(np.random.default_rng(seed if not turn else seed + turn * n - 1).permutation(n)[at % n])
+
+
+def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8, alpha: float = 16.0, steps: int = 60,
+          lr: float = 3e-4, beta: float = 0.1, max_len: int = 384, init: dict | None = None, job=None, log=print,
+          seed: int = 0, batch: int = 1, warmup: int = 0, final_lr: float = 1.0, held: list[dict] = (), eval_every: int = 0,
+          patience: int = 0, run: Run | None = None, report: dict | None = None,
+          pace: float | None = None, after: float = 0.0) -> tuple[dict[str, LoRAWeight], list[float]]:
+    """Fit a low-rank delta on `targets`: next-token loss on accepted answers and documents, plus DPO on pairs
+    (the reference is the same model with the delta off). Returns the live LoRA weights and the loss curve.
+
+    A step takes `batch` examples; on a big model they share one pass there and back (several, if they don't fit in memory
+    together). The learning rate rises over `warmup` steps and falls to `final_lr` of itself along a cosine.
+
+    `held`: examples that are only looked at. Every `eval_every` steps their loss is taken; the delta that did best on them
+    is the one returned, and after `patience` looks without a new best, training ends by itself: from there on it is
+    learning its examples by heart. `run` keeps everything on disk (see Run) and picks up where it was. If the job is
+    stopped, what there is so far is returned like a finished run. `report` is filled with what happened: loss before and
+    after, on the examples and on the held-out ones, and in words. For the time left: `pace`, seconds a step should take,
+    until one has been timed, and `after`, seconds the job goes on for when the training is over."""
+    torch.manual_seed(seed)
+    big = getattr(model, "big", False)
+    encoded = encode_all(tok, arch, examples, max_len)
     if not encoded:
         raise RuntimeError("Nothing to learn from: no accepted answers or document text in the evidence.")
+    n, batch = len(encoded), max(1, min(batch, len(encoded)))
     lws = attach(model, targets, r, alpha, init)
     params = [p for lw in lws.values() for p in lw.trainable(True)]
-    # Reference log-probabilities for the pairs (delta off).
-    for lw in lws.values():
-        lw.on = False
-    for it in encoded:
-        if "pair" in it:
-            (ci, cs), (ri, rs) = it["pair"]
-            it["ref"] = (float(target_logprob(model, ci, cs, grad=False)[0]), float(target_logprob(model, ri, rs, grad=False)[0]))
-    for lw in lws.values():
-        lw.on = True
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
-    curve = []
-    order = np.random.default_rng(seed).permutation(len(encoded)).tolist()
-    for step in range(steps):
-        it = encoded[order[step % len(order)]]
-        if step % len(order) == len(order) - 1:
-            order = np.random.default_rng(seed + step).permutation(len(encoded)).tolist()
+    room = [tokens_at_once(model) if big else 0]          # a small model's examples go back one by one
+    cost = {id(it): example_size(it) for it in encoded}
+
+    def loss_of(items, share):
+        seqs, where = _texts(items, big)
+        lps = target_logprobs(model, seqs, True, job)
+        total = None
+        for it, mine in zip(items, where):
+            lp, cnt = lps[mine[0]]
+            loss = -(lp / max(cnt, 1)) * it["w"]
+            if "pair" in it:
+                pc, pr = lps[mine[1]][0], lps[mine[2]][0]
+                rc, rr = it["ref"]
+                loss = loss - F.logsigmoid(torch.tensor(beta, device=pc.device) * ((pc - rc) - (pr - rr)))
+            total = loss if total is None else total + loss
+        return total / share if share > 1 else total
+
+    def pass_back(items) -> float:
+        """The gradients of a step's mean loss, in as few passes as memory allows; that loss."""
+        got = 0.0
+        todo = _parts(items, lambda it: cost[id(it)], room[0])
+        while todo:
+            part = todo.pop(0)
+            before = [None if p.grad is None else p.grad.clone() for p in params] if big else None
+            try:
+                loss = loss_of(part, len(items))
+                loss.backward()
+                got += float(loss.detach())
+                continue
+            except RuntimeError as e:
+                if "out of memory" not in str(e).lower() or len(part) == 1:
+                    raise
+            # The estimate of the memory it takes didn't hold: this part again in halves, and smaller passes from now on.
+            loss, room[0], half = None, sum(cost[id(it)] for it in part) // 2, (len(part) + 1) // 2
+            for p, g in zip(params, before):
+                p.grad = g
+            if model.device.type == "mps":
+                torch.mps.empty_cache()
+            log("not enough memory for that many examples at once: taking half")
+            todo[:0] = [part[:half], part[half:]]
+        return got
+
+    def look(seqs) -> list[float]:
+        """Loss per text, without gradients."""
+        out = []
+        for part in _parts(seqs, _tokens, max(room[0], 1)):
+            out += [-float(lp) / max(c, 1) for lp, c in target_logprobs(model, part, False, job)]
+        return out
+
+    rng = np.random.default_rng(seed + 1)
+    spot = [encoded[i] for i in sorted(rng.permutation(n)[:LOOK].tolist())] if eval_every else []
+    spot = [(it["ids"], it["start"]) for it in spot]
+    held = [(it["ids"], it["start"]) for it in encode_all(tok, arch, held or [], max_len)] if eval_every else []
+
+    def glance(step):
+        got = look(spot + held)
+        a, b = got[:len(spot)], got[len(spot):]
+        looks.append([step, round(sum(a) / len(a), 4), round(sum(b) / len(b), 4) if b else None])
+        return looks[-1]
+
+    curve, looks, best, step, spent, since = [], [], None, 0, 0.0, 0
+    saved = run.load() if run is not None else None
+    pairs = [it for it in encoded if "pair" in it]
+    if saved is not None and saved[0].get("targets") == list(targets) and saved[0].get("rank") == r:
+        meta, arrays = saved
+        with torch.no_grad():
+            for i, p in enumerate(params):
+                p.copy_(torch.from_numpy(arrays[f"p{i}"]))
+        if meta["step"]:
+            sd = opt.state_dict()
+            sd["state"] = {i: {"step": torch.tensor(float(meta["step"])), "exp_avg": torch.from_numpy(arrays[f"m{i}"]),
+                               "exp_avg_sq": torch.from_numpy(arrays[f"v{i}"])} for i in range(len(params))}
+            opt.load_state_dict(sd)
+        curve, looks, step, spent, since, batch = (meta[k] for k in ("curve", "looks", "step", "spent", "since", "batch"))
+        if meta["best"] is not None:
+            best = (meta["best"][0], meta["best"][1], [arrays[f"b{i}"] for i in range(len(params))])
+        for it, ref in zip(pairs, meta["refs"]):
+            it["ref"] = tuple(ref)
+        log(f"going on from step {step} of {steps}")
+    else:
+        saved = None
+        # Reference log-probabilities for the pairs (delta off).
+        for lw in lws.values():
+            lw.on = False
+        try:
+            seqs, where = _texts([{"ids": c[0], "start": c[1], "pair": (r,)} for c, r in (it["pair"] for it in pairs)], big)
+            got = []
+            for part in _parts(seqs, _tokens, max(room[0], 1)):
+                got += [float(lp) for lp, _ in target_logprobs(model, part, False, job)]
+        except Exception:
+            detach(model, targets)
+            raise
+        for it, mine in zip(pairs, where):
+            it["ref"] = tuple(got[i] for i in mine)
+        for lw in lws.values():
+            lw.on = True
+
+    def keep():
+        if run is None:
+            return
+        cpu = {f"p{i}": p.detach().cpu().numpy() for i, p in enumerate(params)}
+        for i, p in enumerate(params):
+            if p in opt.state:
+                cpu[f"m{i}"], cpu[f"v{i}"] = (opt.state[p][k].cpu().numpy() for k in ("exp_avg", "exp_avg_sq"))
+        if best is not None:
+            cpu |= {f"b{i}": a for i, a in enumerate(best[2])}
+        run.save({"step": step, "steps": steps, "curve": curve, "looks": looks, "spent": spent, "since": since,
+                  "batch": batch, "best": best and [best[0], best[1]], "refs": [it["ref"] for it in pairs],
+                  "targets": list(targets), "rank": r}, cpu)
+
+    began, first, stopped, why, bad = time.monotonic(), step, False, "", 0
+    times: list[float] = []
+    kept_at, kept_step = time.monotonic(), step
+    try:
+        if eval_every and not looks:
+            _say(job, "looking at the examples before training", 0.3, pace and after + pace * (steps - step))
+            glance(0)
+        while step < steps:
+            _check(job)
+            t0 = time.monotonic()
+            items = [encoded[_order(n, seed, step * batch + j)] for j in range(batch)]
+            for g in opt.param_groups:
+                g["lr"] = lr * _slope(step, steps, warmup, final_lr)
+            opt.zero_grad()
+            loss = pass_back(items)
+            norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
+            if math.isfinite(loss) and math.isfinite(float(norm)):
+                opt.step()
+                bad = 0
+            else:                                              # a step into nowhere would spoil the delta for good
+                bad += 1
+                if bad == 3:
+                    raise RuntimeError(f"The training went wrong at step {step + 1}: the loss is no longer a number. "
+                                       "A lower learning rate usually helps.")
+            curve.append(round(loss, 4))
+            step += 1
+            if eval_every and (step % eval_every == 0 or step == steps):
+                _, _, h = glance(step)
+                if held and (best is None or h < best[1]):
+                    best, since = (step, h, [p.detach().cpu().numpy().copy() for p in params]), 0
+                elif held:
+                    since += 1
+            times.append(time.monotonic() - t0)
+            _say(job, f"training {step}/{steps} · loss {curve[-1]:.3f}", 0.3 + 0.65 * step / steps,
+                 after + (steps - step) * sorted(times[-9:])[len(times[-9:]) // 2] if big else None)
+            if (step - 1) % 10 == 0:
+                log(f"step {step - 1}: loss {curve[-1]:.4f}")
+            if patience and since >= patience:
+                why = f"It ended by itself at step {step}: since step {best[0]} the examples it wasn't trained on got worse."
+                break
+            if step - kept_step >= 5 or time.monotonic() - kept_at > 60:
+                spent += time.monotonic() - began
+                began = time.monotonic()
+                keep()
+                kept_at, kept_step = time.monotonic(), step
+    except Exception:
+        if not getattr(job, "stopping", False) or not step:
+            detach(model, targets)                             # (the last checkpoint is on disk)
+            raise
+        stopped = True
         opt.zero_grad()
-        lp, cnt = target_logprob(model, it["ids"], it["start"], grad=True)
-        loss = -(lp / max(cnt, 1)) * it["w"]
-        if "pair" in it:
-            (ci, cs), (ri, rs) = it["pair"]
-            pc, _ = target_logprob(model, ci, cs, grad=True)
-            pr, _ = target_logprob(model, ri, rs, grad=True)
-            rc, rr = it["ref"]
-            loss = loss - F.logsigmoid(torch.tensor(beta, device=pc.device) * ((pc - rc) - (pr - rr)))
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        opt.step()
-        curve.append(round(float(loss.detach()), 4))
-        if job is not None:
-            job.progress = 0.3 + 0.65 * (step + 1) / steps
-            job.msg = f"training {step + 1}/{steps} · loss {curve[-1]:.3f}"
-        if step % 10 == 0:
-            log(f"step {step}: loss {curve[-1]:.4f}")
+    spent += time.monotonic() - began
+    if run is not None and not (saved and step == first):
+        keep()
+    last = step
+    if best is not None and best[0] != step:                   # the delta that did best on what it wasn't trained on
+        with torch.no_grad():
+            for p, a in zip(params, best[2]):
+                p.copy_(torch.from_numpy(a))
+        last = best[0]
     for lw in lws.values():
         lw.trainable(False)
+    if report is not None:
+        report.update(_report(curve, looks, last, step, steps, batch, n, len(held), stopped, why, spent, first))
+        if job is not None and big:
+            job.msg = report["text"]
     return lws, curve
+
+
+def _slope(step: int, steps: int, warmup: int, final: float) -> float:
+    if step < warmup:
+        return (step + 1) / (warmup + 1)
+    if final == 1.0:
+        return 1.0
+    at = (step - warmup) / max(1, steps - 1 - warmup)
+    return final + (1 - final) * 0.5 * (1 + math.cos(math.pi * min(1.0, at)))
+
+
+def _say(job, msg: str, progress: float, left: float | None = None) -> None:
+    """Tell the job how far it is. With `left` seconds known, its progress is the share of the time that is behind it, so
+    that the time left the app works out from it is that."""
+    if job is None:
+        return
+    job.msg, t0 = msg, getattr(job, "_t0", None)
+    if left is not None and t0 is not None:
+        gone = max(1e-3, time.monotonic() - t0)
+        job.expect, progress = gone + left, gone / (gone + left)
+    job.progress = min(0.99, progress)
+
+
+def _report(curve, looks, last, step, steps, batch, n, held, stopped, why, spent, first) -> dict:
+    """What came out of a run, in numbers and in words, and whether it learned anything at all."""
+    out = {"steps": step, "planned": steps, "batch": batch, "examples": n, "held_out": held, "kept_step": last,
+           "stopped": stopped, "resumed_from": first or None, "seconds": round(spent, 1), "looks": looks,
+           "seconds_per_step": round(spent / step, 2) if step else None}
+    k = max(1, min(-(-n // batch), len(curve) // 3))                     # a round of examples at either end
+    before, after = sum(curve[:k]) / k, sum(curve[-k:]) / k
+    done = [x for x in looks if x[0] <= last]
+    if len(done) > 1:
+        before, after = looks[0][1], done[-1][1]
+        if held:
+            out["held_loss"] = {"before": looks[0][2], "after": done[-1][2]}
+    out["loss"] = {"before": round(before, 4), "after": round(after, 4)}
+    # Losses are in nats per token: a hundredth of one, or of what there was to lose, is noise.
+    out["learned"] = bool(before - after > max(0.01, 0.01 * before)) if step else False
+    text = [f"{step} steps of {batch} example{'s' if batch > 1 else ''}: loss {before:.2f} → {after:.2f}."]
+    if stopped:
+        text[0] = f"Stopped after {step} of {steps} steps: loss {before:.2f} → {after:.2f}."
+    if why:
+        text.append(why)
+    if not out["learned"]:
+        text.append("It learned nothing: the loss hardly moved. More steps or a higher learning rate may help; as it is, "
+                    "this strand isn't worth keeping.")
+    h = out.get("held_loss")
+    if h:
+        text.append(f"On {held} examples it wasn't trained on: {h['before']:.2f} → {h['after']:.2f}"
+                    + (", so what it learned carries over." if h["after"] < h["before"] - 0.01 else
+                       ", so it may only have learned its examples by heart. The score will tell."))
+    if last != step and not why:
+        text.append(f"The strand is the one of step {last}, which did best on those.")
+    out["text"] = " ".join(text)
+    return out
 
 
 # ====================================================================================== the strand on disk
@@ -581,7 +1106,7 @@ def model_signature(model, gf, name: str, cache_dir: str | None = None, edits: l
     signature records how many were active and a digest of them (`edits`, `edits_digest`, see edits_digest()), so
     compatibility() only calls a fit verified when the same edits were active then and now. Without `edits` those
     keys are left out, which compatibility() reads as "not recorded"."""
-    shapes = {n: list(W.shape) for n, W in model.W.items() if n in candidate_targets(model)}
+    shapes = {n: list(model.W[n].shape) for n in attachable(model)}
     sig = {"name": name, "arch": gf.arch(), "layers": model.L, "d_model": model.D, "shapes": shapes}
     path = getattr(gf, "path", None)
     try:

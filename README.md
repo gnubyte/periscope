@@ -2,13 +2,15 @@
 
 A desktop app (macOS and Windows) for opening up a local LLM. You can map its structure, label what its parts do, trace a chat through it, freeze parts like debug symbols, measure its skills, edit weights, and move a skill's components into another model.
 
-It reads GGUF weights straight from disk and runs them in a hookable PyTorch reimplementation, so every head, neuron cluster and expert can be watched and changed. Three model families run today, each checked against Ollama's own output:
+It reads GGUF weights straight from disk and runs them in a hookable PyTorch reimplementation, so every head, neuron cluster and expert can be watched and changed. Five model families run today. The first three are held in memory whole and checked against Ollama's own output; the two big ones run piece by piece from their file, so they don't have to fit in memory ([how, and how fast](#qwen4-and-glm-53-flash-on-a-macbook-pro)):
 
 | Family | Example | Kind | What you can see |
 |---|---|---|---|
 | Qwen 3.5 | `qwen3.5:4b` | hybrid: DeltaNet "running summary" layers + full attention every 4th layer | heads, 24 neuron clusters per layer |
 | Gemma 3 | `gemma3:1b` | dense: sliding-window layers + a global layer every 6th | heads, 24 neuron clusters per layer |
 | Granite MoE | `granite3.1-moe:1b` | mixture of experts: 32 experts per layer, the router picks 8 per word | heads, every expert, which experts each word was routed to |
+| Qwen4 | `Qwen4-35B-A3B` GGUF | mixture of experts, with DeltaNet summary layers and full attention every 4th | heads, every expert, routing |
+| GLM-5.3 | `GLM-5.3-Flash` GGUF | mixture of experts (320B weights, 288 experts per layer), with summary layers and attention every 4th | heads, every expert, routing |
 
 ### Where models come from
 
@@ -19,8 +21,8 @@ The picker lists:
 
 Files converted by llama.cpp (what you get from Hugging Face) and by Ollama both work, and any size in a supported family runs. For example, a Hugging Face `Qwen3.5-2B-Q4_K_M.gguf` works alongside Ollama's `qwen3.5:4b`. Models that can't run here are still listed, with the reason in plain words:
 - an unsupported family
-- too big for this machine's memory
-- split into several files
+- too big for this machine's memory (never Qwen4 or GLM-5.3-Flash, which are read as they run)
+- a part of a split download is missing (split files themselves open: pick any part)
 - a Hugging Face download that is only in `.safetensors` format
 
 Greedy output matches Ollama token for token on the test prompts. On Granite, where a near-tie can flip, Periscope's full-precision log-probabilities equal the ones Ollama reports (0.6259 vs 0.3739 at the divergence point); the int8 weights it runs with can flip such near-ties.
@@ -44,9 +46,152 @@ mockup/   the approved GUI mockup (simulated data)
 | **Transplant** | Modules (lists of components) can be applied in three ways: a weight patch into a same-shape model, amplify ×k into a copy of this model, or a runtime steering vector. Builds are registered with Ollama. |
 | **Weights** | A browser for every tensor (expert tensors are shown one band per expert), with original/edited/diff views and a histogram. Select a region or a functional neuron cluster, then zero, scale, prune, add noise or mean-fill. Edits apply live and are saved with the project. Export writes a new GGUF (edited tensors as F16, everything else copied byte for byte) and runs `ollama create`. The original model is never modified. |
 | **Strands** | Weights learned from what a person actually accepted. Pick conversations [Vision](https://github.com/gnubyte/vision) recorded (each answer, and the point the person accepted or corrected it) and PDFs (each page read by a vision model, which also writes questions from it). Periscope replays the evidence with its hooks on: a gradient probe finds the projections the accepted behaviour pulls on, the recorder finds the heads and neuron clusters the accepted answers use, and corrected→accepted pairs give a steering direction. It then trains a low-rank delta (LoRA) on just those projections — next-token loss on accepted answers and document text, DPO on the pairs — with the base weights frozen. A strand runs live (on/off, any strength), merges into the weights as an edit (Export then writes the GGUF and Ollama model), applies as-is to a model of the same shape, and re-fits from its own evidence on any other model. Strands export and import as `.strand` files. |
-| **Workshop** | Make your own variant of a model file: pick the file, tick knowledge packs (the official Godot 4.8 docs and manual, Godot's demo projects, books you own, game-feel notes, Godot-checked answers), read the plan with each command, build it (trained and merged where Periscope can open the model, a retrieval recipe where it can't), and rebuild it on a newer model file later. A real Godot 4.8 binary checks code (typed if you like, plus a static lint) and runs 21 behaviour tests; the Godot benchmark measures any model closed-book, with the rules and with your packs. For Qwen4 and GLM-5.3-Flash it writes a private LoRA recipe, rents GPUs with your consent, and judges the adapter (KEEP or DON'T KEEP). |
+| **Workshop** | Make your own variant of a model file: pick the file, tick knowledge packs (the official Godot 4.8 docs and manual, Godot's demo projects, books you own, game-feel notes, Godot-checked answers), read the plan with each command, build it (trained, tested and kept only if it helped: a new model file for the small families, an adapter for Qwen4 and GLM-5.3-Flash; a retrieval recipe for anything else), and rebuild it on a newer model file later. A real Godot 4.8 binary checks code (typed if you like, plus a static lint) and runs 21 behaviour tests; the Godot benchmark measures any model closed-book, with the rules and with your packs. Everything trains on this computer, with the time it takes said first; for Qwen4 and GLM-5.3-Flash it can also write a LoRA recipe for a DGX Spark or rented GPUs and judge the adapter that comes back (KEEP or DON'T KEEP). |
 
 Project state (symbols, freezes, breakpoints, edits, modules, labels, skill results) is saved per model under the app's data folder.
+
+## Qwen4 and GLM-5.3-Flash on a MacBook Pro
+
+Both open from the GGUF you download, as it is: any quantization, one file or many, larger than your Mac's memory or
+not. Periscope runs them **piece by piece**. It reads a layer's weights from the file, expands them on the GPU, uses them
+and lets them go; what fits in memory stays there for the next word, and the experts a word isn't sent to are never read.
+Every screen works on them (chat, trace, freeze, map, edit weights, train, export), and so does making your own private
+version. No other computer is needed, and nothing leaves yours.
+
+### Which file
+
+| Model | Download | On your drive |
+|---|---|---|
+| Qwen4 35B-A3B | a 4-bit GGUF such as `UD-Q4_K_XL` or `Q4_K_M` (from `unsloth/Qwen4-35B-A3B-GGUF` or `ggml-org/Qwen4-35B-A3B-GGUF`) | about 22 GB, plus the 15 GB n-gram table the model looks words up in, which is never loaded whole |
+| GLM-5.3-Flash | a 2-bit GGUF such as `UD-IQ2_XXS` | about 85 GB; a 4-bit one is about 180 GB, opens too, and reads twice as much for each word |
+
+- Keep all parts of a split file (`-00001-of-0000N.gguf`) in one folder and open any of them. Nothing has to be merged; if
+  a part is missing, Periscope names it.
+- Put the file on the Mac's own drive. When it doesn't fit in memory, the drive sets the speed, and an external one is
+  several times slower.
+- Qwen4's n-gram table must be in the GGUF (or its parts). A GGUF made without it, with the table in a file of its own,
+  isn't read yet, and neither are `.safetensors` downloads.
+- The names above are what publishers called these files when this was written; Hugging Face couldn't be reached to check
+  the sizes.
+
+### How fast, and what it takes
+
+**These are estimates, not measurements**: Periscope works them out from the shapes in the file, each Mac's stated memory
+bandwidth and a drive that reads 3 to 6 GB a second. No MacBook Pro has run either model yet. When a model is open, the
+app measures its real speed and uses that instead.
+
+<!-- speeds: engine/tests/docs_test.py --write -->
+| Qwen4 35B-A3B at 4 bits: memory | of its 20 GB, in memory | tokens a second | one pass | training an adapter | and testing it |
+|---|---|---|---|---|---|
+| 16 GB | about 8 GB | 0.34 to 1.6 | 5 to 32 seconds | 16 minutes to 1.5 hours | 39 minutes to 9.1 hours |
+| 24 GB | about 14 GB | 0.34 to 1.6 | 5 to 32 seconds | 16 minutes to 1.5 hours | 39 minutes to 9.1 hours |
+| 32 GB | nearly all | 0.46 to 2.7 | 3 to 24 seconds | 8.8 to 75 minutes | 21 minutes to 7.1 hours |
+| 48 GB | all of it | 0.92 to 4.4 | 3 to 14 seconds | 8.8 to 50 minutes | 21 minutes to 4.3 hours |
+| 64 to 128 GB | all of it | 1.3 to 5.1 | 2 to 7 seconds | 7 to 32 minutes | 16 minutes to 2.3 hours |
+
+| GLM-5.3-Flash at 2 bits: memory | of its 84 GB, in memory | tokens a second | one pass | training an adapter | and testing it |
+|---|---|---|---|---|---|
+| 16 GB | about 8 GB | 0.08 to 0.37 | 49 seconds to 4 minutes | 2.2 to 11 hours | 4.7 hours to 2.1 days |
+| 24 GB | about 14 GB | 0.08 to 0.37 | 49 seconds to 4 minutes | 2.2 to 11 hours | 4.7 hours to 2.1 days |
+| 32 GB | about 20 GB | 0.12 to 0.71 | 25 seconds to 2.9 minutes | 71 minutes to 8.3 hours | 2.4 hours to 1.5 days |
+| 48 GB | about 36 GB | 0.12 to 0.71 | 25 seconds to 2.9 minutes | 71 minutes to 8.3 hours | 2.4 hours to 1.5 days |
+| 64 GB | about 48 GB | 0.20 to 0.95 | 18 seconds to 1.8 minutes | 55 minutes to 5.6 hours | 1.8 to 24 hours |
+| 96 GB | about 74 GB | 0.20 to 0.95 | 18 seconds to 1.8 minutes | 55 minutes to 5.6 hours | 1.8 to 24 hours |
+| 128 GB | all of it | 0.30 to 1.1 | 18 seconds to 1.1 minutes | 55 minutes to 3.8 hours | 1.8 to 15 hours |
+<!-- end of speeds -->
+
+A token is about three quarters of a word. *One pass* is a trip through all of the model's weights, the unit everything
+below is counted in. *Training an adapter* is for a small pack (100 examples); the last column adds the test that decides
+whether it is kept: 24 held-out questions, asked four ways, and 4 Godot tasks, before and after. A big pack takes up to 6
+times as much training. The ranges are wide because an Air's or base chip's bandwidth and a Max's differ by a factor of
+four, and because nobody knows yet how often the next word needs an expert that isn't in memory.
+
+| What you do | What it costs |
+|---|---|
+| Open the file | seconds to read its index, then two short passes to measure the speed |
+| Ask or trace | a pass for the question (less for a short one), then the tokens a second above |
+| Map the model (labels) | about 1.3 passes: all the sample texts go through together |
+| Skills | 1 pass, or 2 with parts frozen; the layer-by-layer sweep takes one per layer, 41 or 46 |
+| Freeze, steer, edit weights | nothing by itself: the next word is simply computed with it |
+| Train a strand or an adapter | 3 passes a step, for 40 to 300 steps of 8 examples, plus about 30 |
+| Test it | about one pass for every word of the longest answer, less when the model doesn't need all its experts |
+| Export | an adapter: seconds. The whole model as a new file: the time and the space of copying it, asked first |
+
+Anything that takes longer than about 20 seconds says how long first, shows the time left while it runs, and can be
+stopped. A training run that was stopped or interrupted goes on where it was.
+
+### Your private version, step by step
+
+Everything below is also the **Workshop** screen (key 9). Use the names of your own files.
+
+```bash
+cd engine && source .venv/bin/activate
+
+# 1. What the file is, whether your Mac can train it, how long that takes, and what is recommended
+python -m periscope.packs variant inspect ~/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+
+# 2. What it should know: Godot 4.8 (with test questions), game feel, and the books you own
+python -m periscope.packs godot install
+python -m periscope.packs seed-godot-docs --classes CharacterBody3D,CharacterBody2D,Camera3D,Input,Tween
+python -m periscope.packs seed-game-feel --confirm
+python -m periscope.packs create "My Godot books"
+python -m periscope.packs import-book my-godot-books ~/Books/godot-4-recipes.epub
+python -m periscope.packs facts my-godot-books --status proposed      # read them, then `confirm` the right ones
+
+# 3. How it should answer: the answers you mark right in Vision land in "My Knowledge" by themselves.
+#    Questions it is tested on and never trained on:
+python -m periscope.packs build-tests my-godot-books
+
+# 4. The plan: every step with its command, time and disk space. Nothing is changed.
+python -m periscope.packs variant plan ~/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    --packs godot-4-8-official-docs,my-godot-books --name my-qwen4
+
+# 5. Train, test, and keep it only if it helped
+python -m periscope.packs variant build my-qwen4 --model ~/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    --packs godot-4-8-official-docs,my-godot-books
+python -m periscope.packs variant show my-qwen4
+```
+
+The build trains one small **adapter** (a LoRA, under 200 MB) on all the packs together, next to the untouched model file.
+Then the base and the trained model answer the same held-out questions, without and with the facts in front of them, and
+write Godot scripts that a real Godot 4 judges. It ends with **KEEP** or **DON'T KEEP** and the reasons. On KEEP, start it
+with the `llama-server.sh` the build wrote (or paste the command it printed) and point Vision at it:
+
+```bash
+llama-server -m ~/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    --lora ~/.periscope/projects/Qwen4-35B-A3B-UD-Q4_K_XL/exports/my-qwen4/my-qwen4.lora.gguf --jinja --port 8080
+```
+
+The adapter is trained and tested with the model's thinking switched off, so KEEP says nothing about thinking on. Add
+`--reasoning off` to serve it the way it was tested.
+
+Your packs stay what you keep: `variant rebuild my-qwen4 --model NEW.gguf` makes the same version from the next release.
+Leave *Use my knowledge packs in chats* on in Vision as well. An adapter is good at style and habits; exact facts are
+safest in front of the model.
+
+**Which way is recommended when.** Training here, unless the middle of the estimate is longer than a day. For Qwen4 that
+is always: 1 to 6 hours in the middle, from 16 to 128 GB. For GLM-5.3-Flash it depends on the pack: 5 to 17 hours for a small
+one, on any of these Macs; with a few thousand examples 15 to 24 hours from 64 GB up, and more than a day below that, so
+there retrieval alone comes first (your packs in every chat, no training, no time at all). A DGX Spark or rented GPUs
+are the choice when your Mac is needed meanwhile or you want a 16-bit LoRA: [docs/private-lora.md](docs/private-lora.md).
+Neither is needed.
+
+### What is tested, and what isn't
+
+- **The arithmetic**: tiny random models of both architectures, in every layout llama.cpp's converter writes, give the same
+  logits as Hugging Face transformers and llama.cpp (within 0.0002), whole, in pieces and word by word; all 23
+  quantization types expand to the same numbers as ggml; LoRA gradients match transformers' own. Two Qwen4 layers at
+  their real size match llama.cpp too.
+- **The size**: files with GLM-5.3-Flash's real shapes and no content (182 GB that take no space) open in a second and
+  stay within the memory they were given.
+- **An Apple GPU**: CI runs both tiny models on a GitHub Mac's GPU, where logits and gradients agree with the CPU's.
+- **The whole path**: inspect, plan, train, test, KEEP or DON'T KEEP, adapter and rebuild on tiny models of both, split
+  files included (`engine/tests/variant_test.py`). One of them, a tiny Qwen4 in two files, was
+  taught one word this way: its single test question went from wrong to right. llama-server gave the word too with the
+  adapter and not without it, but only with thinking off; with thinking on it answered nonsense.
+- **Not tested**: the real Qwen4 and GLM-5.3-Flash files, a MacBook Pro, and so every speed on this page, whether the
+  training settings suit models of this size, and how good an adapter gets. If the first `inspect`, open or answer
+  looks wrong, that is worth an issue.
 
 ## Knowledge packs: teaching your private models
 
@@ -66,15 +211,16 @@ the chat's model proposing what to keep. Periscope turns packs into tested, perm
 4. **Compile.** On a model Periscope can open, the pack becomes a strand trained on the parts the accepted answers
    depend on; it's scored again (closed-book, retrieval, compiled, compiled + retrieval) through Periscope's own
    OpenAI-style endpoint (`/v1/chat/completions`, `<model>` vs `<model>@compiled`), and a verdict says whether it
-   helped without breaking what must not change. Models Periscope can't open (Qwen4, GLM-5.3-Flash) get a private
-   LoRA trained outside it instead, judged by the same kind of verdict ([docs/private-lora.md](docs/private-lora.md)).
+   helped without breaking what must not change. Qwen4 and GLM-5.3-Flash compile the same way, in minutes to hours
+   instead of minutes ([above](#qwen4-and-glm-53-flash-on-a-macbook-pro)).
 5. **Promote.** The strand is merged into the weights and exported as a new GGUF registered with Ollama. The
-   exported file alone carries the change (`engine/tests/compile_lora_test.py` reloads it fresh and checks).
+   exported file alone carries the change (`engine/tests/compile_lora_test.py` reloads it fresh and checks). For
+   Qwen4 and GLM-5.3-Flash it becomes an adapter file instead, which llama-server loads next to the model you have.
 
 Fingerprints (`packs/fingerprint.py`) decide when a compiled artefact can be reused: identical checkpoint or another
 quantization of the same base, yes; anything else, re-compile from the pack. For Qwen4 35B-A3B,
 `packs/engram_addr.py` maps every token position to the rows of its n-gram "engram" table exactly as llama.cpp does —
-groundwork for compiling knowledge into that table later; today Qwen4's weights change through a private LoRA.
+groundwork for compiling knowledge into that table later; today Qwen4 learns through an adapter.
 
 A walkthrough for doing all of this from Vision, the command line (`python -m periscope.packs …`) or Python is in
 [docs/teach-your-models.md](docs/teach-your-models.md); every file format is in
@@ -106,9 +252,10 @@ starts from a model file on your disk and makes your own variant of it that writ
 4. **The variant.** A plan with every command (and, with a teacher, step-by-step instructions written for you; a
    plan built from your books is only sent to a model on your own machines), then a build: Qwen 3.5 / Gemma 3 /
    Granite MoE files are trained, scored and merged into a new GGUF only if it helped; Qwen4 35B-A3B and
-   GLM-5.3-Flash become retrieval variants, with the packs' facts in every chat. The recipe is kept, so a newer model
-   file is one rebuild away.
-5. **A private LoRA for Qwen4 and GLM-5.3-Flash.** A recipe folder (training data, a standalone training script,
+   GLM-5.3-Flash are trained and tested here too, and become an adapter next to the file you have. Retrieval (the packs'
+   facts in every chat, no training) works for any model. The recipe is kept, so a newer model file is one rebuild away.
+5. **Or a LoRA from another machine, for Qwen4 and GLM-5.3-Flash.** For when training here takes too long, or you want
+   it trained on the 16-bit weights. A recipe folder (training data, a standalone training script,
    convert-and-serve commands, a README): Qwen4 trains on your DGX Spark with Unsloth on the GGUF you serve and is
    served by llama.cpp with the adapter (a 16-bit LoRA of it needs ~130 GB, so a rented H200); GLM-5.3-Flash trains
    on rented GPUs and is merged, requantized to EXL3 and served on one Spark. `lora cloud` rents the GPUs (Hugging
@@ -117,13 +264,14 @@ starts from a model file on your disk and makes your own variant of it that writ
    the Godot suite, and you keep the adapter only on a KEEP.
 
 **Status, honestly.** The pack tools and the Godot judge run for real (the 21 tests on the official Godot 4.8
-binary); the benchmark and the adapter verdict ran with that Godot against stand-in model servers. The LoRA path was
-run end to end on a tiny model on CPU with a real llama.cpp build, and the cloud providers against local stand-ins
-of each service. Nothing has run on Qwen4, GLM-5.3-Flash, a DGX Spark, the real
-Unsloth, exllamav3, TensorFold or a real cloud service yet: each guide labels every step with where it was checked.
+binary); the benchmark and the adapter verdict ran with that Godot against stand-in model servers. Training Qwen4 and
+GLM-5.3-Flash here was run end to end on tiny models of both architectures; the outside LoRA path on a tiny model on CPU
+with a real llama.cpp build, and the cloud providers against local stand-ins of each service. Nothing has run on the
+real Qwen4 and GLM-5.3-Flash files, a MacBook Pro with them, a DGX Spark, the real Unsloth, exllamav3, TensorFold or a
+real cloud service yet: each guide labels every step with where it was checked.
 
 See [docs/teach-your-models.md](docs/teach-your-models.md) (the whole journey), [docs/private-lora.md](docs/private-lora.md)
-(Qwen4 and GLM-5.3-Flash), [docs/cloud-training.md](docs/cloud-training.md) (renting GPUs) and the formats in
+(Qwen4 and GLM-5.3-Flash on a Spark or rented GPUs), [docs/cloud-training.md](docs/cloud-training.md) (renting GPUs) and the formats in
 [docs/knowledge-packs.md](docs/knowledge-packs.md).
 
 ### Strands in detail
@@ -132,7 +280,7 @@ See [docs/teach-your-models.md](docs/teach-your-models.md) (the whole journey), 
 - **Evidence from PDFs.** *Add PDFs…* renders every page (PDFium), sends it as an image to the reader model — any OpenAI-compatible server, Ollama by default (`gemma3:4b` reads images) — and keeps its Markdown reading; with no reader, or if a page fails, the PDF's text layer is used. The reader also writes question-and-answer pairs per page. Pages train as documents (next-token loss), the pairs as chat answers.
 - **Where it goes.** The analysis screen shows the gradient probe per projection (the strand is trained on roughly the top two thirds of layers by pull, or a number you set), the most active parts on accepted-answer tokens (with their labels once the model is mapped), and the loss curve.
 - **Across models.** A strand keeps its evidence and one delta per model it was fitted on (keyed by model, checked by tensor shapes). Same family and shapes: the delta applies as it is. Anything else: *Re-fit* trains a new delta on the loaded model from the same evidence. Raw weights don't carry across architectures; the evidence does.
-- **Cost.** Training runs locally through a dequantised copy of each weight per step (the int8 kernel has no backward), so it is slower than inference: minutes for a 1–4B model with the default 60 steps, rank 8, 384-token examples.
+- **Cost.** Training runs locally through a dequantised copy of each weight per step (the int8 kernel has no backward), so it is slower than inference: minutes for a 1–4B model with the default 60 steps, rank 8, 384-token examples. Qwen4 and GLM-5.3-Flash take a step for 8 examples at once (3 passes over the file, rank 16, 40 to 300 steps): from minutes to a night, said before it starts, and a run that was stopped goes on later.
 
 Tested end to end on tiny random GGUF models (`engine/tests/strands_test.py`, which needs no download): capture → analysis → training → live → merged → exported GGUF → re-fit on a model of another shape → `.strand` round trip, and PDFs read through a stand-in vision server.
 
@@ -146,14 +294,15 @@ Switch to **Technical** for the original terminology.
 
 ## Honest limits
 
-- **Architectures:** running a model needs a hookable implementation of its architecture: `qwen35`, `gemma3` and `granitemoe` today (`engine/periscope/qwen35.py`, `transformer.py`). Other Ollama models appear in the picker, but disabled. DeepSeek (MLA attention + shared experts) and GLM need their own blocks. They are also far too large for a 16 GB machine: even the smallest DeepSeek-V3/GLM-4.5-class MoE needs well over 100 GB. Granite MoE shows the same mixture-of-experts mechanics (router, top-k experts, per-expert freezing and editing) at a size that runs locally.
+- **Architectures:** running a model needs a hookable implementation of its architecture: `qwen35`, `gemma3`, `granitemoe`, `qwen4exp` and `glm5-next` today (`engine/periscope/qwen35.py`, `transformer.py`, `big/`). Other models appear in the picker, but disabled; that includes older GLM and DeepSeek models, whose blocks are different.
+- **Qwen4 and GLM-5.3-Flash:** never run on their real files or on a MacBook Pro; every speed given is an estimate until the model is open and measured. A model that doesn't fit in memory answers slowly (GLM-5.3-Flash on 16 GB: a few words a minute), and llama.cpp is the faster way to chat with one: Periscope is for looking inside and training. llama.cpp's CPU build rounds activations to 8 bits, so its answers and Periscope's can differ in a near-tie.
 - **Ollama listing:** Periscope also scans Ollama's model folders directly (`~/.ollama/models`, `$OLLAMA_MODELS`, the folder in Ollama's server log, or `$PERISCOPE_MODEL_DIRS`). So models stored on an external drive still open if Ollama started before the drive was mounted. Exporting an edited model back into Ollama (`ollama create`) needs Ollama to see that folder: quit and reopen Ollama.
-- **Model files:** Periscope needs about 1 byte of memory per weight (it keeps weights as int8 so every one can be read and edited), so a 27B model needs about 30 GB. It can't open split GGUFs (`-00001-of-0000N.gguf`; merge them with `llama-gguf-split --merge`) or `.safetensors`-only models yet. For Qwen 3.5 files from llama.cpp that have more value heads than key heads (the 4B and larger), the head order follows Hugging Face's layout. That path is implemented but has only been tested on Ollama's files and on a llama.cpp 2B file.
+- **Model files:** for Qwen 3.5, Gemma 3 and Granite MoE, Periscope needs about 1 byte of memory per weight (it keeps weights as int8 so every one can be read and edited), so a 27B model needs about 30 GB. Qwen4 and GLM-5.3-Flash stay in their own quantization and run in 16 GB. It can't open `.safetensors`-only models yet, nor a Qwen4 GGUF whose n-gram table is in a separate file. For Qwen 3.5 files from llama.cpp that have more value heads than key heads (the 4B and larger), the head order follows Hugging Face's layout. That path is implemented but has only been tested on Ollama's files and on a llama.cpp 2B file.
 - **Steering strength:** k = 4 is about one typical "topic shift" at that layer. Small models drift fast: at k = 4, Gemma 3 1B answers in Chinese when nudged toward Multilingual.
 - **Cross-architecture transplant:** module weight patches need identical shapes, such as two fine-tunes of the same base. Strands go further: across architectures they re-fit a delta from the evidence they carry, which is retraining, not copying weights.
 - **Strands learn from little data.** A few dozen accepted answers move a model's style and habits; they don't teach it new skills reliably. Check the result with *Compare with and without* and the Skills profile before merging it.
 - **Labels are evidence, not ground truth.** They come from a small built-in corpus. Re-run labeling, or name components with the model, and confirm with ablation in Skills.
-- **Godot, LoRA and cloud training:** the Godot judge needs a Godot 4.3+ binary (`python -m periscope.packs godot install` fetches 4.8). A check of model-written code refuses risky calls by pattern, which is not a sandbox. The private LoRA path for Qwen4 and GLM-5.3-Flash and the cloud providers are tested on tiny models and stand-in services only (see above).
+- **Godot, LoRA and cloud training:** the Godot judge needs a Godot 4.3+ binary (`python -m periscope.packs godot install` fetches 4.8). A check of model-written code refuses risky calls by pattern, which is not a sandbox. The LoRA path to a Spark or rented GPUs and the cloud providers are tested on tiny models and stand-in services only (see above).
 - **Windows:** the code paths are cross-platform (CUDA or CPU instead of MPS), but only macOS (Apple M4) has been tested. The Windows zip has **not been run on Windows**. It ships the engine as Python source, and on first launch it creates a virtualenv and installs PyTorch, which needs Python 3.10+ on PATH and a few minutes.
 
 ## Run it (development)
@@ -207,7 +356,7 @@ cd engine
 .venv/bin/python tests/api_smoke.py        # needs a running engine on :8977
 ```
 
-This runs labeling, trace, breakpoints, compare, skills, and weight edit and undo. The knowledge-pack, Godot, LoRA and cloud modules have unit tests in `engine/tests/` (`*_test.py`); the Godot ones need a Godot 4 binary (`GODOT_BIN`), and the heavier LoRA tests skip, with the reason, unless their tools are there. CI (`.github/workflows/ci.yml`) runs them on pull requests and pushes to main: the engine tests with `engine/requirements-dev.txt` and Godot 4.8, the LoRA tests with `engine/requirements-lora-dev.txt`, and the Workshop screen test (`node --test app/tests/workshop.test.js`). It also checks that the engine compiles and starts on Python 3.10, the oldest version the app accepts. Strands have their own test, which builds tiny random models itself and needs no running engine:
+This runs labeling, trace, breakpoints, compare, skills, and weight edit and undo. The knowledge-pack, Godot, LoRA and cloud modules have unit tests in `engine/tests/` (`*_test.py`); the Godot ones need a Godot 4 binary (`GODOT_BIN`), and the heavier LoRA tests skip, with the reason, unless their tools are there. CI (`.github/workflows/ci.yml`) runs them on pull requests and pushes to main: the engine tests with `engine/requirements-dev.txt` and Godot 4.8, the LoRA tests with `engine/requirements-lora-dev.txt`, and the Workshop screen test (`node --test app/tests/workshop.test.js`). It also checks that the engine compiles and starts on Python 3.10, the oldest version the app accepts. The tests of Qwen4 and GLM-5.3-Flash (`big_*_test.py`) build tiny random models of both themselves, and CI runs some of them on a Mac's GPU too. `docs_test.py` checks that every command in this README and the guides is one the command line accepts, and that the speeds above are what the engine works out today (`python tests/docs_test.py --write` updates them). Strands have their own test, which builds tiny random models itself and needs no running engine:
 
 ```bash
 .venv/bin/python -m unittest tests/strands_test.py -v

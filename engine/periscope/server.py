@@ -24,7 +24,8 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from .engine import Engine
 
@@ -119,13 +120,27 @@ async def set_model_folder(req: Request):
 @app.post("/load")
 async def load(req: Request):
     b = await req.json()
-    E.load(b["name"], b.get("path"))
+    await run_in_threadpool(E.load, b["name"], b.get("path"))
     return E.status
 
 
 @app.get("/structure")
 def structure():
-    return E.structure()
+    # Written out here: FastAPI would first walk through every value, and the labels of a big model's 20,000 experts are
+    # some twenty MB.
+    return Response(json.dumps(E.structure(), ensure_ascii=False, allow_nan=False, separators=(",", ":")),
+                    media_type="application/json")
+
+
+@app.get("/estimate")
+def estimate(op: str, tokens: int | None = None, steps: int | None = None, mode: str = "profile",
+             skill: str | None = None, form: str = "full"):
+    """How long something will take on this computer, before it starts: {"seconds": [low, high], "text", "measured"}. See
+    Engine.estimate for the operations and what they take."""
+    for name, v in (("tokens", tokens), ("steps", steps)):
+        if v is not None and v < 1:
+            raise ValueError(f'"{name}" must be 1 or more')
+    return E.estimate(op, tokens, steps, mode, skill, form)
 
 
 @app.post("/project")
@@ -133,11 +148,15 @@ async def project(req: Request):
     return E.update_project(await req.json())
 
 
+# What uses the model runs on a thread of its own: a big model takes minutes, and meanwhile the engine must still say how
+# far it is and take a "stop".
 @app.post("/trace")
 async def trace(req: Request):
+    """The trace, or with "stream": true a job whose "partial" grows word by word and whose result is the trace."""
     b = await req.json()
-    return E.trace(b["prompt"], _number(b, "max_new", 160, int, 1), bool(b.get("think", False)), b.get("system"),
-                   b.get("frozen"), b.get("steer"), bool(b.get("raw", False)))
+    kw = {"max_new": _number(b, "max_new", 160, int, 1), "think": bool(b.get("think", False)), "system": b.get("system"),
+          "frozen": b.get("frozen"), "steer": b.get("steer"), "raw": bool(b.get("raw", False))}
+    return await run_in_threadpool(E.start_trace if b.get("stream") else E.trace, b["prompt"], **kw)
 
 
 @app.get("/trace/{tid}/lens")
@@ -167,8 +186,10 @@ async def breakpoints(tid: str, req: Request):
 
 @app.post("/compare")
 async def compare(req: Request):
+    """Both answers, or with "stream": true a job whose result they are."""
     b = await req.json()
-    return E.compare(b["prompt"], b.get("frozen"), b.get("steer"), _number(b, "max_new", 120, int, 1))
+    return await run_in_threadpool(E.start_compare if b.get("stream") else E.compare, b["prompt"], frozen=b.get("frozen"),
+                                   steer=b.get("steer"), max_new=_number(b, "max_new", 120, int, 1))
 
 
 @app.post("/labels/run")
@@ -178,7 +199,7 @@ def labels_run():
 
 @app.post("/labels/name")
 async def labels_name(req: Request):
-    return E.name_component((await req.json())["id"])
+    return await run_in_threadpool(E.name_component, (await req.json())["id"])
 
 
 @app.get("/jobs/{jid}")
@@ -188,10 +209,17 @@ def job(jid: str):
     return E.jobs[jid].as_dict()
 
 
+@app.post("/jobs/{jid}/stop")
+def job_stop(jid: str):
+    """Ask a job to stop. It ends at the next point where it can (within a layer of a big model), with "stopped": true and
+    no error; a trace keeps the words it has. Jobs of the knowledge-pack routes are guarded as in GET /jobs/{id}."""
+    return E.stop_job(jid)
+
+
 @app.post("/skills/run")
 async def skills_run(req: Request):
     b = await req.json()
-    return E.start_skills(b.get("mode", "profile"), b.get("skill"), b.get("components"))
+    return await run_in_threadpool(E.start_skills, b.get("mode", "profile"), b.get("skill"), b.get("components"))
 
 
 @app.get("/skills")
@@ -215,8 +243,13 @@ def targets(module: str):
 
 @app.post("/transplant/build")
 async def build(req: Request):
+    """A new model file with a module in it: the result, or for a big model (its copy takes minutes), or with "stream": true, a
+    job. "register": also make it an Ollama model (default: if the target is one of Ollama's, and not a big model)."""
     b = await req.json()
-    return E.build_module_model(b["module"], b["target"], b["method"], _number(b, "k", 1.0, float), b["out_name"])
+    args = (b["module"], b["target"], b["method"], _number(b, "k", 1.0, float), b["out_name"], b.get("register"))
+    if b.get("stream", E.big):
+        return E.run_job("export", lambda job: E.build_module_model(*args, job=job))
+    return await run_in_threadpool(E.build_module_model, *args)
 
 
 @app.get("/group")
@@ -225,30 +258,35 @@ def group(l: int, g: int):
 
 
 @app.get("/tensor")
-def tensor(name: str, w: int = 640, h: int = 280):
-    return E.tensor_view(name, w, h)
+def tensor(name: str, w: int = 640, h: int = 280, expert: int | None = None):
+    return E.tensor_view(name, w, h, expert)
 
 
 @app.get("/tensor/value")
-def tensor_value(name: str, x: int, y: int = 0):
-    return {"v": E.tensor_value(name, x, y)}
+def tensor_value(name: str, x: int, y: int = 0, expert: int | None = None):
+    return {"v": E.tensor_value(name, x, y, expert)}
 
 
 @app.post("/edits")
 async def edits_add(req: Request):
-    return E.add_edit(await req.json())
+    return await run_in_threadpool(E.add_edit, await req.json())
 
 
 @app.post("/edits/remove")
 async def edits_remove(req: Request):
     b = await req.json()
-    return E.remove_edit(b.get("id"), b.get("tensor"))
+    return await run_in_threadpool(E.remove_edit, b.get("id"), b.get("tensor"))
 
 
 @app.post("/export")
 async def export(req: Request):
+    """Save the changed model. A model held in memory: a new GGUF, registered with Ollama. A big one: a job, whose result
+    says how to serve what it wrote. "form": "adapter", a LoRA file of what a strand learned (the default when that is all
+    that changed), or "full", a whole new GGUF; its size is checked against the free space before it starts."""
     b = await req.json()
-    return E.export(b["name"], bool(b.get("register", True)))
+    if E.big:
+        return await run_in_threadpool(E.start_export, b["name"], b.get("form"), bool(b.get("register", False)))
+    return await run_in_threadpool(E.export, b["name"], bool(b.get("register", True)), b.get("form"))
 
 
 # ---------------------------------------------------------------------------------------------- strands
@@ -305,7 +343,7 @@ def strand_get(sid: str):
 @app.post("/strands/{sid}/apply")
 async def strand_apply(sid: str, req: Request):
     b = await req.json()
-    return SJ.apply(E, sid, b.get("mode", "live"), _number(b, "k", 1.0, float))
+    return await run_in_threadpool(SJ.apply, E, sid, b.get("mode", "live"), _number(b, "k", 1.0, float))
 
 
 @app.post("/strands/{sid}/refit")
@@ -316,7 +354,8 @@ async def strand_refit(sid: str, req: Request):
 @app.post("/strands/{sid}/try")
 async def strand_try(sid: str, req: Request):
     b = await req.json()
-    return SJ.try_strand(E, sid, b["prompt"], _number(b, "max_new", 120, int, 1), _number(b, "k", 1.0, float))
+    return await run_in_threadpool(SJ.try_strand, E, sid, b["prompt"], _number(b, "max_new", 120, int, 1),
+                                   _number(b, "k", 1.0, float))
 
 
 @app.post("/strands/{sid}/export")
@@ -324,9 +363,24 @@ def strand_export(sid: str):
     return {"path": SJ._stores(E)[0].export(sid, E.data_dir / "strand-exports")}
 
 
+@app.post("/strands/{sid}/adapter")
+async def strand_adapter(sid: str, req: Request):
+    """Write a strand of a big model as a LoRA file for llama-server --lora, in a folder with a README and a start script:
+    {"name"?, "k"? (strength), "peft"?: true for transformers' format too, "folder"?}."""
+    from .big import adapter
+    b = await req.json()
+    k = None if b.get("k") is None else _number(b, "k", 1.0, float)
+    return await run_in_threadpool(adapter.export_strand, E, sid, b.get("folder"), b.get("name"), k, bool(b.get("peft")))
+
+
 @app.post("/strands/import")
 async def strand_import(req: Request):
-    return SJ._stores(E)[0].import_file((await req.json())["path"])
+    """A strand from a file: one Periscope exported, or a LoRA adapter for the open model (.gguf, or a PEFT folder)."""
+    path = Path((await req.json())["path"]).expanduser()
+    if path.is_dir() or path.suffix.lower() == ".gguf":
+        from .big import adapter
+        return await run_in_threadpool(adapter.import_adapter, E, path)
+    return SJ._stores(E)[0].import_file(str(path))
 
 
 @app.post("/strands/{sid}/delete")
@@ -471,10 +525,10 @@ def _private_job(job) -> bool:
 
 
 def _private_job_path(path: str) -> bool:
-    """Whether `path` is GET /jobs/{id} for a job of the private routes (_private_job)."""
+    """Whether `path` is GET /jobs/{id} or POST /jobs/{id}/stop for a job of the private routes (_private_job)."""
     if not path.startswith("/jobs/") or E is None:
         return False
-    j = getattr(E, "jobs", {}).get(path[len("/jobs/"):].strip("/"))
+    j = getattr(E, "jobs", {}).get(path[len("/jobs/"):].strip("/").split("/")[0])
     return j is not None and _private_job(j)
 
 
@@ -998,7 +1052,6 @@ def engram_rows_get(path: str, text: str | None = None, tokens: str | None = Non
 import re as _re  # noqa: E402
 import threading as _threading  # noqa: E402
 
-from starlette.concurrency import run_in_threadpool  # noqa: E402
 
 from .packs import godot as PG  # noqa: E402
 from .packs import variant as PV  # noqa: E402

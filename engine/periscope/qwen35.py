@@ -66,6 +66,56 @@ def rms(x, w, eps):
     return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w
 
 
+class Projections:
+    """A layer's input projections, which a file holds one by one or merged into one matrix with their rows one after
+    the other: llama.cpp's converter merges Qwen 3.5's DeltaNet projections since November 2026, and any family's q, k
+    and v with --fuse-qkv. The weights keep the file's names (an edit is written back under them); `merges(l)` lists
+    what layer l may hold merged: (the one matrix, its parts, the rows of each)."""
+
+    ALIASES: dict = {}
+
+    def merges(self, l) -> list[tuple[str, tuple, list[int]]]:
+        raise NotImplementedError
+
+    def w(self, l, name):
+        k = f"blk.{l}.{name}"
+        if k not in self.W and name in self.ALIASES:
+            k = f"blk.{l}.{self.ALIASES[name]}"
+        return self.W[k]
+
+    def has(self, l, name):
+        return f"blk.{l}.{name}" in self.W
+
+    def project(self, l, h, merged):
+        """h through the parts of `merged`, however the file holds them."""
+        parts, rows = next((p, r) for m, p, r in self.merges(l) if m == merged)
+        if self.has(l, merged):
+            return self.w(l, merged).mm(h).split(rows, -1)
+        return [self.w(l, n).mm(h) for n in parts]
+
+    def rows_of(self, l, name) -> tuple[str, int]:
+        """(tensor, its first row) where the file keeps the projection `name` of layer l."""
+        for m, parts, rows in self.merges(l):
+            if name in parts and self.has(l, m):
+                return f"blk.{l}.{m}", sum(rows[:parts.index(name)])
+        return f"blk.{l}.{name}", 0
+
+    @property
+    def out_w(self):
+        """The output matrix: a tied model reads its logits off the embeddings."""
+        return self.W.get("output.weight", self.W["token_embd.weight"])
+
+
+def refuse_unreadable(gf):
+    """Files whose weights are only the model's after something llama.cpp does to them while it runs."""
+    if gf.meta.get("prism.hadamard.version"):
+        raise RuntimeError("The weights in this file are stored rotated (a Hadamard transform that llama.cpp undoes "
+                           "while it runs), which Periscope can't read. Use a file of the same model without it.")
+    if any(n.endswith(".scale") for n in gf.tensors):
+        raise RuntimeError("The weights in this file come with separate scales (it was made from an FP8 or NVFP4 "
+                           "checkpoint), which Periscope can't apply. Use a file made from the ordinary checkpoint.")
+
+
 @dataclass
 class Intervention:
     layer: int
@@ -123,12 +173,18 @@ class State:
     ssm: dict = field(default_factory=dict)    # layer -> S [32,128,128]
 
 
-class Qwen35:
+class Qwen35(Projections):
+    # llama.cpp's converter names a tensor differently from Ollama's: accept both spellings.
+    ALIASES = {"ssm_dt": "ssm_dt.bias"}
+
     def __init__(self, gf, device=None, log=print):
+        refuse_unreadable(gf)
         self.gf = gf
         self.device = device or pick_device()
         hp = gf.hp
-        self.L = int(hp("block_count"))
+        # The last blocks can be the model's draft head (multi-token prediction): written along by llama.cpp's converter
+        # since May 2026, and no part of a normal pass.
+        self.L = int(hp("block_count")) - int(hp("nextn_predict_layers", 0) or 0)
         self.D = int(hp("embedding_length"))
         self.FF = int(hp("feed_forward_length"))
         self.H = int(hp("attention.head_count"))
@@ -136,17 +192,20 @@ class Qwen35:
         self.KV = int(max(kvs)) if isinstance(kvs, (list, tuple)) else int(kvs)
         self.HD = int(hp("attention.key_length"))
         self.eps = float(hp("attention.layer_norm_rms_epsilon"))
-        self.every = int(hp("full_attention_interval"))
+        self.every = int(hp("full_attention_interval", 4) or 4)
+        self.deltanet = [f"blk.{l}.ssm_out.weight" in gf.tensors for l in range(self.L)]
         self.rope_dim = int(hp("rope.dimension_count"))
         self.rope_base = float(hp("rope.freq_base"))
         self.ssm_inner = int(hp("ssm.inner_size"))       # value dim total (4096)
         self.ssm_state = int(hp("ssm.state_size"))       # head dim (128)
         self.ssm_groups = int(hp("ssm.group_count"))     # key heads (16)
         self.ssm_vheads = int(hp("ssm.time_step_rank"))  # value heads (32)
-        # When there are more value heads than key heads, Ollama's converter stores the value heads "tiled" (v head j
-        # reads key head j % Hk) and says so with ssm.v_head_reordered. Without that flag the file keeps Hugging Face's
-        # "grouped" order (v head j reads key head j // (Hv/Hk)), as llama.cpp-converted files do.
-        self.v_tiled = bool(gf.meta.get(f"{gf.arch()}.ssm.v_head_reordered", False))
+        # With more value heads than key heads (the 4B and larger), files keep the value heads "tiled": value head j
+        # reads key head j % Hk. Hugging Face's own order is "grouped", j // (Hv/Hk), but no converter has ever written
+        # that under the name qwen35: llama.cpp's reorders since the pull request that added the family (#19468,
+        # February 2026) and says nothing about it in the file, its graph knows no other order, and Ollama's reorders
+        # too and adds ssm.v_head_reordered = true. Only a file that says false is read as grouped.
+        self.v_tiled = bool(gf.meta.get(f"{gf.arch()}.ssm.v_head_reordered", True))
         self.ssm_kernel = int(hp("ssm.conv_kernel"))
         self.key_dim = self.ssm_groups * self.ssm_state
         self.vocab = gf.tensors["token_embd.weight"].shape[1]
@@ -171,7 +230,8 @@ class Qwen35:
         self.arch = gf.arch()
         self.W: dict[str, QW | torch.Tensor] = {}
         t0 = time.time()
-        names = [n for n in gf.tensors if n.startswith("blk.") or n in ("token_embd.weight", "output_norm.weight")]
+        names = [n for n in gf.tensors if (n.startswith("blk.") and int(n.split(".")[1]) < self.L)
+                 or n in ("token_embd.weight", "output_norm.weight", "output.weight")]
         for i, n in enumerate(names):
             a = gf.load(n)
             if a.ndim == 2 and a.shape[1] > 8:
@@ -188,7 +248,7 @@ class Qwen35:
 
     # ------------------------------------------------------------------ helpers
     def is_attn(self, l):
-        return (l + 1) % self.every == 0
+        return not self.deltanet[l]
 
     def layer_type(self, l):
         return "attn" if self.is_attn(l) else "deltanet"
@@ -205,14 +265,32 @@ class Qwen35:
         x[0, torch.from_numpy(idx).to(self.device)] = torch.from_numpy(ffn_mean[l, idx]).to(self.device)
         return self.w(l, "ffn_down.weight").mm(x)[0]
 
-    # llama.cpp's converter names a few tensors differently from Ollama's: accept both spellings.
-    ALIASES = {"ssm_dt": "ssm_dt.bias"}
+    def merges(self, l):
+        if self.is_attn(l):
+            return [("attn_qkv.weight", ("attn_q.weight", "attn_k.weight", "attn_v.weight"),
+                     [self.H * 2 * self.HD, self.KV * self.HD, self.KV * self.HD])]
+        return [("attn_qkv_gate.weight", ("attn_qkv.weight", "attn_gate.weight"),
+                 [2 * self.key_dim + self.ssm_inner, self.ssm_inner]),
+                ("ssm_beta_alpha.weight", ("ssm_beta.weight", "ssm_alpha.weight"), [self.ssm_vheads] * 2)]
 
-    def w(self, l, name):
-        k = f"blk.{l}.{name}"
-        if k not in self.W and name in self.ALIASES:
-            k = f"blk.{l}.{self.ALIASES[name]}"
-        return self.W[k]
+    def mixer_slices(self, l, idx) -> list[tuple[str, int, int, int]]:
+        """The weights of one mixer component as (tensor, axis, start, stop), by the names this file has."""
+        if self.is_attn(l):
+            t, r = self.rows_of(l, "attn_q.weight")
+            return [(t, 0, r + idx * 2 * self.HD, r + (idx + 1) * 2 * self.HD),
+                    (f"blk.{l}.attn_output.weight", 1, idx * self.HD, (idx + 1) * self.HD)]
+        dk, Kd = self.ssm_state, self.key_dim
+        (qkv, r), (gate, z) = self.rows_of(l, "attn_qkv.weight"), self.rows_of(l, "attn_gate.weight")
+        sl = []
+        # The component's key groups: their q and k rows, unless another component reads them too (when there are fewer
+        # key heads than components); changing those would change that one as well.
+        others = {g for c, gs in enumerate(self.dn_kgroups) if c != idx for g in gs}
+        for g in (g for g in self.dn_kgroups[idx] if g not in others):
+            sl += [(qkv, 0, r + g * dk, r + (g + 1) * dk), (qkv, 0, r + Kd + g * dk, r + Kd + (g + 1) * dk)]
+        for j in self.dn_heads[idx]:     # its value heads: v rows, output-gate rows, output columns
+            sl += [(qkv, 0, r + 2 * Kd + j * dk, r + 2 * Kd + (j + 1) * dk), (gate, 0, z + j * dk, z + (j + 1) * dk),
+                   (f"blk.{l}.ssm_out.weight", 1, j * dk, (j + 1) * dk)]
+        return sl
 
     def embed(self, ids):
         E = self.W["token_embd.weight"]
@@ -221,9 +299,7 @@ class Qwen35:
 
     def unembed(self, h):
         """h [T, D] -> logits [T, vocab] (vocab processed in chunks to bound memory)."""
-        E = self.W["token_embd.weight"]
-        hn = rms(h, self.W["output_norm.weight"], self.eps)
-        return E.mm(hn)
+        return self.out_w.mm(rms(h, self.W["output_norm.weight"], self.eps))
 
     def rope(self, x, pos0):
         T = x.shape[0]
@@ -242,10 +318,9 @@ class Qwen35:
     # ------------------------------------------------------------------ blocks
     def attn_block(self, l, h, st: State, ivs):
         T = h.shape[0]
-        qg = self.w(l, "attn_q.weight").mm(h).view(T, self.H, 2 * self.HD)
+        qg, k, v = self.project(l, h, "attn_qkv.weight")
+        qg, k, v = qg.reshape(T, self.H, 2 * self.HD), k.reshape(T, self.KV, self.HD), v.reshape(T, self.KV, self.HD)
         q, gate = qg[..., : self.HD], qg[..., self.HD:]
-        k = self.w(l, "attn_k.weight").mm(h).view(T, self.KV, self.HD)
-        v = self.w(l, "attn_v.weight").mm(h).view(T, self.KV, self.HD)
         q = rms(q, self.w(l, "attn_q_norm.weight"), self.eps)
         k = rms(k, self.w(l, "attn_k_norm.weight"), self.eps)
         q, k = self.rope(q, st.pos), self.rope(k, st.pos)
@@ -273,10 +348,9 @@ class Qwen35:
     def delta_block(self, l, h, st: State, ivs):
         T = h.shape[0]
         Kd, Hk, Hv, dk = self.key_dim, self.ssm_groups, self.ssm_vheads, self.ssm_state
-        qkv = self.w(l, "attn_qkv.weight").mm(h)                 # [T, 8192]
-        z = self.w(l, "attn_gate.weight").mm(h).view(T, Hv, dk)   # [T, 32, 128]
-        b = self.w(l, "ssm_beta.weight").mm(h)                    # [T, 32]
-        a = self.w(l, "ssm_alpha.weight").mm(h)                   # [T, 32]
+        qkv, z = self.project(l, h, "attn_qkv_gate.weight")       # [T, 8192], [T, 4096]
+        z = z.reshape(T, Hv, dk)
+        b, a = self.project(l, h, "ssm_beta_alpha.weight")        # [T, 32] each
         # causal depthwise conv (kernel 4) over time, carrying the last 3 inputs between calls
         cw = self.w(l, "ssm_conv1d.weight")                      # [8192, 4]
         prev = st.conv.get(l)
@@ -289,8 +363,9 @@ class Qwen35:
         q = y[:, :Kd].view(T, Hk, dk)
         k = y[:, Kd:2 * Kd].view(T, Hk, dk)
         v = y[:, 2 * Kd:].view(T, Hv, dk)
-        q = F.normalize(q, dim=-1, eps=1e-6) / math.sqrt(dk)
-        k = F.normalize(k, dim=-1, eps=1e-6)
+        # (the epsilon goes inside the root, as in the reference: transformers' l2norm, llama.cpp since #28068)
+        q = q * torch.rsqrt(q.pow(2).sum(-1, keepdim=True) + self.eps) / math.sqrt(dk)
+        k = k * torch.rsqrt(k.pow(2).sum(-1, keepdim=True) + self.eps)
         rep = Hv // Hk
         if rep > 1:
             if self.v_tiled:
@@ -356,7 +431,8 @@ class Qwen35:
             else:
                 act[:, sl] = 0
         aa = act.abs() if perm is None else act.abs()[:, perm]
-        comp = aa.view(act.shape[0], self.n_ffn_groups, G).mean(-1)  # [T, 24]
+        # (on some sizes, such as the 0.8B and the 27B, a few neurons are left over: they belong to no group)
+        comp = aa[:, : self.n_ffn_groups * G].reshape(act.shape[0], self.n_ffn_groups, G).mean(-1)  # [T, 24]
         return self.w(l, "ffn_down.weight").mm(act), comp, act
 
     # ------------------------------------------------------------------ forward

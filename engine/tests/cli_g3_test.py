@@ -170,8 +170,10 @@ class HelpTest(Env):
     def test_top_level_help_is_honest_about_qwen4_and_glm(self):
         out = " ".join(self.ok("--help").split())
         self.assertNotIn("become retrieval variants", out)
-        for w in ("retrieval works today in every chat", "private LoRA", "Spark (Qwen4)", "rented GPUs (GLM",
-                  "docs/private-lora.md", "docs/cloud-training.md", "nothing has run on Qwen4, GLM, a Spark",
+        for w in ("run from their GGUF piece by piece, split files included", "`variant build` trains a small adapter",
+                  "Retrieval works in every chat", "To train on another machine instead, a private LoRA on your Spark (Qwen4)",
+                  "rented GPUs (GLM", "docs/private-lora.md", "docs/cloud-training.md",
+                  "nothing has run on the real Qwen4 or GLM files, a MacBook Pro, a Spark",
                   "seed-godot-manual", "godot bench", "export-training", "lora"):
             self.assertIn(w, out)
         for word in ("lint found errors", "an upload wasn't agreed to", "cloud provider or job"):
@@ -191,13 +193,16 @@ class HelpTest(Env):
         route, fallback, _ = LR.choose_route("qwen4", "auto", {"arch": "qwen4exp"})
         self.assertEqual((route, fallback), ("gguf", "lora16"), "the help above describes this")
         self.assertEqual(LR.choose_route("qwen4", "auto", None)[:2], ("lora16", None))
-        # variant: Qwen4 and GLM point to the private LoRA path, not "never trainable"
+        # variant: Qwen4 and GLM train here, with the path to another machine as the alternative
         out = " ".join(self.ok("variant", "--help").split())
-        self.assertNotIn("never trainable", out)
-        self.assertNotIn("is a later phase", out)
-        for w in ("train a private LoRA outside Periscope", "`lora recipe`", "`lora cloud`", "docs/private-lora.md",
-                  "too big to train on this computer"):
+        for w in ("never trainable", "is a later phase", "too big to train on this computer"):
+            self.assertNotIn(w, out)
+        for w in ("local-lora (Qwen4 35B-A3B, 'qwen4exp', and GLM-5.3-Flash, 'glm5-next')", "one or split, larger than memory",
+                  "an adapter for llama-server", "KEEP or DON'T KEEP", "trained on another machine instead", "`lora recipe`",
+                  "`lora cloud`", "docs/private-lora.md"):
             self.assertIn(w, out)
+        out = " ".join(self.ok("lora", "--help").split())
+        self.assertIn("Periscope trains both on this computer as well (`variant build`, method local-lora)", out)
         out = " ".join(self.ok("godot", "bench", "--help").split())
         self.assertIn(f"1 to {cli.REQUEST_TIMEOUT_MAX:.0f}", out)
         out = " ".join(self.ok("--help").split())

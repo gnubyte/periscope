@@ -1,6 +1,7 @@
 """A private LoRA recipe: one folder you copy to the DGX Spark (Qwen4, trained on the GGUF you serve) or a rented GPU
 box (GLM, or a 16-bit LoRA on Qwen4) to train an adapter on your knowledge packs, and the commands to turn it into
-what your server loads.
+what your server loads. For when another machine should do the work: Periscope trains both models on this computer too
+(packs/variant.py, method "local-lora").
 
     from periscope.packs import lora_recipe
     r = lora_recipe.make_recipe(["godot-4"], model="auto", base_gguf="~/models/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
@@ -266,7 +267,7 @@ def choose_route(model: str, route: str, base_gguf_info: dict | None, gguf_elsew
         fallback = "lora16" if route == "gguf" else ("gguf" if route == "lora16" and has_gguf else None)
         return route, fallback, "asked for"
     if model == "glm":
-        return "cloud", None, "GLM needs a 16-bit LoRA (~640 GB of bf16 weights), which one Spark can't hold"
+        return "cloud", None, "with an outside trainer GLM needs a 16-bit LoRA (~640 GB of bf16 weights), which one Spark can't hold"
     z = QWEN4_SIZE
     sizes = (f"Qwen4 35B-A3B is ~{z['total_b']}B parameters with its PLE n-gram table (~{z['bf16_gb']} GB in bf16), so "
              f"a 16-bit LoRA with everything on the GPU needs ~{z['lora16_gb']} GB: more than one DGX Spark "

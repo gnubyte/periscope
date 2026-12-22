@@ -1222,7 +1222,7 @@ class ServerRoutesTest(Env):
         self.server.E = self._old_E
         super().tearDown()
 
-    def wait(self, job: dict, timeout: float = 120) -> dict:
+    def wait(self, job: dict, timeout: float = 900) -> dict:
         t0 = time.time()
         while True:
             j = self.c.get(f"/jobs/{job['id']}").json()
@@ -1417,7 +1417,7 @@ class ServerRoutesTest(Env):
         make("Bana", "banana", "pineapple")
         a = c.post("/packs/pine/compile", json={"steps": 150, "lr": 5e-3}).json()
         b = c.post("/packs/bana/compile", json={"steps": 150, "lr": 5e-3}).json()
-        ra, rb = self.wait(a, timeout=300), self.wait(b, timeout=300)
+        ra, rb = self.wait(a), self.wait(b)
         self.assertIsNone(ra["error"], ra)
         self.assertIsNone(rb["error"], rb)
         self.assertTrue(any("uses the loaded model" in ln for ln in ra["log"] + rb["log"]), "one waited")

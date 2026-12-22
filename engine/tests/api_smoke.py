@@ -1,15 +1,20 @@
-"""End-to-end smoke test against a running engine (python tests/api_smoke.py [steps...]).
-Steps: wait labels trace debug skills weights export"""
+"""End-to-end smoke test against a running engine with a model open (python tests/api_smoke.py [steps...]).
+Steps: wait estimates labels trace debug skills weights export
+
+It works on any model, a big one (Qwen4 35B-A3B, GLM-5.3-Flash) included: run it on the computer that has the files to see
+every screen's request answered there, and how the estimates compare with what things took. $PERISCOPE_URL: the engine's
+address, if it isn't the usual one."""
 import base64
 import collections
 import json
+import os
 import sys
 import time
 import urllib.request
 
 import numpy as np
 
-BASE = "http://127.0.0.1:8977"
+BASE = os.environ.get("PERISCOPE_URL", "http://127.0.0.1:8977")
 
 
 def call(path, body=None, timeout=900):
@@ -23,13 +28,22 @@ def call(path, body=None, timeout=900):
 
 
 def job(j):
-    while True:
+    """The finished job (or `j` itself, if it is an answer already)."""
+    while "done" in j:
         r = call(f"/jobs/{j['id']}")
         if r["done"]:
             if r["error"]:
                 raise RuntimeError(r["error"])
             return r
         time.sleep(2)
+    return {"result": j}
+
+
+def expect(op, **q):
+    try:
+        print(f"  {op}: expected to take", call(f"/estimate?op={op}" + "".join(f"&{k}={v}" for k, v in q.items()))["text"])
+    except RuntimeError as e:
+        print("  no estimate:", e)
 
 
 def f16(b64, shape):
@@ -43,21 +57,31 @@ else:
 if "wait" in steps:
     while call("/status")["state"] not in ("ready", "error"):
         time.sleep(2)
-    print("status:", call("/status")["msg"])
+    print("status:", call("/status")["msg"], "·", call("/status").get("plan_text") or "")
+if steps:
+    S = call("/structure")
+    L, BIG = len(S["layers"]), S["big"]
+    mid = L // 2
+    print(f"{S['name']}: {L} layers, {S['params'] / 1e9:.1f}G weights, speed {S['speed']}")
+if "estimates" in steps:
+    for op in ("trace", "label", "skills", "saliency", "train"):
+        expect(op)
 if "labels" in steps:
+    expect("label")
     t = time.time()
     r = job(call("/labels/run", {}))
     print(f"labels: {r['msg']} in {time.time() - t:.0f}s")
     c = call("/structure")["labels"]["components"]
     print("  ffn:", collections.Counter(v["cat"] for k, v in c.items() if ".G" in k))
     print("  mix:", collections.Counter(v["cat"] for k, v in c.items() if ".H" in k))
-    for l in (2, 14, 26):
-        print(" ", [(g, c[f"L{l}.G{g}"]["cat"], c[f"L{l}.G{g}"]["conf"]) for g in range(0, 24, 2)])
-    print("  sample:", c["L14.G1"]["label"], c["L14.G1"].get("neurons", {}).get("mix"))
+    for l in (min(2, L - 1), mid, max(0, L - 3)):
+        print(" ", [(g, c[k]["cat"], c[k]["conf"]) for g in range(0, 24, 2) if (k := f"L{l}.G{g}") in c])
+    print("  sample:", c[f"L{mid}.G1"]["label"], c[f"L{mid}.G1"].get("neurons", {}).get("mix"))
 tid = None
 if "trace" in steps or "debug" in steps:
-    t = time.time()
-    tr = call("/trace", {"prompt": "Write a Python function that checks whether a number is prime.", "max_new": 60})
+    expect("trace", tokens=60)
+    tr = job(call("/trace", {"prompt": "Write a Python function that checks whether a number is prime.", "max_new": 60,
+                             "stream": True}))["result"]
     tid = tr["id"]
     print(f"trace: {tr['T']} tokens, {tr['tps']} tok/s, text={tr['text'][:80]!r}")
     mix = f16(tr["mix"], tr["shape"]["mix"])
@@ -68,18 +92,19 @@ if "trace" in steps or "debug" in steps:
     print("  lens next:", ln["next"], [(r["layer"], r["top"][0]["piece"], r["top"][0]["p"]) for r in ln["rows"][-6:]])
 if "debug" in steps:
     bp = call(f"/trace/{tid}/breakpoints", {"breakpoints": [
-        {"id": "a", "cond": "token == \" return\""}, {"id": "b", "cond": "act(L15.H13) > 0.5"},
+        {"id": "a", "cond": "token == \" return\""}, {"id": "b", "cond": f"act(L{mid}.H1) > 0.5"},
         {"id": "c", "cond": "cat(code) > 0.8 && layer >= 10"}, {"id": "d", "cond": "nonsense"}]})
     print("breakpoints:", [(b["id"], len(b["hits"]), b["error"]) for b in bp])
     st = call(f"/trace/{tid}/stack?t={tr['n_prompt'] + 3}")
     print("  stack lens tail:", st["lens"][-3:], "next", st["next"])
     c = call("/structure")["labels"]["components"]
     code = [k for k, v in c.items() if v["cat"] == "code"][:8]
-    cmp_ = call("/compare", {"prompt": "Write a Python function that checks whether a number is prime.",
-                             "frozen": {k: "zero" for k in code}, "max_new": 60})
+    cmp_ = job(call("/compare", {"prompt": "Write a Python function that checks whether a number is prime.",
+                                 "frozen": {k: "zero" for k in code}, "max_new": 60, "stream": True}))["result"]
     print(f"compare ablating {code}: KL={cmp_['kl']} agree={cmp_['top1_agree']} changed={cmp_['changed']}/{cmp_['n']}")
     print("  patched:", "".join(cmp_["patched"])[:160].replace("\n", "\\n"))
 if "skills" in steps:
+    expect("skills")
     t = time.time()
     r = job(call("/skills/run", {"mode": "profile"}))
     prof = call("/skills")["results"]["profile"]
@@ -88,19 +113,27 @@ if "skills" in steps:
     r = job(call("/skills/run", {"mode": "verify", "components": [x["id"] for x in comps]}))
     res = r["result"]
     print("  verify ablating top code comps:", {k: (round(res["base"][k]["margin"], 2), round(res["ablated"][k]["margin"], 2)) for k in res["base"]})
+if "weights" in steps or "export" in steps:
+    down = next(t for t in S["layers"][mid]["tensors"] if t["name"].endswith((".ffn_down.weight", ".ffn_down_exps.weight")))
+    # one group of neurons: an expert of its own, or some columns
+    if "_exps" in down["name"]:
+        group, one = {"tensor": down["name"], "expert": 1, "op": "zero"}, "&expert=1"
+        if not BIG:
+            group = {"tensor": down["name"], "idx": list(range(down["shape"][1], 2 * down["shape"][1])), "axis": "y", "op": "zero"}
+    else:
+        group, one = {"tensor": down["name"], "idx": call(f"/group?l={mid}&g=1")["neurons"], "axis": "x", "op": "zero"}, ""
 if "weights" in steps:
-    v = call("/tensor?name=blk.14.ffn_down.weight")
+    v = call(f"/tensor?name={down['name']}{one}")
     print("tensor:", v["shape"], v["dtype"], v["grid"]["w"], v["grid"]["h"], v["stats"])
-    nn = call("/group?l=14&g=1")["neurons"]
-    e = call("/edits", {"tensor": "blk.14.ffn_down.weight", "idx": nn, "axis": "x", "op": "zero", "note": "test"})
-    v2 = call("/tensor?name=blk.14.ffn_down.weight")
+    e = call("/edits", {**group, "note": "test"})
+    v2 = call(f"/tensor?name={down['name']}{one}")
     print("  after edit: edited", v2["edited"], "zeros", v2["stats"]["zeros"], "edits", len(e))
     call("/edits/remove", {"id": e[-1]["id"]})
     print("  removed; edits now", call("/status")["n_edits"])
     print("  embd view:", call("/tensor?name=token_embd.weight")["grid"]["h"])
-if "export" in steps:
-    nn = call("/group?l=14&g=1")["neurons"]
-    call("/edits", {"tensor": "blk.14.ffn_down.weight", "idx": nn, "axis": "x", "op": "zero", "note": "export test"})
+if "export" in steps:                                      # (of a big model: a whole copy, tens of GB)
+    e = call("/edits", {**group, "note": "export test"})
     t = time.time()
-    r = call("/export", {"name": "periscope-smoketest:latest"}, timeout=1800)
-    print(f"export in {time.time() - t:.0f}s:", r["path"], r.get("log", "")[-120:])
+    r = job(call("/export", {"name": "periscope-smoketest:latest", "form": "full", "register": not BIG}, timeout=1800))["result"]
+    print(f"export in {time.time() - t:.0f}s:", r["path"], r["serve"], r.get("log", "")[-120:])
+    call("/edits/remove", {"id": e[-1]["id"]})

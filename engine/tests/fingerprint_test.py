@@ -501,7 +501,7 @@ class FingerprintTest(Base):
         self.assertEqual(F.lineage(fa, fq), "same-base", "the compact record carries enough to compare")
         self.assertEqual(fa["fingerprint"], F.fingerprint(self.a)["id"])
         self.assertEqual(set(fa), {"fingerprint", "tokenizer_sha", "weights_hint", "shapes_sha", "dims_sha", "sample_sha",
-                                   "general", "weights_sample", "tensor_types"})
+                                   "general", "weights_sample", "tensor_types", "padded"})
         self.assertEqual(fa["weights_sample"], F.fingerprint(self.a)["weights_sample"])
         json.dumps(fa)
         # No weights evidence on one side (no norm hint, no matrix sample): only matching general.* identity says
@@ -798,6 +798,65 @@ class LineageInputsTest(Base):
             for got in (F.lineage(x, fa), F.lineage(fa, x)):
                 self.assertEqual(got, want, name)
         self.assertIn("tokenizer", F.explain_lineage({**sig, "fingerprint": "gemma3:000000000000", "tokenizer_sha": None}, fa)["reason"])
+
+
+class RecordedByAnOlderPeriscopeTest(Base):
+    """tests/fixtures/fingerprints_0.2.0.json holds what Periscope 0.2.0 itself recorded (its signature_fields) for the
+    three files in old_families.npz, which llama-quantize wrote: every shape with four dimensions."""
+
+    def setUp(self):
+        self.records = json.loads((HERE / "fixtures" / "fingerprints_0.2.0.json").read_text())
+        z = np.load(HERE / "fixtures" / "old_families.npz")
+        self.files = {}
+        for arch in self.records:
+            self.files[arch] = self.tmp / f"old-{arch}.gguf"
+            self.files[arch].write_bytes(z[f"{arch}_file"].tobytes())
+
+    def test_the_same_file(self):
+        for arch, old in self.records.items():
+            with self.subTest(arch):
+                new = F.fingerprint(self.files[arch])
+                self.assertNotEqual(new["id"], old["fingerprint"])
+                self.assertEqual(new["padded"], {k: old[r] for k, r in
+                                                 (("id", "fingerprint"), ("shapes_sha", "shapes_sha"), ("dims_sha", "dims_sha"))})
+                # as a whole record, as a bare id (a pack's compiled/<id>/ folder, a scorecard), without the id
+                for was in (old, old["fingerprint"], {"fingerprint": old["fingerprint"]}, {**old, "fingerprint": None}):
+                    for now in (new, F.signature_fields(new)):
+                        self.assertEqual((F.lineage(was, now), F.lineage(now, was)), ("identical",) * 2)
+
+    def test_another_quantization_or_other_weights(self):
+        """The converter's own file of the same model (a tensor's own dimensions) was "different" to 0.2.0."""
+        import old_families_test as families
+        for arch, old in self.records.items():
+            with self.subTest(arch):
+                t = families.tensors(arch)
+                same = F.fingerprint(families.write(self.tmp / "f32.gguf", arch, t), refresh=True)
+                self.assertEqual(F.lineage(old, same), "same-base")
+                self.assertEqual(F.lineage(F.fingerprint(self.files[arch]), same), "same-base")
+                self.assertEqual(F.lineage(old, {**same, "padded": None}), "different", "nothing else knows both forms")
+                new = F.fingerprint(self.files[arch])
+                for what in ("matrices", "norms"):
+                    other = {n: -a if (a.ndim > 1) == (what == "matrices") else a for n, a in t.items()}
+                    other = F.fingerprint(families.write(self.tmp / "f32.gguf", arch, other), refresh=True)
+                    self.assertEqual(F.lineage(new, other), "same-shape")
+                    info = F.explain_lineage(old, other)
+                    if what == "matrices":
+                        self.assertEqual(info["lineage"], "same-shape")
+                    else:     # 0.2.0 recorded no norms for a padded file (it looked for tensors of one dimension)
+                        self.assertIsNone(old["weights_hint"])
+                        self.assertIn("no norm tensors to compare", info["reason"])
+        self.assertEqual(F.lineage(self.records["gemma3"], F.fingerprint(self.files["granitemoe"])), "different")
+
+    def test_an_older_cache_is_read_again(self):
+        """0.2.0's cache (schema 2) kept a file's padded id for as long as the file didn't change."""
+        cache, p = self.tmp / "cache-0.2.0", self.files["qwen35"]
+        now = F.fingerprint(p, cache_dir=cache, refresh=True)
+        entry = F._entry_path(cache, str(p.resolve()))
+        e = json.loads(entry.read_text())
+        old = {k: v for k, v in e["fingerprint"].items() if k != "padded"}
+        entry.write_text(json.dumps({**e, "schema": 2, "fingerprint": {**old, "id": self.records["qwen35"]["fingerprint"]}}))
+        F.clear_memory_cache()
+        self.assertEqual(F.fingerprint(p, cache_dir=cache), now)
 
 
 # ====================================================================================== strands use fingerprints

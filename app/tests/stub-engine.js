@@ -30,12 +30,17 @@
 //   a POST to a helper route takes, `state.helpersFail` an HTTP status GET /helpers fails with (a plain-text body,
 //   as an unhandled error in the engine), and SERVERS' slow.local, which takes its time to list its models.
 //
+// - A model can be open (stub-big.js): `engine.open('qwen4' | 'glm' | 'qwen35' | 'granite')`, or POST /load, which takes
+//   `state.loadMs`. Slow jobs (labeling, skills, a trace that streams, a strand, an export) take `state.slowMs`, report
+//   "eta" and stop on POST /jobs/{id}/stop. A variant build is slow too when `state.buildMs` is set.
+//
 // Everything is in-process: a test changes `engine.state` directly (teacher, what the import route should do...)
 // and reads `engine.state.log` to see what the screen sent.
 'use strict';
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const BIG = require('./stub-big');
 
 const RENDERER = path.join(__dirname, '..', 'renderer');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
@@ -63,9 +68,13 @@ function initialState() {
     ],
     models: [
       { name: 'qwen3.5-4b', source: 'file', where: 'Files', path: '/m/qwen3.5-4b-Q4_K_M.gguf', arch: 'qwen35', parameter_size: '4.2B', supported: true, loaded: false },
-      { name: 'GLM-5.3-Flash-Q8_0', source: 'file', where: 'Files', path: '/m/GLM-5.3-Flash-Q8_0.gguf', arch: 'glm5-next', parameter_size: '320B', supported: false, why: 'Needs about 345 GB of memory.', loaded: false },
+      { name: 'GLM-5.3-Flash-Q8_0', source: 'file', where: 'Files', path: '/m/GLM-5.3-Flash-Q8_0.gguf', arch: 'glm5-next', parameter_size: '320B', supported: true, why: null, loaded: false, big: true, size: 345.2e9, size_bytes_total: 345.2e9, n_params: 320e9, layers: 45, experts: 288, quantization: 'Q8_0', family: BIG.FAMILY['glm5-next'], missing_parts: [],
+        plan_text: 'This model works with 345 GB of weights and 48 GB fit in this Mac’s 64 GB of memory, so it reads up to 9.4 GB from the drive for every token. Estimated speed: 0.082 to 0.51 tokens per second, and about 42 to 170 seconds more for the first word after a long prompt.' },
       { name: 'Модель-тест', source: 'file', where: 'Files', path: '/m/Модель-тест.gguf', arch: 'qwen35', supported: true, loaded: false },
-      { name: 'Qwen4-35B-A3B-UD-Q4_K_XL', source: 'file', where: 'Files', path: '/m/Qwen4-35B-A3B-UD-Q4_K_XL.gguf', arch: 'qwen4exp', parameter_size: '35B-A3B', supported: false, why: 'Periscope can’t open qwen4exp.', loaded: false },
+      { name: 'Qwen4-35B-A3B-UD-Q4_K_XL', source: 'file', where: 'Files', path: '/m/Qwen4-35B-A3B-UD-Q4_K_XL.gguf', arch: 'qwen4exp', parameter_size: '35B-A3B', supported: true, why: null, loaded: false, big: true, size: 35.8e9, size_bytes_total: 35.8e9, n_params: 56e9, layers: 40, experts: 512, quantization: 'Q4_K_XL', family: BIG.FAMILY.qwen4exp, missing_parts: [], plan_text: BIG.PLANS.qwen4.text },
+      { name: 'GLM-5.3-Flash-UD-Q3_K_XL', source: 'file', where: 'Hugging Face', path: '/m/GLM-5.3-Flash-UD-Q3_K_XL-00001-of-00004.gguf', arch: 'glm5-next', parameter_size: '320B', supported: true, why: null, loaded: false, big: true, split: 4, size: 159.2e9, size_bytes_total: 159.2e9, n_params: 320e9, layers: 45, experts: 288, quantization: 'Q3_K_XL', family: BIG.FAMILY['glm5-next'], missing_parts: [], plan_text: BIG.PLANS.glm.text },
+      { name: 'GLM-5.3-Flash-UD-Q2_K_XL', source: 'file', where: 'Hugging Face', path: '/m/GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00003.gguf', arch: 'glm5-next', parameter_size: '320B', supported: false, why: 'Two of its three files aren’t here.', loaded: false, big: true, split: 3, size: 47.1e9, size_bytes_total: 47.1e9, n_params: 320e9, layers: 45, experts: 288, quantization: 'Q2_K_XL', family: BIG.FAMILY['glm5-next'],
+        missing_parts: ['GLM-5.3-Flash-UD-Q2_K_XL-00002-of-00003.gguf', 'GLM-5.3-Flash-UD-Q2_K_XL-00003-of-00003.gguf'], plan_text: null },
     ],
     variants: [],
     // what POST /packs/{key}/import/book does: readerLocal is the engine's verdict on the reader it would use
@@ -80,6 +89,9 @@ function initialState() {
     // teacher (teacherSaved false: `teacher` is Vision's default), whether Vision answers, listings; helpersRoute
     // false: an older engine with only /teacher (no /helpers, /reader, /helpers/models, /packs/{key}/helpers)
     reader: null, teacherSaved: true, visionUp: true, listed: [], helpersRoute: true, visionExtra: [], helperDelayMs: 0, helpersFail: 0,
+    // an open model (stub-big.js) and how fast it works: a trace's first word and each word, slow jobs, loading; a
+    // variant build that takes time; noStream / noEstimate: an engine without those; methods: what the plan offers
+    open: null, load: null, planDelayMs: 0, wordMs: 25, firstWordMs: 60, answerWords: 0, slowMs: 400, loadMs: 400, buildMs: 0, noStream: false, noEstimate: false, noStop: false, localLora: true,
     jobs: {}, nextId: 1, log: [],
   };
 }
@@ -99,6 +111,7 @@ function plan(st, b) {
   const m = st.models.find((x) => x.path === b.model_path) || { name: path.basename(String(b.model_path || '')), arch: 'qwen35' };
   const can = ['qwen35', 'gemma3', 'granitemoe'].includes(m.arch);
   const lm = m.arch === 'qwen4exp' ? 'qwen4' : m.arch === 'glm5-next' ? 'glm' : null, params = m.params || PARAMS[m.arch] || null;
+  if (lm && st.localLora && m.supported !== false) return bigPlan(st, b, m, lm, params);
   return {
     model: { name: m.name, arch: m.arch, params, memory_needed: params ? Math.round(params * 1.1) : null, supported: { compile: can, reason: can ? `${m.arch} is trained here` : `${m.arch} can't be trained here: retrieval only` },
       external_lora: lm ? { model: lm, ...EXTERNAL_LORA[lm], ...(lm === 'glm' && params && params < 200e9 ? { train_where: `on rented GPUs with room for a 16-bit LoRA of it (about ${Math.round((2 * params) / 1e9)} GB of bf16 weights, plus working room): \`lora cloud plan\` sizes the box` } : {}) } : null },
@@ -108,6 +121,37 @@ function plan(st, b) {
     steps: [{ id: 'score', what: 'Score the original model', command: `python -m periscope.packs score ${(b.packs || [])[0] || '<pack>'}`, can_run_now: true }],
     missing: [], summary: can ? `${m.name} can be trained here.` : `${m.name} can't be trained here, so your variant will be this model plus your packs.`,
   };
+}
+// A plan for Qwen4 or GLM-5.3-Flash (variant.plan with "local-lora" first): trained here piece by piece, as an adapter.
+function externalLora(lm, params) {
+  return { model: lm, ...EXTERNAL_LORA[lm], ...(lm === 'glm' && params && params < 200e9 ? { train_where: `on rented GPUs with room for a 16-bit LoRA of it (about ${Math.round((2 * params) / 1e9)} GB of bf16 weights, plus working room): \`lora cloud plan\` sizes the box` } : {}) };
+}
+function bigPlan(st, b, m, lm, params) {
+  const methods = ['local-lora', 'retrieval', 'external-lora'], method = b.method || methods[0], ext = externalLora(lm, params), packs = b.packs || [];
+  const open = st.open && st.open.m.path === m.path ? st.open.m.speed : null, size = m.size_bytes_total || m.size || 2 * params;
+  const local = BIG.localEstimate(m.arch, size, { cfg: b.cfg, judge: b.judge, godot: packs.some((k) => /godot/.test(k)), speed: open }), rec = BIG.recommend(m.arch, local, ext.train_where);
+  const name = b.name || 'my-variant', serve = `llama-server -m ${m.path} --lora /data/projects/${m.name}/exports/${name}/${name}.lora.gguf --jinja --host 127.0.0.1 --port 8080`;
+  return {
+    format: 'variant-plan/1', name, model: { name: m.name, arch: m.arch, params, size, big: true, plan_text: m.plan_text, memory_needed: 2.3e9, supported: { compile: true, how: 'local-lora', reason: null, reasons: [] }, methods, external_lora: ext },
+    method, methods, recommended: rec, local, external_lora: ext, judge: method === 'local-lora' ? local.judge : null,
+    packs: packs.map((k) => ({ key: k, name: k, version: 1, counts: { facts: 1, probes: 1 } })),
+    steps: method === 'local-lora' ? [
+      { id: 'build', what: `Train ${packs.length} pack${packs.length === 1 ? '' : 's'} into an adapter for ${m.name} here, test it against the base, and keep it only if it helped`, why: `Periscope opens the file (all parts of a split one) and runs it piece by piece, so it needn't fit in memory. ${local.text} It can be stopped at any time.`, command: `python -m periscope.packs variant build --model ${m.path} --name ${name} ${packs.join(' ')}`, can_run_now: packs.length > 0, estimate: { seconds: local.seconds, text: local.text, measured: local.measured }, method },
+      { id: 'try', what: `Try ${name}`, why: 'Ask it the questions that went wrong before.', command: serve, can_run_now: false, blocked_by: ['build the variant first'], method }]
+      : [{ id: 'score', what: 'Score the original model', command: `python -m periscope.packs score ${packs[0] || '<pack>'}`, can_run_now: true, method: 'retrieval' }],
+    missing: [], warnings: [], ready: true,
+    summary: method === 'local-lora' ? `Variant “${name}”: ${m.name} + ${packs.length} pack${packs.length === 1 ? '' : 's'}.\nMethod: local-lora. Periscope opens the file and trains an adapter on the packs together, on this computer.` : `${m.name}: Vision serves the packs' facts in every chat.`,
+  };
+}
+// What variant.build returns for one (variant._build_trained): the adapter, the start command, the verdict.
+function bigBuild(st, b) {
+  const p = plan(st, b), n = b.name || 'my-variant', dir = `/packs/variants/${n}`, adapter = `/data/projects/${p.model.name}/exports/${n}/${n}.lora.gguf`;
+  const output = { at: new Date().toISOString(), method: 'local-lora', trained: true, reused: false, promoted: true, gguf: null, adapter, ollama: null, modelfile: null, llama_server: `${dir}/llama-server.sh`, llama_server_command: `llama-server -m ${b.model_path} --lora ${adapter} --jinja --host 127.0.0.1 --port 8080`, note: null, scorecard_id: 'sc1' };
+  const verdict = { promote: true, gain: 0.31, reasons: ['closed-book went from 42% to 73% on 24 held-out questions', 'Godot tasks: 2 of 4 before, 3 of 4 after'] };
+  st.variants.unshift({ slug: n, name: n, method: 'local-lora', model: { name: p.model.name, path: b.model_path }, model_path: b.model_path, packs: b.packs || [], verdict, updated: output.at, kept: output.promoted, last: output, outputs: { adapter, llama_server: output.llama_server } });
+  if (st.open) st.open.strands.unshift({ id: `v${st.nextId++}`, name: `${n} (variant)`, created: Date.now() / 1000, evidence: { examples: 96, accepted: 96, pairs: 0, docs: 0, qa: 0 }, sources: { captures: [], documents: [] }, config: {}, note: '', models: [p.model.name], fits: {} });
+  return { variant: n, name: n, path: dir, method: 'local-lora', trained: true, reused: false, promoted: true, verdict, output, notes: [],
+    scorecard: { id: 'sc1', conditions: { closed: { accuracy: 10 / 24, correct: 10, n: 24 }, retrieval: { accuracy: 21 / 24, correct: 21, n: 24 }, compiled: { accuracy: 17.5 / 24, correct: 17, n: 24 }, 'compiled+retrieval': { accuracy: 22 / 24, correct: 22, n: 24 } } } };
 }
 
 /* ------------------------------------------------------------------ the benchmark, LoRA, cloud and adapter-eval routes */
@@ -498,6 +542,32 @@ function start(st) {
     return { id, kind, progress: 0, msg: 'starting', done: false, error: null, result: null };
   };
   const pack = (k) => st.packs.find((p) => p.slug === k || p.id === k);
+  // a job that takes `ms`: progress and "eta" from the clock, `result()` at the end; a trace also has "partial"
+  const slow = (kind, ms, result, msgs, words) => {
+    const id = `j${st.nextId++}`;
+    st.jobs[id] = { id, kind, progress: 0, msg: 'starting', done: false, error: null, result: null, eta: null, stoppable: true, _t0: Date.now(), _ms: ms, _result: result, _msgs: msgs || ['Working'], _words: words };
+    return pub(st.jobs[id]);
+  };
+  const pub = (j) => Object.fromEntries(Object.entries(j).filter(([k]) => !k.startsWith('_')));
+  const partial = (j, t) => {
+    const w = j._words, n = Math.max(0, Math.min(w.words.length, Math.floor((t - w.first) / Math.max(1, w.each)) + (t >= w.first ? 1 : 0)));
+    j.partial = { n_prompt: w.n_prompt, pieces: w.words.slice(0, n), text: w.words.slice(0, n).join(''), seconds: w.words.slice(0, n).map((_, i) => +(w.real * (i ? 1 : 3)).toFixed(3)), max_new: w.words.length };
+    j.msg = n ? `Word ${n} of at most ${w.words.length}` : 'Reading the prompt';
+    return n;
+  };
+  const advance = (j) => {
+    if (j.done || j._ms == null) return;
+    const t = Date.now() - j._t0, f = Math.min(1, t / Math.max(1, j._ms));
+    j.progress = +f.toFixed(4); j.eta = +((j._ms - t) / 1000).toFixed(2); j.msg = j._msgs[Math.min(j._msgs.length - 1, Math.floor(f * j._msgs.length))];
+    if (j._words) partial(j, t);
+    if (f >= 1) { j.done = true; j.eta = 0; if (j._error) { j.error = j._error; j.msg = 'failed'; } else { j.result = j._result(); j.msg = 'Done'; } }
+  };
+  // POST /jobs/{id}/stop: the job ends early, "stopped", with what it has (a trace keeps its words)
+  const stop = (j) => {
+    advance(j);
+    if (!j.done) { const n = j._words ? partial(j, Date.now() - j._t0) : 0; Object.assign(j, { done: true, stopped: true, eta: 0, msg: 'Stopped', result: j._words && n ? j._result(n) : null }); }
+    return pub(j);
+  };
 
   const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://x'), p = u.pathname;
@@ -524,9 +594,17 @@ function start(st) {
     if (req.method === 'POST' && st.helperDelayMs && (p === '/teacher' || p === '/reader' || /^\/packs\/[^/]+\/helpers$/.test(p))) await wait(st.helperDelayMs);
     if (req.method === 'POST' && p === '/helpers/models') { const sv = SERVERS[String(b.base_url || '').trim().replace(/\/+$/, '')]; if (sv && sv.delayMs) await wait(sv.delayMs); }
     if (req.method === 'GET') {
-      if (p === '/status') return send(200, { state: 'idle', msg: 'No model loaded', progress: 0, model: null });
+      if (p === '/status') {
+        if (st.load) {
+          const f = (Date.now() - st.load.t0) / Math.max(1, st.loadMs);
+          if (f >= 1) { st.open = BIG.openModel(st.load.kind); st.load = null; } else return send(200, { state: 'loading', msg: f < 0.5 ? `loading weights ${Math.round(80 * f)}/40` : 'Warming up: measuring how fast it runs here', progress: +f.toFixed(3), model: null, plan_text: (BIG.PLANS[st.load.kind] || {}).text || null });
+        }
+        if (st.open) return send(200, { state: 'ready', msg: `${st.open.m.name} loaded on mps`, progress: 1, model: st.open.m.name, gpu_bytes: st.open.m.big ? 21.3e9 : 4.6e9, jobs: [], n_edits: 0, pid: 1 });
+        return send(200, { state: 'idle', msg: 'No model loaded', progress: 0, model: null });
+      }
+      const mr = BIG.modelRoutes(st, 'GET', p, u, null, slow); if (mr) return send(...mr);
       if (p === '/structure') return send(400, { error: 'No model loaded' });
-      if (p === '/models') return send(200, st.models);
+      if (p === '/models') return send(200, st.models.map((m) => (st.open && st.open.m.path === m.path ? { ...m, loaded: true } : m)));
       if (p === '/models/folders') return send(200, { known: [], custom: [] });
       if (p === '/packs') return send(200, { packs: st.packs.map(summary), roots: ['/home/me/KnowledgePacks'], home: '/home/me/KnowledgePacks' });
       if (p === '/variants') return send(200, { variants: st.variants });
@@ -542,17 +620,33 @@ function start(st) {
       if ((m = /^\/jobs\/([^/]+)$/.exec(p))) {
         const j = st.jobs[decodeURIComponent(m[1])];
         if (!j) return send(500, 'Internal Server Error', 'text/plain');
-        if (!j.done && --j._left <= 0) {
+        advance(j);
+        if (!j.done && j._ms == null && --j._left <= 0) {
           j.done = true; j.progress = 1;
           if (j._error) { j.error = j._error; j.msg = 'failed'; } else { j.result = typeof j._result === 'function' ? j._result() : j._result; j.msg = 'done'; }
         }
-        return send(200, Object.fromEntries(Object.entries(j).filter(([k]) => !k.startsWith('_'))));
+        return send(200, pub(j));
       }
       return send(404, { detail: 'Not Found' });
     }
+    if (p === '/load') {
+      const kind = Object.keys(BIG.MODELS).find((k) => BIG.MODELS[k].path === b.path || BIG.MODELS[k].name === b.name);
+      if (!kind) return send(400, { error: `File not found: ${b.path || b.name}` });
+      st.open = null; st.load = { kind, t0: Date.now() }; return send(200, { state: 'loading', msg: 'Reading GGUF', progress: 0.02 });
+    }
+    if ((m = /^\/jobs\/([^/]+)\/stop$/.exec(p))) {
+      const j = st.jobs[decodeURIComponent(m[1])];
+      return st.noStop ? send(404, { detail: 'Not Found' }) : j ? send(200, stop(j)) : send(500, 'Internal Server Error', 'text/plain');
+    }
+    const mr = BIG.modelRoutes(st, 'POST', p, u, b, slow); if (mr) return send(...mr);
     const r3 = newerRoutes(st, 'POST', p, u, b, job, pack); if (r3) return send(...r3);
     const rh = helperRoutes(st, 'POST', p, u, b, pack); if (rh) return send(...rh);
+    if (p === '/variants/plan') await wait(st.planDelayMs);
     if (p === '/variants/plan') return b.model_path ? send(200, plan(st, b)) : send(400, { error: 'model_path is required' });
+    if (p === '/variants/build' && plan(st, b).method === 'local-lora') {
+      if (st.buildError) return send(200, job('variant', null, st.buildError));
+      return send(200, slow('variant-build', st.buildMs || 400, () => bigBuild(st, b), ['combined 1 pack: 1874 facts, 96 behaviours, 120 tests', 'Finding where to train', 'Training: step 214 of 600', 'Asking 24 held-out questions', 'Writing the adapter']));
+    }
     if (p === '/variants/explain') {
       await wait(st.explainDelayMs);
       return send(200, { text: `You're making your own version of ${((b.plan || {}).model || {}).name}.` });
@@ -605,9 +699,10 @@ async function startEngine() {
   return {
     state, port, url: `http://127.0.0.1:${port}`,
     reset() { const fresh = initialState(); for (const k of Object.keys(state)) delete state[k]; Object.assign(state, fresh); },
+    open(kind, labeled) { state.open = kind ? BIG.openModel(kind) : null; if (labeled) BIG.label(state.open); return state.open; },
     posts(re) { return state.log.filter((x) => re.test(x.path)); },
     close() { return new Promise((r) => server.close(() => r())); },
   };
 }
 
-module.exports = { startEngine, DRM_MESSAGE };
+module.exports = { startEngine, DRM_MESSAGE, BIG };

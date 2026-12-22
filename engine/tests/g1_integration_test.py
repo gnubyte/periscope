@@ -1011,7 +1011,7 @@ class VariantTest(Env):
         self.assertFalse(info["supported"]["compile"])
         self.assertIn("qwen4exp", " ".join(info["supported"]["reasons"]))
         rc, out, _ = self.cli("variant", "inspect", self.glm)
-        self.assertIn("compile (train the packs into the weights here): no", out)
+        self.assertIn("train it here: no", out)                  # these two files hold none of their layers
         self.assertIn("retrieval", out)
         p = self.cli_json("variant", "plan", self.qwen4, "--packs", "taste", "--no-check")
         self.assertEqual(p["method"], "retrieval")

@@ -1,12 +1,52 @@
 # Private versions of Qwen4 and GLM-5.3-Flash, made from your knowledge packs
 
 This guide takes what your knowledge packs hold (confirmed facts, accepted answers, corrected pairs) and makes it a
-permanent part of the two models you run on your DGX Spark:
+permanent part of Qwen4 35B-A3B and GLM-5.3-Flash. There are two ways:
+
+| | On this computer (`local-lora`) | On another machine (`external-lora`) |
+| :--- | :--- | :--- |
+| What it needs | the GGUF you downloaded and a Mac with 16 GB or more | a DGX Spark (Qwen4), or rented GPUs (GLM, or a 16-bit LoRA of Qwen4) |
+| Who does the work | Periscope: `variant build` trains, tests and decides | you, with a recipe folder Periscope writes: copy, train, convert, serve, `lora eval` |
+| How long | minutes to a night for Qwen4, hours to days for GLM, as estimated for your computer before it starts | often faster to train, plus the copying, converting and restarting |
+| What you get | a small adapter that llama-server loads next to the same GGUF | the same for Qwen4; for GLM a merged model in EXL3 that TensorFold serves |
+| Your packs' text | stays on this computer | stays on your machines with a Spark; goes to the rented box or service otherwise |
+| Best when | this computer can be busy for that long: start here | it can't, or you serve GLM from a Spark with TensorFold, which doesn't load adapters |
+
+## On this computer
+
+```bash
+python -m periscope.packs variant inspect ~/models/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00003.gguf
+python -m periscope.packs variant plan ~/models/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00003.gguf --packs godot-4,game-feel \
+    --name glm-godot
+python -m periscope.packs variant build glm-godot --model ~/models/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00003.gguf \
+    --packs godot-4,game-feel
+python -m periscope.packs variant show glm-godot
+```
+
+`inspect` and `plan` say what it takes before anything runs; `build` ends with KEEP, the adapter and the llama-server
+command that loads it, or DON'T KEEP and why. Each step is explained in
+[teach-your-models.md](teach-your-models.md#8-qwen4-and-glm-53-flash-an-adapter-trained-here), and which file to download
+and how long each size of Mac takes in the [README](../README.md#qwen4-and-glm-53-flash-on-a-macbook-pro).
+
+To shorten it: fewer steps (`--steps 40`), fewer questions (`--questions 12`), no Godot tasks (`--godot-tasks 0`), or a
+smaller quantization of the model. The verdict is then based on less.
+
+- **[verified here]** on tiny random models of both architectures: training, the gradients against transformers' own,
+  the verdict, the adapter, and llama.cpp giving the same answers with it.
+- **[estimate]** every time and speed, until the model is open on your computer and measured.
+- **Not run anywhere yet**: the real files, a MacBook Pro.
+
+An adapter made this way goes with the exact weights it was trained on. llama-server loads it wherever that GGUF is
+served, a Spark included.
+
+## On another machine
+
+The rest of this guide is the second way:
 
 - **Qwen4 35B-A3B**: trained **on the Spark itself** with Unsloth on the GGUF you already serve (route `gguf`), and
   served by llama.cpp with the adapter loaded next to that GGUF. A 16-bit LoRA (route `lora16`) needs about 130-134 GB,
   more than one Spark, so it is for a rented H200 141GB (or 2x H100 80GB).
-- **GLM-5.3-Flash**: trained **on rented GPUs** (it is far too big to train on one Spark), merged into the weights,
+- **GLM-5.3-Flash**: trained **on rented GPUs** (a 16-bit LoRA of it doesn't fit one Spark), merged into the weights,
   requantized to EXL3 and served **on one Spark** by your `glm-5.3-flash-1210-dgx-spark` checkout.
 
 Both end the same way: Periscope scores the new model against the old one on the packs' held-out tests (and Godot
@@ -34,7 +74,8 @@ bf16 **[docs: Hugging Face's Qwen4 blog, https://raw.githubusercontent.com/huggi
 With the frozen PLE table kept off the GPU it is about 84 GB, but `train_lora.py` doesn't do that by itself, and on
 the Spark it gains nothing (the CPU and the GPU share one memory).
 
-Contents: [The whole path](#the-whole-path) · [Step 0: benchmark first](#step-0-benchmark-first-you-may-not-need-weights) ·
+Contents: [On this computer](#on-this-computer) · [On another machine](#on-another-machine) ·
+[The whole path](#the-whole-path) · [Step 0: benchmark first](#step-0-benchmark-first-you-may-not-need-weights) ·
 [What runs where](#what-runs-where) · [Privacy](#your-data-stays-private) ·
 [Step 1: export](#step-1-export-the-training-data) · [Step 2: the recipe](#step-2-make-the-recipe) ·
 [Qwen4 on one Spark](#qwen4-35b-a3b-on-one-spark) · [Check parity first](#check-that-llamacpp-computes-qwen4-the-way-transformers-does) ·
@@ -44,6 +85,8 @@ Contents: [The whole path](#the-whole-path) · [Step 0: benchmark first](#step-0
 [What was checked](#what-was-checked-and-what-wasnt) · [Sources](#sources)
 
 ## The whole path
+
+The one to another machine, that is; on this computer it is the commands [above](#on-this-computer).
 
 ```
  your machine (Periscope + packs)         DGX Spark                                rented GPU box (GLM only)
@@ -64,16 +107,14 @@ Contents: [The whole path](#the-whole-path) · [Step 0: benchmark first](#step-0
  6. KEEP → leave it in place.  DON'T KEEP → take it out (no --lora / variant.sh stock); the pack stays.
 ```
 
-The rented boxes are optional for Qwen4 (only the `lora16` and `merge` routes need one) and required for GLM.
+The rented boxes are optional for Qwen4 (only the `lora16` and `merge` routes need one) and part of this path for GLM.
 `lora cloud` rents them for you, with a plan you approve: [cloud-training.md](cloud-training.md).
 
 The pack is the asset. The adapter, the merged model and the EXL3 folder are caches built from it for one base
 model: when a better base comes out, you rebuild them from the same packs
 ([Rebuilding on a newer base](#rebuilding-on-a-newer-base)).
 
-Periscope's own `compile` and `variant build` can't train these two models in place (they become *retrieval*
-variants: the packs' facts in every chat). This guide is the route that changes their weights, with outside
-trainers. A variant can record it too ([As a variant](#as-a-variant-the-same-path-recorded)).
+A variant can record this path too ([As a variant](#as-a-variant-the-same-path-recorded)).
 
 ## Step 0: benchmark first (you may not need weights)
 
@@ -131,7 +172,7 @@ than from training.
 | 4: make it servable | the Spark: `convert_lora_to_gguf.py` + `lora fuse` (adapter routes), or `lora merge` + `convert_hf_to_gguf.py` + `llama-quantize` (merge route) | `lora merge` (on the box or the Spark), EXL3 conversion with exllamav3 (easier on the box: x86_64 wheels), then only the ~95 GiB EXL3 folder comes back |
 | serve | `llama-server -m BASE.gguf --lora adapter-fused.gguf` (your Spark Swapper card, with an override); `parity_check.py` once, before you trust a comparison | your GLM repo: `./scripts/variant.sh use DIR NAME`, `./start.sh restart` |
 
-Why GLM can't train on one Spark: TensorFold (the engine your GLM repo serves with) has no LoRA or training path
+Why GLM's 16-bit LoRA can't train on one Spark: TensorFold (the engine your GLM repo serves with) has no LoRA or training path
 **[docs: your GLM repo's README]**; Unsloth says bitsandbytes 4-bit QLoRA isn't supported for MoE models
 **[docs: Unsloth, via search results; not re-read here]**, which leaves a 16-bit LoRA on 320B parameters, about
 640 GB of bf16 weights **[estimate: 320B x 2 bytes]**, five times the Spark's 128 GB.
@@ -800,8 +841,8 @@ One evaluation runs at a time, and not beside a Godot benchmark or a compile.
 ## As a variant: the same path, recorded
 
 A variant ([teach-your-models.md](teach-your-models.md#7-variants-your-own-version-of-a-model-file)) can carry this
-path for you. `variant plan` on a Qwen4 or GLM-5.3-Flash file offers the `external-lora` method next to retrieval
-(a retrieval plan already lists the LoRA steps); ask for it with `--method external-lora` (`variant plan`,
+path for you. `variant plan` on a Qwen4 or GLM-5.3-Flash file plans the training on this computer unless you ask for
+another way: `--method external-lora` (`variant plan`,
 `explain`, `build`, `rebuild`; with `--base-hf` and `--lora-route`), or `"method": "external-lora"` in
 `POST /variants/plan` and `POST /variants/build`:
 
@@ -832,6 +873,7 @@ are blocked: `lora eval` needs `--allow-hosted` for that, which the plan never p
 
 | Step | Memory | Time | Source |
 | :--- | :--- | :--- | :--- |
+| Either model on this computer (`local-lora`) | what the Mac has, 16 GB or more: the rest of the file is read as it is needed | `variant inspect` works it out for your computer | **[estimate]**, see the [README](../README.md#how-fast-and-what-it-takes) |
 | Qwen4 with Unsloth on the GGUF you serve (`gguf`), on the Spark | ~8 GB of GPU memory for UD-Q4_K_XL with offload | not given | **[docs: Unsloth's Qwen4 guide, via search results; check on your Spark]** |
 | Qwen4 16-bit LoRA, PEFT (`lora16`), on a rented box | ~112 GB of bf16 weights (all ~56B parameters, the PLE table included) plus activations and a small optimizer state: ~130-134 GB, so one H200 141GB (tight) or two 80/96 GB GPUs; ~84 GB with the PLE table kept off the GPU (not done by `train_lora.py`) | ~0.21 GPU-hours on H100/H200 for 10M training tokens (5,000 chats of ~1,000 tokens, 2 epochs): 6 x 3.8B active x 1e7 = 2.28e17 FLOPs at 30% of 989 TFLOPS, so ~6.4 min on two GPUs | **[estimate]**: `cloud_train.estimate(recipe, gpu="h100")` (Qwen4's counts come from its model facts). MoE training often runs slower than 30% |
 | Qwen4 16-bit LoRA with Unsloth | ~73 GB quoted: about the main weights alone (35B x 2 bytes), so read it as the PLE-offloaded figure | not given | **[docs: Unsloth's Qwen4 guide, via search results]** |
@@ -850,7 +892,8 @@ with the recipe's attention-only targets) and the EXL3 folder plus its work fold
 ## Rebuilding on a newer base
 
 An adapter is tied to the exact weights it was trained on. The packs aren't, so rebuilding is mostly rerunning the
-steps:
+steps. One made on this computer is one command: `python -m periscope.packs variant rebuild glm-godot --model NEW.gguf`.
+For the others:
 
 | What changed | What to do |
 | :--- | :--- |
@@ -895,6 +938,7 @@ Keep each recipe folder: `recipe.json` (packs and versions, the base's fingerpri
 
 | Step | Verified here on a tiny model | From official docs | Check on your Spark (or GPU box) |
 | :--- | :--- | :--- | :--- |
+| Training on this computer (`local-lora`) | inspect, plan, build, KEEP and DON'T KEEP, adapter, rebuild, on tiny random models of both architectures in one file and in parts; gradients against transformers; the adapter in llama.cpp | — | the real files on your Mac: speed, memory, how much it helps |
 | Export | schema, holdout, control leaks, replay, determinism across processes, `datasets` loads both formats, TRL SFT and DPO run on it with zero sockets | Unsloth/axolotl/LLaMA-Factory accept the alpaca and sharegpt layouts | — |
 | Recipe | folder layout, routes, README, folder safety, architecture from GGUF headers, `recipe.env` survives remakes | — | the paths on your machines |
 | Layer selection | full-size Qwen4-Exp and GLM-5.3-Flash classes (transformers 5.27.1) on the meta device: attention trained, experts/engram/vision/head frozen | Unsloth's Qwen4 guide: attention-only, experts/engram/vision frozen (via search results) | the real checkpoint's module names (`--list-modules`) |

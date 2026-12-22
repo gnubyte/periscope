@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from ..packs.engram_addr import EngramSpec, row_ids
-from .common import DENSE_GROUPS, BigModel, rms
+from .common import DENSE_GROUPS, BigModel, Memory, rms
 
 ENGRAM = "per_layer_token_embd"
 CHUNK = 64              # tokens per block of the DeltaNet recurrence (a power of two)
@@ -33,8 +33,9 @@ GROUP_ROWS = 8192       # rows (the ones that fill up an expert's share included
 
 
 @dataclass
-class State:
+class State(Memory):
     """What a sequence leaves behind. Tensors in here are replaced, never written to, so a clone shares them."""
+    LAYERS = ("kv", "conv", "ssm", "idx")
     pos: int = 0
     kv: dict = field(default_factory=dict)      # layer -> (k [S, KV, HD], v [S, KV, HD])
     conv: dict = field(default_factory=dict)    # layer -> last (kernel - 1) inputs of the DeltaNet's convolution
@@ -44,9 +45,9 @@ class State:
     toks: tuple = ()                            # last (n-gram size - 1) token ids: the next chunk's hashes need them
     rows: object = None                         # engram rows of the tokens being run
 
-    def clone(self):
-        return State(self.pos, dict(self.kv), dict(self.conv), dict(self.ssm), dict(self.idx), self.gram, self.toks,
-                     self.rows)
+    def done(self):
+        super().done()
+        self.rows = None
 
 
 def causal_conv(x, w, hist, dil=1):
@@ -345,19 +346,17 @@ class Qwen4Exp(BigModel):
         return (n @ self.dn_member if self.recur[l] else n).sqrt()
 
     # ------------------------------------------------------------------ the engram
-    def start(self, ids, st):
-        ids = [int(i) for i in ids]
+    def begin(self, ids, st):
         if self.engram:
-            seq = list(st.toks) + ids
+            seq = list(st.toks) + [int(i) for i in ids]
             st.rows = row_ids(self.engram, seq)[len(st.toks):]          # [T, engram heads]
             st.toks = tuple(seq[len(seq) - min(len(seq), self.engram.ngram_size - 1):])
-        return self.embed(ids)[:, None].expand(-1, self.hc, -1)
 
     def add_engram(self, l, x, st):
         """x plus what the engram recalls for each token's n-grams: a value gated per stream by how well the stream
         matches the rows' key, and the same through a causal convolution over the last tokens."""
         T, sh = x.shape[0], (self.hc, self.D)
-        e = self.W[f"{ENGRAM}.weight"].full(torch.from_numpy(st.rows)).reshape(T, -1)
+        e = self.W[f"{ENGRAM}.weight"].full(torch.from_numpy(st.rows[st.at:st.at + T])).reshape(T, -1)
         if f"{ENGRAM}.scale" in self.W:
             e = e * self.W[f"{ENGRAM}.scale"]
         key = rms(self.w(l, "ple_key.weight").mm(e).view(T, *sh), self.vec(l, "ple_norm_key.weight").view(sh), self.eps)
@@ -388,7 +387,7 @@ class Qwen4Exp(BigModel):
         T, k = h.shape[0], self.qsa_budget // r
         if keys.shape[0] <= k:
             return None
-        pos = torch.arange(st.pos, st.pos + T, device=h.device)
+        pos = torch.arange(st.pos + st.at, st.pos + st.at + T, device=h.device)
         q = self.w(l, "indexer.q_proj.weight").mm(h).view(T, self.qsa_heads, self.qsa_dim)
         q = self.rope(rms(q, self.vec(l, "indexer.q_norm.weight"), self.eps), pos)
         done, blocks, picks = (pos + 1) // r, torch.arange(keys.shape[0], device=h.device), []
@@ -405,7 +404,7 @@ class Qwen4Exp(BigModel):
         else:
             qg, k, v = (self.w(l, f"attn_{n}.weight").mm(h) for n in "qkv")
         qg, k, v = qg.view(T, H, 2 * HD), k.view(T, KV, HD), v.view(T, KV, HD)       # q and its gate, per head
-        pos = torch.arange(st.pos, st.pos + T, device=h.device)
+        pos = torch.arange(st.pos + st.at, st.pos + st.at + T, device=h.device)
         q = self.rope(rms(qg[..., :HD], self.vec(l, "attn_q_norm.weight"), self.eps), pos)
         k = self.rope(rms(k, self.vec(l, "attn_k_norm.weight"), self.eps), pos)
         if l in st.kv:
@@ -458,48 +457,29 @@ class Qwen4Exp(BigModel):
         return rms(o.transpose(0, 1), self.vec(l, "ssm_norm.weight"), self.eps) * torch.sigmoid(z.view(T, Hv, d))
 
     # ------------------------------------------------------------------ experts
-    def route(self, l, h, ivs=()):
-        """Router: dense per-expert weights [T, E] (zero for experts not picked), the picks and their weights."""
+    def route(self, l, h, ivs=(), topi=None):
         p = self.route_ivs(self.w(l, "ffn_gate_inp.weight").mm(h), ivs).softmax(-1)
-        topv, topi = p.topk(self.top_k, -1)
+        topi = p.detach().topk(self.top_k, -1).indices if topi is None else topi
+        topv = p.gather(1, topi)
         wts = topv / topv.sum(-1, keepdim=True).clamp_min(6.103515625e-5) * self.exp_scale
         return torch.zeros_like(p).scatter(1, topi, wts), topi, wts
 
-    def expert(self, l, e, x):
-        """What expert e of layer l makes of x [n, D]."""
-        g, u = self._gate_up(l, lambda W: W.mm(int(e), x))
-        return self.w(l, "ffn_down_exps.weight").mm(int(e), F.silu(g) * u)
-
-    def _gate_up(self, l, mm):
+    def gate_up(self, l):
         """The gate and up projections, whether the file keeps them apart or as one [gate | up] tensor."""
-        if self.has(l, "ffn_gate_up_exps.weight"):
-            return mm(self.w(l, "ffn_gate_up_exps.weight")).chunk(2, -1)
-        return mm(self.w(l, "ffn_gate_exps.weight")), mm(self.w(l, "ffn_up_exps.weight"))
+        return (self.w(l, "ffn_gate_up_exps.weight"),) if self.has(l, "ffn_gate_up_exps.weight") else super().gate_up(l)
 
-    def moe_block(self, l, h, ivs):
+    def picks(self, topi):
         """Experts run in groups: they are read, expanded and multiplied together, which is what a GPU is good at."""
-        dense, topi, wts = self.route(l, h, ivs)
-        scale = {iv.idx: iv.k for iv in ivs if iv.kind == "ffn" and iv.mode == "scale"}
-        names = [n for n in ("ffn_gate_up_exps.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight",
-                             "ffn_down_exps.weight") if self.has(l, n)]
-        wts, out = F.pad(wts.flatten(), (0, 1)), torch.zeros_like(h)               # [-1]: the weight of filler rows
-        groups = list(group_picks(topi.cpu()))                    # the only wait for the device in this layer
-        for i, (es, at, rows) in enumerate(groups):
-            self.store.prefetch([(f"blk.{l}.{n}", e) for g in groups[i: i + 2] for n in names for e in g[0]])
-            at, rows = at.to(h.device), rows.to(h.device)
-            x = h[rows]                                                            # [experts, rows, D]
-            g, u = self._gate_up(l, lambda W: W.mm_many(es, x))
-            y = self.w(l, "ffn_down_exps.weight").mm_many(es, F.silu(g) * u) * wts[at][..., None]
-            if any(e in scale for e in es):
-                y = y * y.new_tensor([scale.get(e, 1.0) for e in es])[:, None, None]
-            out = out.index_add(0, rows.flatten(), y.flatten(0, 1))
-        if self.has(l, "ffn_up_shexp.weight"):
-            s = F.silu(self.w(l, "ffn_gate_shexp.weight").mm(h)) * self.w(l, "ffn_up_shexp.weight").mm(h)
-            gate = torch.sigmoid(h @ self.vec(l, "ffn_gate_inp_shexp.weight").view(-1, 1))
-            out = out + self.w(l, "ffn_down_shexp.weight").mm(s) * gate
-        return out, dense, dense
+        return list(group_picks(topi))
 
-    def dense_block(self, l, h, ivs):
+    def shared(self, l, h):
+        if not self.has(l, "ffn_up_shexp.weight"):
+            return None
+        s = F.silu(self.w(l, "ffn_gate_shexp.weight").mm(h)) * self.w(l, "ffn_up_shexp.weight").mm(h)
+        gate = torch.sigmoid(h @ self.vec(l, "ffn_gate_inp_shexp.weight").view(-1, 1))
+        return self.w(l, "ffn_down_shexp.weight").mm(s) * gate
+
+    def dense_ffn(self, l, h, ivs):
         act = F.silu(self.w(l, "ffn_gate.weight").mm(h)) * self.w(l, "ffn_up.weight").mm(h)
         G, perm = self.ffn_group, self.ffn_perm[l] if self.ffn_perm is not None else None
         for iv in ivs:
@@ -526,10 +506,9 @@ class Qwen4Exp(BigModel):
         return self.w(l, "ffn_down.weight").mm(x)[0]
 
     # ------------------------------------------------------------------ one layer
-    def step(self, l, x, st, ivs, hooks, bypass=False):
-        """One layer. What the mixer and the FFN "wrote" is measured on the streams' mean: a block's output times the
-        average weight with which the streams take it, so resid[l + 1] - resid[l] = mixer + FFN (+ engram, + steer)."""
-        T = x.shape[0]
+    # What the mixer and the FFN "wrote" is measured on the streams' mean: a block's output times the average weight with
+    # which the streams take it, so resid[l + 1] - resid[l] = mixer + FFN (+ engram, + steer).
+    def mix(self, l, x, st, ivs, hooks, off=False):
         if self.engram and l == self.engram.layer:
             x = self.add_engram(l, x, st)
         h, w = self.mix_in(l, x, "attn")
@@ -539,17 +518,14 @@ class Qwen4Exp(BigModel):
             out, o, att = self.attn_block(l, h, st, ivs, "attn" in hooks)
             if "attn" in hooks:
                 hooks["attn"](l, att)
-        if bypass:
-            z = torch.zeros_like(h)
-            return x, z, x.new_zeros(T, self.n_mix), z, x.new_zeros(T, self.n_ffn_groups)
+        if off:
+            return x, None, None
         if "mixer" in hooks:
-            hooks["mixer"](l, o.reshape(T, -1))
-        x = x + out[:, None] * w[..., None]
-        mo = out * w.mean(1, keepdim=True)
-        h2, w = self.mix_in(l, x, "ffn")
-        if "ffn_in" in hooks:
-            hooks["ffn_in"](l, h2)
-        out, fcomp, act = (self.moe_block if self.has(l, "ffn_gate_inp.weight") else self.dense_block)(l, h2, ivs)
-        if "ffn" in hooks:
-            hooks["ffn"](l, act)
-        return x + out[:, None] * w[..., None], mo, self.mixer_comp(l, o), out * w.mean(1, keepdim=True), fcomp
+            hooks["mixer"](l, o.reshape(len(x), -1))
+        return x + out[:, None] * w[..., None], out * w.mean(1, keepdim=True), self.mixer_comp(l, o)
+
+    def enter(self, l, x):
+        return self.mix_in(l, x, "ffn")
+
+    def leave(self, x, w, out):
+        return x + out[:, None] * w[..., None], out * w.mean(1, keepdim=True)

@@ -17,9 +17,15 @@ What it trains on: confirmed behaviours (an accepted answer to its conversation;
 pair) and confirmed facts, turned into questions and statements from the pack's usage corpus (augment.py), or from
 the fact itself when there is no corpus. Facts are the weaker part: fine-tuning on facts a model doesn't know can
 raise hallucination, so the scorecard — not the loss curve — decides whether a compile is kept.
+
+On the big families (Qwen4, GLM-5.3-Flash; periscope/big) every pass over the model costs a read of its whole file, so
+each one is shared: training takes several examples per step, and `local_server` answers all the questions of a
+scorecard side by side. `plan_compile` says beforehand how long it will take, a compile that was interrupted goes on where
+it was when it is started again, and `promote` writes an adapter of a few dozen MB instead of a second copy of the model.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import shutil
@@ -27,6 +33,7 @@ import socket
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -113,26 +120,56 @@ def _job_like(job):
     return job if job is not None else SimpleNamespace(msg="", progress=0.0)
 
 
+def _settings(E, cfg: dict | None, examples: list[dict]) -> dict:
+    """What a pack asks for beyond strands.defaults. The big families' steps follow from the examples, the batch and
+    the memory there is (strands.settings)."""
+    cfg = dict(cfg or {})
+    if not getattr(E.model, "big", False):
+        cfg.setdefault("steps", max(60, min(600, 2 * len(examples))))
+    return cfg
+
+
+def plan_compile(E, pack: Pack, cfg: dict | None = None) -> dict:
+    """What compiling this pack comes to on the open model before it starts: strand_jobs.plan_training's {"steps",
+    "batch", "examples", "held_out", "seconds": [low, high] (None: minutes), "text", "measured"}."""
+    from ..strand_jobs import plan_training
+    E.require()
+    examples, _ = examples_from_pack(pack)
+    if not examples:
+        raise RuntimeError(f"Nothing to compile in “{pack.name}”: confirm some facts or add behaviours first.")
+    return plan_training(E, examples, _settings(E, cfg, examples))
+
+
 def compile_pack(E, pack: Pack, cfg: dict | None = None, job=None, log=None) -> dict:
     """Train the pack into the loaded model as a strand (left live), record it in the pack, and return its config.
 
     `cfg`: rank (8), alpha (16), steps (2 per example, 60-600), lr (3e-4), beta (0.1, the DPO weight on pairs),
-    layers ("auto": the projections the gradient probe ranks highest), max_len (384), probe (6)."""
+    layers ("auto": the projections the gradient probe ranks highest), max_len (384), probe (6), targets ("output"; or
+    "mixer", more matrices of each layer). The big families have defaults of their own (strands.defaults), and "fresh":
+    true to start over where an interrupted compile would go on.
+
+    "training" in the result says what came of it: loss before and after, on held-out examples too, whether it
+    "learned" anything, and "text". If the job was stopped, what was learned so far is kept as the strand (live), and
+    the stop is passed on to the caller."""
     from .. import strands as st
-    from ..strand_jobs import _fit
+    from ..strand_jobs import _finished, _fit, _new_fit
     log = log or (lambda s: None)
     E.require()
     examples, counts = examples_from_pack(pack)
     if not examples:
         raise RuntimeError(f"Nothing to compile in “{pack.name}”: confirm some facts or add behaviours first.")
-    cfg = dict(cfg or {})
-    cfg.setdefault("steps", max(60, min(600, 2 * len(examples))))
+    cfg = _settings(E, cfg, examples)
     job = _job_like(job)
     store = _strands(E)
     sig = st.model_signature(E.model, E.gf, E.model_name, edits=(E.project or {}).get("edits"))
     key = st.sig_key(sig)
     log(f"compiling {pack.name} v{pack.version} ({len(examples)} examples) into {E.model_name}")
-    lws, curve, analysis, steer = _fit(E, job, examples, cfg, None)
+    if getattr(E.model, "big", False):
+        log(plan_compile(E, pack, cfg)["text"])
+    fit = _fit(E, job, examples, cfg, {"kind": "pack", "name": pack.name, "pack": str(pack.path)})
+    cfg.pop("fresh", None)
+    lws, curve, analysis, steer, trained = (fit[k] for k in ("lws", "curve", "analysis", "steer", "report"))
+    log(trained["text"])
     sid = pack.meta.get("strand_id")
     try:
         s = store.get(sid) if sid else None
@@ -146,14 +183,13 @@ def compile_pack(E, pack: Pack, cfg: dict | None = None, job=None, log=None) -> 
     s["evidence"] = {"examples": len(examples), **counts, "pack_version": pack.version}
     s["config"] = cfg
     s["analysis"] = {"model": key, **analysis}
-    s.setdefault("fits", {})[key] = {"signature": sig, "targets": analysis["targets"], "rank": one.r, "alpha": one.alpha,
-                                     "curve": curve, "created": time.time(), "how": "compiled from pack",
-                                     "pack_version": pack.version}
+    s.setdefault("fits", {})[key] = {**_new_fit(sig, fit, "compiled from pack"), "pack_version": pack.version}
     store.write_examples(sid, examples)
     store.save_delta(sid, key, lws)
     if steer is not None:
         store.save_steer(sid, key, steer)
     store.save(s)
+    _finished(fit)
     E.strand_live = {"id": sid, "key": key, "k": 1.0}
     if pack.meta.get("strand_id") != sid:
         pack.set_meta(by="periscope", strand_id=sid)
@@ -167,9 +203,12 @@ def compile_pack(E, pack: Pack, cfg: dict | None = None, job=None, log=None) -> 
               "model_path": (E.model_info or {}).get("path"), "fingerprint": fp_id, "strand_id": sid, "fit_key": key,
               "targets": analysis["targets"], "rank": one.r, "alpha": one.alpha, "cfg": cfg, "counts": counts,
               "examples": len(examples), "loss": {"first": curve[0] if curve else None, "last": curve[-1] if curve else None},
-              "created": now_iso()}
+              "settings": fit["settings"], "training": trained, "created": now_iso()}
     (out / "config.json").write_text(json.dumps(config, indent=1))
     log(f"compiled: {len(analysis['targets'])} projections, loss {config['loss']['first']} → {config['loss']['last']}")
+    if trained["stopped"]:
+        log("Stopped. What it learned so far is kept as a strand and is live; compile again to go on from there.")
+        st._check(job)                                     # the scoring that would follow is stopped too
     return {**config, "path": str(out)}
 
 
@@ -237,16 +276,26 @@ def verdict(card: dict, margin: float = PROMOTE_MARGIN) -> dict:
 
 
 def score_compiled(pack: Pack, url: str, model_name: str, fingerprint: str | None = None, judge=None,
-                   limit: int | None = None, parallel: int = 2, save: bool = True, log=None) -> dict:
+                   limit: int | None = None, parallel: int | None = None, save: bool = True, log=None) -> dict:
     """Test the base model and the model with its live strand against the pack (through an OpenAI-style endpoint on
     the engine — see local_server), merge the two cards and add a verdict. Saved into the pack (and next to the
-    compiled delta) when `save`."""
-    base_t = evaluate.Target(base_url=url, model=model_name)
-    comp_t = evaluate.Target(base_url=url, model=model_name + "@compiled")
-    base = evaluate.score(pack, base_t, conditions=("closed", "retrieval"), judge=judge, limit=limit, parallel=parallel,
-                          save=False, fingerprint=fingerprint, log=log)
-    comp = evaluate.score(pack, comp_t, conditions=("closed", "retrieval"), judge=judge, limit=limit, parallel=parallel,
-                          save=False, fingerprint=fingerprint, base_card=base, log=log)
+    compiled delta) when `save`. `parallel`: questions in flight at once (default: 2, or as many as `local_server` of a
+    big model answers side by side)."""
+    beside = _BESIDE.get(url)
+    parallel = parallel or (2 if beside is None else beside.most)
+    more = {} if beside is None else {"timeout": 7 * 86400.0}          # its answers come when they come
+    base_t = evaluate.Target(base_url=url, model=model_name, **more)
+    comp_t = evaluate.Target(base_url=url, model=model_name + "@compiled", **more)
+
+    def ask(target, **kw):
+        try:
+            return evaluate.score(pack, target, conditions=("closed", "retrieval"), judge=judge, limit=limit, parallel=parallel,
+                                  save=False, fingerprint=fingerprint, log=log, **kw)
+        finally:
+            if beside is not None:
+                beside.stop_if_asked()               # a stop, not the questions it left unanswered
+    base = ask(base_t)
+    comp = ask(comp_t, base_card=base)
     card = _merge_cards(base, comp)
     card["kind"] = "compile"
     card["verdict"] = verdict(card)
@@ -264,17 +313,33 @@ def score_compiled(pack: Pack, url: str, model_name: str, fingerprint: str | Non
 # ---------------------------------------------------------------------------------------------------- promote
 
 
-def promote(E, pack: Pack, out_name: str, register: bool = True) -> dict:
-    """Make the pack a permanent part of the model: merge its strand into the weights (as Periscope edits) and export
-    a new GGUF (registered with Ollama unless `register=False`). The original model file is never changed."""
+def promote(E, pack: Pack, out_name: str, register: bool = True, form: str | None = None) -> dict:
+    """Make the pack a permanent part of the model. The original model file is never changed.
+
+    `form` "full" (the default for the small families): merge its strand into the weights (as Periscope edits) and
+    export a new GGUF, registered with Ollama unless `register=False`. "adapter" (the default for the big ones, whose copy
+    would be 25 to 170 GB): write the strand as a llama.cpp LoRA adapter with a README and a start script; "command" in the
+    result serves the base model with it. Nothing is merged and nothing registered."""
     from ..strand_jobs import apply
     sid = pack.meta.get("strand_id")
     if not sid:
         raise RuntimeError(f"“{pack.name}” hasn't been compiled into a model yet.")
+    big = getattr(E.require(), "big", False)
+    form = form or ("adapter" if big else "full")
+    if form == "adapter":
+        if not big:
+            raise RuntimeError("An adapter is for the big models; this one is saved as a whole new file.")
+        from ..big import adapter
+        try:
+            out = adapter.export_strand(E, sid, name=out_name)
+        except adapter.AdapterError as e:
+            raise RuntimeError(f"{e} Compile the pack on this model first.") from None
+        pack.touch("periscope", f"promoted into the adapter {out_name} for {E.model_name}")
+        return {"merged": None, **out}
     res = apply(E, sid, "merge")
     if res.get("needs_refit"):
         raise RuntimeError(f"The pack's strand doesn't fit {E.model_name}: compile it on this model first.")
-    exported = E.export(out_name, register=register)
+    exported = E.export(out_name, register=register, **({"form": "full"} if big else {}))
     pack.touch("periscope", f"promoted into {out_name} ({E.model_name})")
     return {"merged": res.get("merged"), **exported}
 
@@ -282,10 +347,140 @@ def promote(E, pack: Pack, out_name: str, register: bool = True) -> dict:
 # ---------------------------------------------------------------------------------------------------- the engine's own endpoint
 
 
+class SideBySide:
+    """Answers the questions put to a big model all at once: every pass over the model gives each of them its next word, and
+    new ones join as others finish. Twenty questions then take about as many passes as the longest answer has words, where
+    one after the other they would take twenty times that."""
+
+    def __init__(self, E, job=None):
+        from .. import strands as st
+        m = E.require()
+        self.E, self.job, self.st = E, job, st
+        # What the layers remember of a text, for a prompt with its facts and an answer (about 1000 tokens). It comes out of
+        # what the weights may keep, a quarter of it at most.
+        each = 4.0 * sum(1000 * m.D if m.is_attn(l) else h * d * d for l in range(m.L) for h, d in [m.mixer_shape(l)])
+        self.most = max(1, min(32, int(m.store.budget / 4 // each)))
+        self.loan = m.store.lend(each * self.most)
+        self.waiting: list[SimpleNamespace] = []
+        self.wake, self.over, self.words, self.done = threading.Condition(), False, 0, 0
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def stop_if_asked(self):
+        self.st._check(self.job)
+
+    def ask(self, ids: list[int], most: int, temperature: float, compiled: bool) -> Future:
+        """The answer's tokens, when they are there."""
+        q = SimpleNamespace(ids=ids, most=most, temperature=temperature, compiled=compiled, out=[], state=None,
+                            answer=Future())
+        with self.wake:
+            self.waiting.append(q)
+            self.wake.notify()
+        return q.answer
+
+    def close(self):
+        with self.wake:
+            self.over = True
+            self.wake.notify()
+        self.loan.back()
+
+    def _work(self):
+        busy: list[SimpleNamespace] = []
+        while True:
+            with self.wake:
+                while not (self.waiting or busy or self.over):
+                    self.wake.wait()
+                if self.over:
+                    break
+            if not busy:
+                time.sleep(0.2)                               # the others of a scorecard arrive within moments
+            with self.wake:
+                kind = (busy or self.waiting)[0].compiled
+                new = [q for q in self.waiting if q.compiled == kind][: self.most - len(busy)]
+                self.waiting = [q for q in self.waiting if q not in new]
+            busy += new
+            try:
+                self.stop_if_asked()
+                busy = self._pass(busy, kind)
+            except Exception as e:  # noqa: BLE001 - every question gets to hear of it
+                with self.wake:
+                    busy, self.waiting = busy + self.waiting, []
+                for q in busy:
+                    q.answer.set_exception(RuntimeError(f"{e.__class__.__name__}: {e}"))
+                busy = []
+        for q in busy + self.waiting:
+            q.answer.set_exception(RuntimeError("Periscope stopped answering."))
+
+    def _pass(self, busy, compiled) -> list:
+        """One word more for each; those that aren't done yet."""
+        import torch
+        m, stop = self.E.model, self.E.tok.stop_ids
+        for q in busy:
+            q.state = q.state or m.new_state()
+        with self.E.gpu:
+            lws = self.st.live(m)
+            before = {n: lw.on for n, lw in lws.items()}
+            try:
+                for lw in lws.values():
+                    lw.on = compiled
+                got = m.forward_many([q.ids if not q.out else q.out[-1:] for q in busy], [q.state for q in busy])
+            finally:
+                for n, lw in lws.items():
+                    lw.on = before[n]
+        left = []
+        for q, (lg, _) in zip(busy, got):
+            t = int(lg.argmax() if q.temperature <= 0 else
+                    torch.multinomial((lg.float() / q.temperature).softmax(-1), 1))
+            if t not in stop:
+                q.out.append(t)
+                self.words += 1
+            if t in stop or len(q.out) >= q.most:
+                self.done += 1
+                q.state = None
+                q.answer.set_result(q.out)
+            else:
+                left.append(q)
+        if self.job is not None and hasattr(self.job, "msg"):
+            self.job.msg = f"asking {len(busy)} questions side by side · {self.done} answered, {self.words} words so far"
+        return left
+
+
+_BESIDE: dict[str, SideBySide] = {}            # by the URL local_server gave out
+
+
+def _chat_side_by_side(E, beside: SideBySide):
+    """openai_api's POST /v1/chat/completions, answered by `beside`."""
+    from fastapi.responses import JSONResponse
+    from .. import openai_api, strands as st
+
+    async def chat(req):
+        body = await req.json()
+        wanted = str(body.get("model") or E.model_name)
+        compiled = wanted.endswith(openai_api.COMPILED_SUFFIX)
+        if compiled and not st.live(E.model):
+            return openai_api._err(404, f"No strand is live on {E.model_name}, so there is no {wanted}.")
+        system, turns = openai_api.dialog(body.get("messages") or [])
+        ids = E.tok.encode(st.render_dialog(E.tok, E.gf.arch(), system, turns))
+        most = max(1, min(int(body.get("max_tokens") or 256), 4096))
+        try:
+            out = await asyncio.wrap_future(beside.ask(ids, most, float(body.get("temperature") or 0.0), compiled))
+        except RuntimeError as e:
+            return openai_api._err(500, str(e), "server_error")
+        text = E.tok.decode(out)
+        for end in st.END_OF_TURN.values():
+            text = text.split(end)[0]
+        return JSONResponse({
+            "id": "chatcmpl-periscope-" + uuid.uuid4().hex[:8], "object": "chat.completion", "created": int(time.time()),
+            "model": wanted, "choices": [{"index": 0, "message": {"role": "assistant", "content": text.strip()},
+                                          "finish_reason": "length" if len(out) >= most else "stop"}],
+            "usage": {"prompt_tokens": len(ids), "completion_tokens": len(out), "total_tokens": len(ids) + len(out)}})
+    return chat
+
+
 @contextlib.contextmanager
-def local_server(E, port: int = 0):
+def local_server(E, port: int = 0, job=None):
     """Serve the engine's OpenAI-style endpoint (periscope/openai_api.py) on 127.0.0.1 in a background thread, for
-    scoring from the command line; yields its base URL (".../v1")."""
+    scoring from the command line; yields its base URL (".../v1"). A big model answers what it is asked at the same time
+    side by side (SideBySide). `job`: whose stop ends the answering, and which is told how far it is."""
     import uvicorn
     from fastapi import FastAPI
     from .. import openai_api
@@ -293,7 +488,11 @@ def local_server(E, port: int = 0):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-    app = FastAPI()
+    app, url, beside = FastAPI(), f"http://127.0.0.1:{port}/v1", None
+    if getattr(E.model, "big", False):
+        beside = _BESIDE[url] = SideBySide(E, job)
+        # (the first route that fits answers)
+        app.router.add_route("/v1/chat/completions", _chat_side_by_side(E, beside), methods=["POST"])
     app.include_router(openai_api.router)
     openai_api.bind(lambda: E)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
@@ -304,7 +503,9 @@ def local_server(E, port: int = 0):
             break
         time.sleep(0.05)
     try:
-        yield f"http://127.0.0.1:{port}/v1"
+        yield url
     finally:
+        if beside is not None:
+            _BESIDE.pop(url).close()
         server.should_exit = True
         t.join(timeout=10)

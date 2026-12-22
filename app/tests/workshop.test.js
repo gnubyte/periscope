@@ -525,7 +525,12 @@ describe('Workshop screen', { skip: pw ? false : 'Playwright is not installed (n
     if (!(await workshop(t))) return;
     await page.check('[data-wspack="godot-4-8-official-docs"]');
     await qwen4();
-    const badges = await page.$$eval('#ws-plan .ws-ppack .badge', (bs) => bs.map((b) => b.textContent));
+    const badgeTexts = () => page.$$eval('#ws-plan .ws-ppack .badge', (bs) => bs.map((b) => b.textContent));
+    let badges = await badgeTexts();   // Periscope trains Qwen4 itself, so that is the plan until another way is picked
+    assert.ok(badges.length && badges.every((b) => b === 'trained here, into a small adapter'), `the plan's own method, not "?": ${badges}`);
+    await page.check('#ws-model input[name="wsWay"][value="retrieval"]');
+    await page.waitForFunction(() => S.ws.plan && S.ws.plan.method === 'retrieval' && !S.ws.planBusy);
+    badges = await badgeTexts();
     assert.ok(badges.length && badges.every((b) => b === 'looked up while it answers'), `the plan's own method, not "?": ${badges}`);
     const offer = await text('#ws-model .ws-offer');
     assert.ok(offer.includes('with Unsloth on the GGUF you serve') && offer.includes('~130 GB'), `the engine’s train_where: ${offer}`);
@@ -1402,3 +1407,6 @@ describe('native pickers', () => {
     assert.equal(typeof api.pickModelFile, 'function');
   });
 });
+
+// The screens with the two big models have their own file; it runs from here, so one command (and CI's) covers both.
+require('./big-screens');

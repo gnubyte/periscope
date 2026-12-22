@@ -17,7 +17,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .qwen35 import QW, State, rms, pick_device, Intervention, Recorder  # noqa: F401  (re-exported)
+from .qwen35 import (QW, Intervention, Projections, Recorder, State, pick_device, refuse_unreadable,  # noqa: F401
+                     rms)                                                          # (re-exported)
 
 
 class QW3:
@@ -53,8 +54,9 @@ FAMILY = {
 }
 
 
-class Transformer:
+class Transformer(Projections):
     def __init__(self, gf, device=None, log=print):
+        refuse_unreadable(gf)
         self.gf = gf
         self.arch = gf.arch()
         if self.arch not in FAMILY:
@@ -68,10 +70,17 @@ class Transformer:
         self.H = int(hp("attention.head_count"))
         self.KV = int(hp("attention.head_count_kv"))
         self.HD = int(hp("attention.key_length") or self.D // self.H)
-        self.eps = float(hp("attention.layer_norm_rms_epsilon"))
+        gemma = self.arch == "gemma3"       # Ollama's own files of the 4B and up leave out what these defaults give
+        self.eps = float(hp("attention.layer_norm_rms_epsilon", 1e-6))
         self.rope_dim = int(hp("rope.dimension_count") or self.HD)
-        self.rope_base = float(hp("rope.freq_base", 10000.0))
-        self.rope_base_swa = float(hp("rope.freq_base_swa", 10000.0))
+        self.rope_base = float(hp("rope.freq_base") or hp("rope.global.freq_base") or (1e6 if gemma else 1e4))
+        self.rope_base_swa = float(hp("rope.freq_base_swa") or hp("rope.local.freq_base") or 1e4)
+        # Positions count 1/8 in the global layers of Gemma 3's 4B, 12B and 27B, also when the file doesn't say so.
+        kind = hp("rope.scaling.type", "linear")
+        if kind not in ("linear", "none"):
+            raise RuntimeError(f"This model scales its positions the '{kind}' way, which Periscope doesn't have yet.")
+        factor = hp("rope.scaling.factor") or (8.0 if gemma and self.L in (34, 48, 62) else 1.0)
+        self.rope_scale = 1.0 if kind == "none" else 1.0 / float(factor)
         self.window = hp("attention.sliding_window")
         self.window = int(self.window) if self.window else None
         self.norm_style, self.act, self.rope_mode, self.moe = fam["norm"], fam["act"], fam["rope"], fam["moe"]
@@ -81,8 +90,12 @@ class Transformer:
         self.res_scale = float(hp("residual_scale", 1.0))
         self.logit_scale = float(hp("logit_scale", 1.0))
         self.attn_scale = float(hp("attention.scale", 1.0 / math.sqrt(self.HD)))
+        if gemma and self.L == 62:          # the 27B alone scales by its width per head; no key in the file says so
+            self.attn_scale = 1.0 / math.sqrt(self.D // self.H)
         self.n_exp = int(hp("expert_count", 0) or 0)
         self.top_k = int(hp("expert_used_count", 0) or 0)
+        if hp("expert_shared_feed_forward_length"):
+            raise RuntimeError("This Granite has an expert shared by all tokens, which Periscope doesn't have yet.")
         # components
         self.n_mix = self.H
         self.mix_dim = self.H * self.HD
@@ -106,10 +119,9 @@ class Transformer:
             if i % 40 == 0:
                 log(f"loading weights {i}/{len(names)}")
         log(f"weights loaded in {time.time() - t0:.1f}s on {self.device}")
-        self.out_w = self.W.get("output.weight", self.W["token_embd.weight"])
         rd = self.rope_dim
         ar = torch.arange(0, rd, 2, dtype=torch.float32) / rd
-        self.inv_freq = (1.0 / (self.rope_base ** ar)).to(self.device)
+        self.inv_freq = (self.rope_scale / (self.rope_base ** ar)).to(self.device)
         self.inv_freq_swa = (1.0 / (self.rope_base_swa ** ar)).to(self.device)
         self.means = None
         self.ffn_perm = None
@@ -120,18 +132,22 @@ class Transformer:
 
     def is_local(self, l):
         """Gemma 3: five sliding-window layers, then one global layer."""
-        return self.arch == "gemma3" and (l + 1) % 6 != 0
+        return self.arch == "gemma3" and bool(self.window) and (l + 1) % 6 != 0
 
     def layer_type(self, l):
         if self.arch == "gemma3":
             return "local" if self.is_local(l) else "global"
         return "moe" if self.moe else "attn"
 
-    def w(self, l, name):
-        return self.W[f"blk.{l}.{name}"]
+    def merges(self, l):
+        return [("attn_qkv.weight", ("attn_q.weight", "attn_k.weight", "attn_v.weight"),
+                 [self.H * self.HD, self.KV * self.HD, self.KV * self.HD])]
 
-    def has(self, l, name):
-        return f"blk.{l}.{name}" in self.W
+    def mixer_slices(self, l, idx) -> list[tuple[str, int, int, int]]:
+        """The weights of one attention head as (tensor, axis, start, stop), by the names this file has."""
+        t, r = self.rows_of(l, "attn_q.weight")
+        return [(t, 0, r + idx * self.HD, r + (idx + 1) * self.HD),
+                (f"blk.{l}.attn_output.weight", 1, idx * self.HD, (idx + 1) * self.HD)]
 
     def embed(self, ids):
         idx = torch.tensor(ids, device=self.device)
@@ -173,9 +189,8 @@ class Transformer:
     # ------------------------------------------------------------------ blocks
     def attn_block(self, l, h, st: State, ivs):
         T = h.shape[0]
-        q = self.w(l, "attn_q.weight").mm(h).view(T, self.H, self.HD)
-        k = self.w(l, "attn_k.weight").mm(h).view(T, self.KV, self.HD)
-        v = self.w(l, "attn_v.weight").mm(h).view(T, self.KV, self.HD)
+        q, k, v = self.project(l, h, "attn_qkv.weight")
+        q, k, v = q.reshape(T, self.H, self.HD), k.reshape(T, self.KV, self.HD), v.reshape(T, self.KV, self.HD)
         if self.has(l, "attn_q_norm.weight"):
             q = rms(q, self.w(l, "attn_q_norm.weight"), self.eps)
             k = rms(k, self.w(l, "attn_k_norm.weight"), self.eps)
@@ -238,7 +253,8 @@ class Transformer:
             else:
                 act[:, sl] = 0
         aa = act.abs() if perm is None else act.abs()[:, perm]
-        comp = aa.view(act.shape[0], self.n_ffn_groups, G).mean(-1)
+        # (on some sizes, such as the 4B, a few neurons are left over: they belong to no group)
+        comp = aa[:, : self.n_ffn_groups * G].reshape(act.shape[0], self.n_ffn_groups, G).mean(-1)
         return self.w(l, "ffn_down.weight").mm(act), comp, act
 
     def route(self, l, h, ivs=()):

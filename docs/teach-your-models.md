@@ -19,8 +19,9 @@ choose to send.
 This page is the whole journey, written for a Python programmer: every step is a command (`python -m periscope.packs
 …`, run in Periscope's `engine/` folder with its virtualenv's Python; `--help` on any of them says more), a route
 of the engine's HTTP API, a button in the app's **Workshop** screen (key 9), and a few lines of Python. The file
-formats are in [knowledge-packs.md](knowledge-packs.md); changing the weights of Qwen4 and GLM-5.3-Flash is in
-[private-lora.md](private-lora.md), and renting GPUs for that is in [cloud-training.md](cloud-training.md).
+formats are in [knowledge-packs.md](knowledge-packs.md). Qwen4 and GLM-5.3-Flash train on this computer like the small
+models do (section 8); training them on a DGX Spark or rented GPUs instead is in [private-lora.md](private-lora.md) and
+[cloud-training.md](cloud-training.md).
 
 Contents:
 [1. Set up once](#1-set-up-once) ·
@@ -28,9 +29,9 @@ Contents:
 [3. Fill your packs](#3-fill-your-packs) ·
 [4. Godot as the judge](#4-godot-as-the-judge) ·
 [5. Benchmark first](#5-benchmark-first-closed-vs-rules-vs-retrieval) ·
-[6. Compile](#6-make-it-part-of-the-model-where-periscope-can-open-it) ·
+[6. Compile](#6-make-it-part-of-the-model) ·
 [7. Variants](#7-variants-your-own-version-of-a-model-file) ·
-[8. Qwen4 and GLM](#8-qwen4-and-glm-53-flash-a-private-lora) ·
+[8. Qwen4 and GLM](#8-qwen4-and-glm-53-flash-an-adapter-trained-here) ·
 [9. Cloud training](#9-renting-gpus-cloud-training) ·
 [10. Keep only what the verdict keeps](#10-keep-only-what-the-verdict-keeps) ·
 [11. A newer base](#11-when-a-model-ages-rebuild-on-a-newer-base) ·
@@ -314,11 +315,11 @@ this model. Closed-book low and retrieval low too: the packs don't hold what the
 add behaviours. Closed-book low, retrieval high, and you need the knowledge without the context (long agent runs,
 clients that add no pack context): that is when training pays, in sections 6 to 8.
 
-## 6. Make it part of the model (where Periscope can open it)
+## 6. Make it part of the model
 
-Where Periscope can open the model (Qwen 3.5, Gemma 3, Granite MoE today, as one `.gguf` that fits in memory),
-`compile` trains the pack into it as a strand (a small LoRA delta on the parts the accepted answers depend on),
-scores it again — closed-book, retrieval and compiled — and says whether it beats what you had:
+`compile` trains the pack into a model as a strand (a small LoRA delta on the parts the accepted answers depend on),
+scores it again — closed-book, retrieval and compiled — and says whether it beats what you had. It takes Qwen 3.5,
+Gemma 3 and Granite MoE files that fit in memory, and Qwen4 35B-A3B and GLM-5.3-Flash of any size (section 8):
 
 ```bash
 python -m periscope.packs compile godot-4 --model ~/models/qwen3.5-4b.gguf
@@ -326,7 +327,8 @@ python -m periscope.packs promote godot-4 --model ~/models/qwen3.5-4b.gguf --to 
 ```
 
 `promote` merges the delta into the weights and exports a new GGUF registered with Ollama (`--no-register` for the
-file only). It refuses when the compile's scorecard said it didn't help, unless `--force`. Your original model file
+file only). For Qwen4 and GLM-5.3-Flash it writes the strand as a llama.cpp LoRA adapter, with the llama-server command
+that loads it. It refuses when the compile's scorecard said it didn't help, unless `--force`. Your original model file
 is never changed. For several packs at once, and to keep the recipe for the next base model, use a variant
 (section 7): it trains every pack in together as one strand.
 
@@ -346,9 +348,15 @@ python -m periscope.packs variant inspect ~/models/GLM-5.3-Flash-1210-Q8_0.gguf
 | Model | Architecture | What a variant of it is |
 |---|---|---|
 | Qwen 3.5, Gemma 3, Granite MoE (one `.gguf` that fits in memory) | `qwen35`, `gemma3`, `granitemoe` | **compile**: the packs are trained into the weights together, scored against the base, and merged into a new GGUF only if the scorecard says it helped |
-| Qwen4 35B-A3B (~56B parameters with its PLE n-gram table, ~3.8B active) | `qwen4exp` | **retrieval** (Periscope can't train it in place yet): Vision puts the packs' confirmed facts in front of it in every chat, and Periscope scores closed-book against retrieval. **external-lora** too: a private LoRA trained on your Spark (Unsloth on the GGUF you serve), section 8 |
-| GLM-5.3-Flash (320B parameters, 18B active; about 352 GB at 8-bit) | `glm5-next` | **retrieval** (far too big to train on this computer). **external-lora** too: a LoRA trained on rented GPUs, merged, requantized to EXL3 and served on one Spark, section 8 |
-| anything else: split GGUFs, safetensors-only downloads, models too big to hold | | **retrieval** |
+| Qwen4 35B-A3B (~56B parameters with its PLE n-gram table, ~3.8B active), any quantization, one file or split | `qwen4exp` | **local-lora**: the packs are trained in together on this computer, tested against the base, and kept as an adapter next to the untouched file only if they helped. Also **retrieval** (no training) and **external-lora** (trained on your Spark: Unsloth on the GGUF you serve) |
+| GLM-5.3-Flash (320B parameters, 18B active; about 85 GB at 2 bits, 180 GB at 4), any quantization, one file or split | `glm5-next` | **local-lora**, the same way. Also **retrieval**, and **external-lora** (trained on rented GPUs, merged, requantized to EXL3 and served on one Spark) |
+| anything else: other architectures, safetensors-only downloads, small-family models too big to hold | | **retrieval**: Vision puts the packs' confirmed facts in front of the model in every chat, and Periscope scores closed-book against retrieval |
+
+For the two big ones `inspect` also says what they take here: how much of the file fits in memory, seconds per pass and
+tokens per second, the time and disk space of training and testing, and which way it recommends with the reason in
+numbers. Until the model has been opened on this computer these are estimates from the shapes in the file. **local-lora**
+is recommended unless the middle of that estimate is longer than a day; then retrieval comes first and training stays on
+offer. A split download opens by any of its parts, with all of them in one folder.
 
 Then plan, have it explained, build, and rebuild later:
 
@@ -366,16 +374,16 @@ python -m periscope.packs variant show qwen3-5-godot
 - `explain` is the AI help: the teacher turns the plan into numbered instructions, and any command it leaves out or
   changes is added back verbatim. A plan built from your books goes only to a teacher on your machines unless
   `--allow-hosted`.
-- `build` on a model Periscope can open trains every pack in together as one strand from the untouched base, scores
-  base vs compiled on the packs' tests, and only if the scorecard says it helped merges it into a new GGUF
-  (registered with Ollama unless `--no-register`), with a Modelfile and a `llama-server.sh` next to the recipe. On
-  Qwen4 or GLM-5.3-Flash, `build` records a retrieval recipe and a `HOW-TO-USE.md` (how to serve it and score it),
-  and trains nothing.
-- **external-lora** for Qwen4 and GLM-5.3-Flash: a retrieval plan already lists the LoRA steps after the retrieval
-  ones; ask for the method itself with `--method external-lora` (`variant plan`, `explain`, `build` and `rebuild`
-  take it, with `--base-hf` and `--lora-route`; the variant module's own CLI and `"method": "external-lora"` over
-  HTTP do the same). The build writes a LoRA recipe folder and records it; the plan lists every training, serving and
-  evaluation step with its command:
+- `build` trains every pack in together as one strand from the untouched base, scores base vs compiled on the packs'
+  tests, and only if the scorecard says it helped keeps it. For the small families that is a new GGUF (registered with
+  Ollama unless `--no-register`), with a Modelfile and a `llama-server.sh` next to the recipe; for Qwen4 and
+  GLM-5.3-Flash it is an adapter and a `llama-server.sh` that loads it next to the file you have (section 8).
+- `--method retrieval` trains nothing, for any model: it records the recipe and a `HOW-TO-USE.md` (how to serve it and
+  score it), and Vision serves the packs' facts.
+- `--method external-lora`, for Qwen4 and GLM-5.3-Flash when another machine should do the training (`variant plan`,
+  `explain`, `build` and `rebuild` take it, with `--base-hf` and `--lora-route`; the variant module's own CLI and
+  `"method": "external-lora"` over HTTP do the same). The build writes a LoRA recipe folder and records it; the plan
+  lists every training, serving and evaluation step with its command:
 
   ```bash
   python -m periscope.packs variant plan ~/models/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --packs godot-4 \
@@ -392,11 +400,47 @@ python -m periscope.packs variant show qwen3-5-godot
 Then score any of your models against the packs as in section 5, e.g. Qwen4 on the Spark (closed-book vs retrieval:
 the gap is what retrieval buys it).
 
-## 8. Qwen4 and GLM-5.3-Flash: a private LoRA
+## 8. Qwen4 and GLM-5.3-Flash: an adapter trained here
 
-Periscope can't train these two in place, so the route that changes their weights uses outside trainers, with
-Periscope making the training set, the recipe and the verdict. The whole path, with every command and where each was
-checked, is [private-lora.md](private-lora.md). In short:
+Periscope runs these two piece by piece from the GGUF you downloaded, so they train on a MacBook Pro with 16 GB as well
+as on one with 128; what changes is the time. The README has [which file to get and what each amount of memory
+means](../README.md#qwen4-and-glm-53-flash-on-a-macbook-pro).
+
+```bash
+python -m periscope.packs variant inspect ~/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+python -m periscope.packs variant plan ~/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    --packs godot-4-8-official-docs,my-godot-books --name my-qwen4
+python -m periscope.packs variant build my-qwen4 --model ~/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    --packs godot-4-8-official-docs,my-godot-books --questions 24 --godot-tasks 4
+python -m periscope.packs variant rebuild my-qwen4 --model ~/models/Qwen4.1-35B-A3B-Q4_K_M.gguf
+```
+
+What the build does, in order:
+
+1. **Says how long it takes**, measured on this computer once the model is open, and how much disk space the adapter
+   needs (under 200 MB). The model file is used as it is and never written to.
+2. **Trains one adapter** (rank 16) on the accepted answers and corrections of all the packs: 40 to 300 steps of 8
+   examples, 3 passes over the model each, with a tenth of the examples held back to see when more training stops
+   helping. A run that was stopped or interrupted goes on from its last saved step when you build again.
+3. **Tests it**: up to `--questions` held-out questions, which it was never trained on, asked of the base and of the
+   trained model, without and with the packs' facts in front of them, and when a pack is about Godot and Godot 4 is
+   installed, up to `--godot-tasks` behaviour tests that a real Godot judges. 0 questions means all of them.
+4. **KEEP or DON'T KEEP**, with the reasons. It is kept when closed-book answers got at least 5 points better, answers with
+   the facts at hand and answers that must not change didn't get worse, and it didn't pass fewer Godot tasks than the base.
+   KEEP writes `my-qwen4.lora.gguf` and a `llama-server.sh`; DON'T KEEP writes no adapter (`--force` does anyway).
+
+Training and tests run with the model's thinking switched off. `llama-server.sh --reasoning off` serves the adapter the
+way it was tested; with thinking on, nobody has tested it, and on a tiny stand-in the taught answer was lost.
+
+The job shows the time left, and can be stopped in the app or with `POST /jobs/{id}/stop`. The Mac must stay awake:
+Periscope asks macOS not to sleep while it trains and tests, but closing the lid still puts it to sleep. With few examples and questions the
+verdict is a small sample; the scorecard has every answer, so read some.
+
+### Trained on another machine instead
+
+When this computer is needed meanwhile, or the time is too long, an outside trainer can do it, with Periscope making the
+training set, the recipe and the verdict. The whole path, with every command and where each was checked, is
+[private-lora.md](private-lora.md). In short:
 
 ```bash
 python -m periscope.packs lora recipe --model qwen4 --packs godot-4,game-feel \
@@ -446,8 +490,9 @@ been run against the real service yet.
 
 Every path that changes weights ends with a verdict, and only a KEEP is kept:
 
-- **compile / variant build** (section 6-7): base vs compiled on the packs' tests; the GGUF is promoted only when
-  the scorecard says it helped and broke nothing (or you `--force` it).
+- **compile / variant build** (sections 6-8): base vs compiled on the packs' tests; the new GGUF, or the adapter for
+  Qwen4 and GLM-5.3-Flash, is written only when the scorecard says it helped and broke nothing (or you `--force` it).
+  For the two big models the build also has Godot judge scripts from both.
 - **lora eval** (sections 8-9): base vs base + adapter on the packs' held-out tests (closed-book and with retrieval),
   the controls the adapter must not break (held-out facts, locality, made-up things it must still say it doesn't
   know), a regression set, and the Godot suite. KEEP only if it helps (closed-book +5 points, or Godot closed-book
@@ -484,7 +529,8 @@ python -m periscope.packs godot bench --target-url http://spark.local:8080/v1 --
   weights), `same-shape` or `different`.
 - `variant rebuild` makes the same variant on a newer base file with the packs as they are now, reusing the last
   strand only when the new file is the same checkpoint (or another quantization of it); otherwise it trains afresh.
-- A LoRA for Qwen4 or GLM is retrained for a new base: benchmark the new base first (it may already know what your
+- An adapter for Qwen4 or GLM-5.3-Flash made here is rebuilt the same way. A LoRA made on another machine is retrained
+  for a new base: benchmark the new base first (it may already know what your
   packs teach), then `lora recipe` with the new base (the same `--out` keeps your `recipe.env` edits and adds to
   the history), train, convert, and evaluate against the **new** base. Retrieval works on a new model at once.
 
@@ -494,7 +540,8 @@ The **Workshop** screen (key 9) walks the same steps: pick the model file; tick 
 Godot 4.8 docs, **More Godot knowledge…** (best practices, demo projects, game-feel notes, reference answers), a book,
 **Check code with Godot**, **Lint packs**, **Check a script…** and **Teach Godot**; read the plan (and have it
 explained); build; rebuild your variants later. Its **Godot benchmark** panel runs `godot bench` against any server
-and compares saved reports. For Qwen4 and GLM it offers a private LoRA next to retrieval, with three tabs:
+and compares saved reports. For Qwen4 and GLM it trains the adapter here, with the time it takes said first; for a LoRA
+trained on another machine it has three tabs:
 **Make a LoRA recipe…**, **Train in the cloud…** (the plan's sentence shown as it is, a second tick box for book
 text) and **Judge an adapter…** (`lora eval`, API keys named by environment variable, never typed in). Its
 **Helpers** panel picks the helper (the teacher: a Vision route or any OpenAI-compatible server) and the reader, for
@@ -506,10 +553,10 @@ In Vision, ask a chat to do any of it ("seed the Godot docs pack and check my bo
 | Route | What it does |
 |---|---|
 | `GET /variants`, `GET /variants/{slug}` | your variants; one recipe |
-| `POST /variants/inspect {model_path}` | what a model file is; compile or retrieval, and why |
-| `POST /variants/plan {model_path, packs, method?}` | the plan, with commands (`method`: `compile`, `retrieval` or `external-lora`) |
+| `POST /variants/inspect {model_path}` | what a model file is, the ways to a variant of it with the recommended one and why, and for the big models what training takes here |
+| `POST /variants/plan {model_path, packs, method?, judge?}` | the plan, with commands and the estimate (`method`: `compile`, `local-lora`, `retrieval` or `external-lora`; `judge`: `{"questions": 24, "godot_tasks": 4}` for `local-lora`) |
 | `POST /variants/explain {plan, allow_hosted}` | `{text, source, refused, ...}`: the plan as instructions, from the teacher (a private plan only to a teacher on your machines) |
-| `POST /variants/build {name, model_path, packs, register, force, method?}` | job: build the variant |
+| `POST /variants/build {name, model_path, packs, register, force, method?, judge?}` | job: build the variant |
 | `POST /variants/{slug}/rebuild {model_path}` | job: rebuild on a newer base file |
 | `POST /variants/{slug}/eval {report}` | record a `lora eval` verdict in an external-lora variant (`report`: the report, its path, or `latest`; 400 for a report about another recipe, 404 for no such variant or file) |
 | `GET /godot`, `POST /godot/install` | which Godot is used; job: download it |
@@ -537,7 +584,8 @@ In Vision, ask a chat to do any of it ("seed the Godot docs pack and check my bo
 | `POST /lora/eval {url, model, toggle_lora or adapter_url or save_base_report or against_report, packs, recipe, ...}` | job: the verdict |
 | `/lora/cloud/...` | providers, login, plan, submit (with the plan's consent block), jobs, fetch, cancel, forget: [cloud-training.md](cloud-training.md#the-commands) |
 
-Jobs answer at once with an id; `GET /jobs/{id}` has the progress, the log and the result or error. Training jobs
+Jobs answer at once with an id; `GET /jobs/{id}` has the progress, the time left, the log and the result or error, and
+`POST /jobs/{id}/stop` asks a job that says `"stoppable": true` to stop. Training jobs
 share the one-at-a-time model lock with `compile` and `promote`; one benchmark and one adapter evaluation run at a
 time, and not beside each other. These routes, like the pack routes, refuse requests from web pages from another
 site and requests whose Host header names a domain (DNS rebinding; add hosts you trust to
@@ -597,10 +645,14 @@ print(godot_bench.summary_text(rep))
 plan = variant.plan("~/models/qwen3.5-4b-q8_0.gguf", [docs.slug, mine.slug], name="qwen3.5-godot")
 from periscope.packs import jobs                                     # the plan as instructions; a private plan
 print(jobs.explain_variant(plan, Teacher.vision("big-model-1"))["text"])   # only goes to a route Vision calls private
-print(variant.build(None, plan))                                     # compile, score, promote (or retrieval)
+print(variant.build(None, plan))                                     # train, score, keep it if it helped
+big = "~/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+print(variant.inspect_text(variant.inspect_model(big)))              # what it takes on this computer, before anything
+plan = variant.plan(big, [docs.slug], name="my-qwen4", judge={"questions": 24, "godot_tasks": 4})
+print(plan["summary"])                                               # variant.build(None, plan) trains the adapter
 ```
 
-And the LoRA path ([private-lora.md](private-lora.md) has each step):
+And the LoRA path to another machine ([private-lora.md](private-lora.md) has each step):
 
 ```python
 from periscope.packs import PackStore, adapter_eval as ae, cloud_train as ct, lora_recipe
@@ -621,10 +673,12 @@ The file formats are in [knowledge-packs.md](knowledge-packs.md).
 
 - **Run here, for real**: the pack tools, the Godot judge and all 21 behaviour tests on the official Godot 4.8 binary
   (headless, Linux), the docs, manual and demo seeders against the real upstream sources, books (EPUB, PDF, photos)
-  with stand-in readers, compile and promote on tiny random models, the benchmark and the adapter evaluation against
+  with stand-in readers, compile and promote on tiny random models, the whole of section 8 on tiny random models of both
+  big architectures (split files included), the benchmark and the adapter evaluation against
   stand-in model servers, and the LoRA plumbing end to end on a tiny model on CPU with a real llama.cpp build
   (training, conversion, fusing, serving with `--lora`, toggling, merging).
-- **Not run anywhere yet**: Qwen4 35B-A3B, GLM-5.3-Flash, a DGX Spark, the real Unsloth, exllamav3 conversion,
+- **Not run anywhere yet**: the real Qwen4 35B-A3B and GLM-5.3-Flash files (so every time given for them is an estimate,
+  and nobody knows how much an adapter helps them), a MacBook Pro with either, a DGX Spark, the real Unsloth, exllamav3 conversion,
   TensorFold, and the real Hugging Face, Together and Fireworks services or a rented box. Every guide labels each step
   with where it was checked ([private-lora.md](private-lora.md#what-was-checked-and-what-wasnt),
   [cloud-training.md](cloud-training.md#what-was-checked-and-what-wasnt)).

@@ -1,0 +1,140 @@
+{
+ "qwen35": {
+  "fingerprint": "qwen35:24c87169814c",
+  "tokenizer_sha": "19045a16c65e03be6545a2392c6d8c59b9b725121e2e117d662fc594edb8f89c",
+  "weights_hint": null,
+  "shapes_sha": "8905bed65befa5a719f7278c983c0b057e77ab6d4f8dce123894554fffec063d",
+  "dims_sha": "594ba82093b976bdfb7a85f66372503bb7bbe5329c4724251f4175de4db5b39a",
+  "sample_sha": "1b81cec74e0c802279857bf40e4434dff6df23c1237c5b47c2aa0c8f750dea41",
+  "general": {
+   "name": "tiny-qwen35",
+   "basename": null,
+   "size_label": null,
+   "finetune": null,
+   "version": null
+  },
+  "weights_sample": {
+   "tensors": [
+    {
+     "name": "blk.0.ffn_down.weight",
+     "type": "Q4_0",
+     "row": 29,
+     "n": 64,
+     "values": "AIBNvQCAzb0AgE09AIDNvQAgmj4AIBq+AAAAAAAgGr4AgE2+AAAAAACAzT0AIJo+ACAavgCAzT0AgM29AIDNvQCAzb0AgE29AAAAAAAgGr4AgE2+AAAAAACATT0AgE09ACAaPgCAzb4AcIC+AIBNvQCATb0AgM09AIBNPQAgGj4AYDM9ADhgvgAAAIAAYDO9AGAzvQCIBr4AYDO9AGCzPQAAAIAAOGA+AGAzPQBgs70AYDM+AGCzvQCIBj4AYLO9AGAzPgBgMz0AYLM+APScvgAAAIAAYLM9AGAzPQBgs70AiAY+AGAzPgBgM74AYDO9AIgGPgAAAIAAYDO9AGAzvQ=="
+    },
+    {
+     "name": "blk.2.ffn_down.weight",
+     "type": "Q4_0",
+     "row": 16,
+     "n": 64,
+     "values": "AMCfPgCg770AsEc+AMAfPgDAn70AAACAAMiLvgDAnz4AwB89AKBvPgCgbz4AwB89AMCfPQDAn70AsEe+AAAAgACg770AwB+9AKDvPQDAnz0AwB+9AMAfvQDAH74AoO+9AKDvPQDAH74AwB8+AMAfPgDIi74AwJ+9AMCfvQCg770AgL89AIC/PQCAP70AgD89AIA/vgAAAIAAgL+9AIC/PgCgDz4AgL89AKAPvgCgDz4AgD89AIA/PgCgj74AgD++AIA/PQCAPz0AgD89AAAAgACQpz4AgD++AIA/PgCgDz4AAACAAIC/PQCAv70AgL+9AIC/PQCAP70AgD89AKCPPg=="
+    },
+    {
+     "name": "blk.3.ffn_down.weight",
+     "type": "Q4_0",
+     "row": 29,
+     "n": 64,
+     "values": "AOBQvQCMgr4A4NC9AKgcvgDgUD0AAAAAAKicPgDg0L4AAAAAAOBQvgAAAAAA4FA9AOBQvQAAAAAA4FC+AKgcPgAAAAAAjII+AODQvQDgUD4AqBy+AOBQPQAAAAAA4FC+AAAAAACoHL4A4FA9AAAAAAAAAAAAqBw+AAAAAACoHL4AsGi+ACCbPQCwaL4AIBu+ACAbvgAgm70AIBs9AAAAgAAgGz0AIJu9ALDoPQAgGz0AsGi+ACAbvQAgG74AsOi9ACAbPgDoQT4AsGi+ACAbPQAgm70AsOg9ACAbPQDoQb4AIBs9ALyHPgAgmz0AsOg9ACAbPQAgmz4A6EE+ALDoPQ=="
+    }
+   ],
+   "values_per_tensor": 64
+  },
+  "tensor_types": {
+   "F32": 23,
+   "Q4_0": 32,
+   "Q8_0": 1
+  }
+ },
+ "gemma3": {
+  "fingerprint": "gemma3:a524a37afbf8",
+  "tokenizer_sha": "19045a16c65e03be6545a2392c6d8c59b9b725121e2e117d662fc594edb8f89c",
+  "weights_hint": null,
+  "shapes_sha": "a06a0403e3772ffed57602a79667872db3365ff59f081a8821f915891686729e",
+  "dims_sha": "aac4d9a063fc881c93360ca45871383fb677a560aaecc4c6ea792944228df02e",
+  "sample_sha": "1112bb32037e9a1a39683cbddd639bf965f7390ab66683077370668e33c2324e",
+  "general": {
+   "name": "tiny-gemma3",
+   "basename": null,
+   "size_label": null,
+   "finetune": null,
+   "version": null
+  },
+  "weights_sample": {
+   "tensors": [
+    {
+     "name": "blk.0.attn_q.weight",
+     "type": "Q4_0",
+     "row": 20,
+     "n": 32,
+     "values": "AKACvgBIoz4AAACAAKACPgCgAj8AoAI+APBDPgCggj0AoIK9AKCCvQAAAIAAAACAAPBDvgBIo74A8EO+AKCCvQCgAj4AoAK+AKCCPgCgAj4AoII9AKACPgCggj0AmOS+AJjkPgCgAj4AoAK+AKCCvQAAAIAAoIK9AKACvgCgAj4="
+    },
+    {
+     "name": "blk.3.attn_v.weight",
+     "type": "Q4_0",
+     "row": 16,
+     "n": 32,
+     "values": "ALBKvgAgBz4AIAe+ALDKvgAgB74AAAAAACCHvQCwyr4AIIe9ACAHPgCwyj4A6Kg+ACCHvgCwSr4AIIc9AAAAAAAgBz4AIAc+ACAHPgDoqL4AIIe9ACAHvwAgB74A6Kg+ACAHvgAAAAAAIIe9ACCHvQCwSr4AsMq+ALDKvgAgB74="
+    },
+    {
+     "name": "blk.5.ffn_down.weight",
+     "type": "Q4_0",
+     "row": 24,
+     "n": 64,
+     "values": "AHgQPgAAAAAAoEA9AKBAvQCgQL4AoEA+AHgQvgCgQD0AoEC+AKBAPgAAAAAAeJC+AKDAvgDIcL4AoEC9AKDAPQB4ED4AoMC+AKDAPQCgQL0AeBC+AKBAvQCgwL0AoEC9AKDAvQCgQD0AoEC9AKDAPQB4ED4AoEC9AKDAvQCgwL0AYJ09AGAdPQC0ib4AYB2+AGCdvQBgHb0AYB29AGCdPQAQ7L0AYJ0+ALhEvgAQ7D0AtIm+ALSJvgBgnT0AAACAAGCdvQBgHb0AYB29AGAdPQC4RL4AYB29ALhEPgAQbL4AYB09ABDsPQAAAIAAYJ29ALhEvgAAAIAAuEQ+AGCdPQ=="
+    }
+   ],
+   "values_per_tensor": 64
+  },
+  "tensor_types": {
+   "F32": 37,
+   "Q4_0": 43,
+   "Q8_0": 1
+  }
+ },
+ "granitemoe": {
+  "fingerprint": "granitemoe:9d22412e94b2",
+  "tokenizer_sha": "19045a16c65e03be6545a2392c6d8c59b9b725121e2e117d662fc594edb8f89c",
+  "weights_hint": null,
+  "shapes_sha": "518f9eb745cecbcd9de2f926790a5c461d3708dd0be8f9fc79081c9e72bf1f23",
+  "dims_sha": "ac61bc8e6c8ba3ff2f4e70bc0430039013ba152931c7f0337c6415db4bb76a84",
+  "sample_sha": "3e409a4a2a584a007c920fd0020e2fe583e75ba930682bd13a68585fa117901f",
+  "general": {
+   "name": "tiny-granitemoe",
+   "basename": null,
+   "size_label": null,
+   "finetune": null,
+   "version": null
+  },
+  "weights_sample": {
+   "tensors": [
+    {
+     "name": "blk.0.attn_q.weight",
+     "type": "Q4_0",
+     "row": 20,
+     "n": 32,
+     "values": "AKACvgBIoz4AAACAAKACPgCgAj8AoAI+APBDPgCggj0AoIK9AKCCvQAAAIAAAACAAPBDvgBIo74A8EO+AKCCvQCgAj4AoAK+AKCCPgCgAj4AoII9AKACPgCggj0AmOS+AJjkPgCgAj4AoAK+AKCCvQAAAIAAoIK9AKACvgCgAj4="
+    },
+    {
+     "name": "blk.1.attn_v.weight",
+     "type": "Q4_0",
+     "row": 29,
+     "n": 32,
+     "values": "AMCPvQDAD74AwI89ALCzvgCgVz4AwI+9AMAPvgAAAAAAAAAAAAAAAADADz4AoFc+AKBXvgAAAAAAAAAAAMCPPQDAjz0AAAAAAMAPPgDAD78AwI++AMCPPgDAj74AwA8+AMAPPgDAD74AwI89AMAPvgDADz4AwA8+AKBXPgCgVz4="
+    },
+    {
+     "name": "blk.2.attn_output.weight",
+     "type": "Q4_0",
+     "row": 21,
+     "n": 64,
+     "values": "AIh0vgAAAIAAAACAAKBDvQCgw70AAACAAKDDPgCgQ74AoMO9AAAAgAAAAIAAuBK+AKDDPQCIdD4AAACAALiSvgCgQz4AoMM9AIh0vgCgQz0AuJI+AKBDPQAAAIAAoEO9ALiSPgCgQz0AoMM9AIh0PgCgwz0AoMO9AAAAgACgQz0AoBY+APDhvQDMgz4AoBY9AKCWPQCglj0AoJY+AKAWPgAAAIAAAACAAKAWvQAAAIAASDw+AKAWvQDw4b0AoBY9APBhvgAAAIAAAACAAKAWPgCgFr0ASDy+AKAWPQBIPL4AAACAAPDhPQCgFj0AoJa9AKAWPgCglj0ASDy+AKCWvQ=="
+    }
+   ],
+   "values_per_tensor": 64
+  },
+  "tensor_types": {
+   "F32": 10,
+   "Q4_0": 22,
+   "Q8_0": 1
+  }
+ }
+}

@@ -46,7 +46,11 @@ What a fingerprint holds (hashes are sha256, hex):
 - `tokenizer_sha`  the tokenizer: `tokenizer.ggml.tokens`, `merges`, `token_type` and `pre`, exactly as stored (strings
                    as their bytes, numbers widened to int64 so INT32 vs UINT32 storage doesn't matter).
 - `shapes_sha`     every tensor's name, shape and ggml type. `dims_sha` is the same without the type, which is what
-                   two quantizations of one checkpoint share.
+                   two quantizations of one checkpoint share. Shapes count without trailing ones: llama-quantize writes
+                   four dimensions for every tensor, the converters only a tensor's own.
+- `padded`         `id`, `shapes_sha` and `dims_sha` as they come out with every shape padded to four dimensions, which
+                   is what Periscope up to 0.2.0 recorded for a file llama-quantize wrote. `lineage()` accepts either
+                   form, so what was fitted, scored or built with that version still finds its model.
 - `sample_sha`     raw bytes read from the file: a 64-byte probe from every tensor (at an offset fixed by the tensor's
                    name) plus head, middle and tail slices of 16 tensors spread evenly through the sorted names. Raw
                    bytes depend on the quantization, so this pins the exact file set. Probing every tensor, not just
@@ -114,7 +118,7 @@ FLOAT_TYPES = ("F32", "F16", "BF16", "F64")     # stored as plain floats: conver
 _MATRIX_PREFS = ("attn_q", "attn_v", "ffn_down", "attn_output", "ffn_up", "ffn_gate", "attn_k", "attn_qkv")
 
 CACHE_DIR = "fingerprints"   # <cache_dir>/fingerprints/<hash of the model's path>.json
-CACHE_SCHEMA = 2             # raised whenever what a fingerprint holds changes; entries of another schema are recomputed
+CACHE_SCHEMA = 3             # raised whenever what a fingerprint holds changes; entries of another schema are recomputed
 
 # How fingerprint() was answered, for tests and for curiosity: {"computed": n, "memory": n, "disk": n}.
 stats = {"computed": 0, "memory": 0, "disk": 0}
@@ -181,7 +185,7 @@ def signature_fields(fp: dict) -> dict:
     return {"fingerprint": fp["id"], "tokenizer_sha": fp.get("tokenizer_sha"), "weights_hint": fp.get("weights_hint"),
             "shapes_sha": fp.get("shapes_sha"), "dims_sha": fp.get("dims_sha"), "sample_sha": fp.get("sample_sha"),
             "general": dict(fp.get("general") or {}), "weights_sample": copy.deepcopy(fp.get("weights_sample")),
-            "tensor_types": dict(fp.get("tensor_types") or {})}
+            "tensor_types": dict(fp.get("tensor_types") or {}), "padded": dict(fp.get("padded") or {})}
 
 
 class _ReadLog(GGUFSet):
@@ -268,9 +272,15 @@ def _describe(g: GGUFSet, paths: list[Path]) -> dict:
     names = sorted(g.tensors)
     tokenizer_sha, tok_notes = _tokenizer_sha(g)
     notes += tok_notes
-    shapes_sha = _sha_lines(f"{n}\t{list(g.tensors[n].shape)}\t{g.tensors[n].ggml_type.name}" for n in names)
-    dims_sha = _sha_lines(f"{n}\t{list(g.tensors[n].shape)}" for n in names)
     sample_sha, sampled = _sample_sha(g, names)
+
+    def hashes(dims: int) -> dict:
+        """The id and the hashes of the shapes, these padded with ones to at least `dims` dimensions."""
+        shape = {n: s + [1] * (dims - len(s)) for n in names for s in [list(g.tensors[n].shape)]}
+        typed = _sha_lines(f"{n}\t{shape[n]}\t{g.tensors[n].ggml_type.name}" for n in names)
+        fid = hashlib.sha256((tokenizer_sha + typed + sample_sha).encode()).hexdigest()[:12]
+        return {"id": f"{arch}:{fid}", "shapes_sha": typed, "dims_sha": _sha_lines(f"{n}\t{shape[n]}" for n in names)}
+    own = hashes(0)
     weights_hint, hint_tensors, hint_notes = _weights_hint(g, names)
     notes += hint_notes
     weights_sample, sample_notes = _weights_sample(g, names)
@@ -279,14 +289,15 @@ def _describe(g: GGUFSet, paths: list[Path]) -> dict:
     ft = g.field("general.file_type", None)
     return {
         "format": FORMAT,
-        "id": f"{arch}:{hashlib.sha256((tokenizer_sha + shapes_sha + sample_sha).encode()).hexdigest()[:12]}",
+        "id": own["id"],
         "arch": arch,
         "name": general["name"],
         "path": str(paths[0].resolve()),
         "files": g.files(),
         "tokenizer_sha": tokenizer_sha,
-        "shapes_sha": shapes_sha,
-        "dims_sha": dims_sha,
+        "shapes_sha": own["shapes_sha"],
+        "dims_sha": own["dims_sha"],
+        "padded": hashes(4),
         "sample_sha": sample_sha,
         "sampled": sampled,
         "weights_hint": weights_hint,
@@ -569,6 +580,7 @@ def _view(x) -> dict | None:
             "dims_sha": text("dims_sha"), "sample_sha": text("sample_sha"), "weights_hint": text("weights_hint"),
             "weights_sample": x.get("weights_sample") if isinstance(x.get("weights_sample"), dict) else None,
             "tensor_types": x.get("tensor_types") if isinstance(x.get("tensor_types"), dict) else None,
+            "padded": x.get("padded") if isinstance(x.get("padded"), dict) else {},
             "general": x.get("general") if isinstance(x.get("general"), dict) else {}}
 
 
@@ -660,6 +672,13 @@ def _tri(a, b):
     return None if a is None or b is None else a == b
 
 
+def _same(A: dict, B: dict, k: str) -> bool | None:
+    """_tri() of a field that depends on how many dimensions the shapes were written with: a record of 0.2.0 may hold the
+    padded form of what a newer one holds as `k` and, padded, in `padded`."""
+    a, b = A[k], B[k]
+    return _tri(a, b) or (None if a is None or b is None else A["padded"].get(k) == b or a == B["padded"].get(k))
+
+
 def _all_float(types: dict | None) -> bool | None:
     return None if not types else all(k in FLOAT_TYPES for k in types)
 
@@ -679,9 +698,9 @@ def explain_lineage(a, b) -> dict:
     if A is None or B is None:
         return {"lineage": "different", "reason": "nothing to compare: a fingerprint is missing", "checks": {}}
     if A["dims_sha"] and B["dims_sha"]:
-        shapes = A["dims_sha"] == B["dims_sha"]
+        shapes = _same(A, B, "dims_sha")
     elif A["shapes_sha"] and B["shapes_sha"]:   # an older record without dims_sha: only the typed shapes (stricter)
-        shapes = A["shapes_sha"] == B["shapes_sha"]
+        shapes = _same(A, B, "shapes_sha")
     else:
         shapes = None
     ga, gb = A["general"], B["general"]
@@ -693,8 +712,8 @@ def explain_lineage(a, b) -> dict:
                                 else (None, False, ""))
     fa, fb = _all_float(A["tensor_types"]), _all_float(B["tensor_types"])
     unquantized = fa and fb
-    checks = {"id": _tri(A["id"], B["id"]), "arch": _tri(A["arch"], B["arch"]), "shapes": shapes,
-              "tokenizer": _tri(A["tokenizer_sha"], B["tokenizer_sha"]), "types": _tri(A["shapes_sha"], B["shapes_sha"]),
+    checks = {"id": _same(A, B, "id"), "arch": _tri(A["arch"], B["arch"]), "shapes": shapes,
+              "tokenizer": _tri(A["tokenizer_sha"], B["tokenizer_sha"]), "types": _same(A, B, "shapes_sha"),
               "samples": _tri(A["sample_sha"], B["sample_sha"]), "weights_hint": _tri(A["weights_hint"], B["weights_hint"]),
               "matrices": matrices, "matrices_exact": exact if matrices is not None else None, "identity": identity}
 
@@ -732,7 +751,9 @@ def explain_lineage(a, b) -> dict:
     evidence = (["the norm tensors match"] if checks["weights_hint"] else []) + ([mdetail] if matrices else [])
     if evidence:
         why = f"the same weights underneath ({'; '.join(evidence)}); differs in {what}"
-        if matrices and not exact:
+        if matrices and not exact and checks["weights_hint"] is None:      # 0.2.0 saw no norms in a padded file
+            why += ". One record has no norm tensors to compare: at that precision a light fine-tune can't be ruled out"
+        elif matrices and not exact:
             why += (". At that precision a light fine-tune that left the norms alone (a merged LoRA) can't be "
                     "ruled out")
         elif not matrices:

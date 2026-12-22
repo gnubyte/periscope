@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -816,28 +817,160 @@ class _Writer(GGUFWriter):
         return super()._pack_val(val, vtype, add_vtype, sub_type)
 
 
-def write_edited_gguf(src: GGUFFile, out_path: str, replaced: dict[str, np.ndarray]) -> None:
-    """Copy a GGUF, replacing some tensors with float16 data (edited tensors are written as F16 so
-    the edit is exact). All metadata and untouched tensors are copied byte-for-byte."""
-    r = src.reader
-    w = _Writer(out_path, arch=src.arch(), endianess=r.endianess)
-    for f in r.fields.values():
-        if f.name == "general.architecture" or f.name.startswith("GGUF."):
+STACK_8BIT = 1 << 29        # weights: a stack of experts with at least this many is stored as 8-bit numbers when edited
+
+
+def edited_type(at: Place) -> GGMLQuantizationType:
+    """How a tensor with edits is stored in a new file: as 16-bit numbers, so the copy computes what Periscope showed. A
+    stack of experts that would be 1 GB or more that way (one edited expert drags hundreds along, since a tensor has one
+    type) as 8-bit ones: twice the size of the 4-bit original instead of four times. What the converter left as 32-bit
+    numbers (norms, biases, routers) stays so: llama.cpp can't calculate with some of those in another type."""
+    if at.ggml_type == GGMLQuantizationType.F32:
+        return GGMLQuantizationType.F32
+    if len(at.shape) == 3 and math.prod(at.shape) >= STACK_8BIT and at.shape[0] % 32 == 0:
+        return GGMLQuantizationType.Q8_0
+    return GGMLQuantizationType.F16
+
+
+def _type_bytes(kind, n: int) -> int:
+    block, size = _gguf.GGML_QUANT_SIZES[kind]
+    return n // block * size
+
+
+def edited_gguf_size(src, replaced) -> int:
+    """Bytes the file `write_edited_gguf` writes will have, within a few MB (its metadata)."""
+    total = 1 << 20
+    for f in src.merged().fields.values():
+        total += sum(int(p.nbytes) for p in f.parts) if not isinstance(f.parts, _ArrayParts) else \
+            int(f.parts.data.nbytes if f.parts.lengths is None else f.parts.lengths.sum() + 8 * f.parts.count)
+    for name, t in src.tensors.items():
+        at = src.where(name)
+        total += _type_bytes(edited_type(at), t.n) if name in replaced else at.n_bytes
+    return total
+
+
+def _encoded(a, kind, swap: bool) -> np.ndarray:
+    """float32 weights [.., width] as numbers of `kind`: F32, F16, or Q8_0 with the same bytes gguf's quantizer gives."""
+    import torch
+    t = torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32)) if isinstance(a, np.ndarray) else a.detach().float().cpu()
+    if kind != GGMLQuantizationType.Q8_0:
+        out = (t.half() if kind == GGMLQuantizationType.F16 else t).numpy()
+        return out.byteswap() if swap else out
+    x = t.reshape(-1, 32)
+    d = x.abs().amax(1, keepdim=True) / 127
+    q = x * torch.where(d == 0, d, 1 / d)
+    q = (torch.sign(q) * (q.abs() + 0.5).floor()).to(torch.int8)
+    d = d.half().numpy()
+    return np.concatenate([(d.byteswap() if swap else d).view(np.uint8), q.numpy().view(np.uint8)], 1)
+
+
+def write_edited_gguf(src, out_path: str, replaced: dict, progress=None) -> dict:
+    """Copy a model (a GGUFFile, or a GGUFSet of one or more parts) into one new GGUF, with some tensors replaced. All
+    metadata and every other tensor are copied byte for byte, a few MB at a time, so a file of any size takes little
+    memory. An edited tensor changes its type (`edited_type`).
+
+    `replaced`: tensor name -> its new weights in numpy order, or, for a stack of experts, {expert: weights} with only
+    those that changed; the others are taken from the file, one at a time. Weights may be given as a function that
+    makes them when they are needed. `progress(bytes done, bytes in all)` is called as it goes and may raise to stop.
+    The file gets its name when it is whole. Returns {"path", "bytes", "types": {tensor: how it was stored}}."""
+    from .big.quants import expand
+    whole, out = src.merged(), Path(out_path)
+    unknown = [n for n in replaced if n not in src.tensors]
+    if unknown:
+        raise RuntimeError(f"This model has no tensor {unknown[0]}")
+    part = out.with_name(out.name + ".partial")
+    w = _Writer(str(part), arch=src.arch(), endianess=whole.endianess)
+    w.data_alignment = int(getattr(whole, "alignment", 0) or w.data_alignment)
+    swap = (whole.endianess == _gguf.GGUFEndian.BIG) != (sys.byteorder == "big")
+    for f in whole.fields.values():
+        if f.name == "general.architecture" or f.name.startswith(("GGUF.", "split.")):
             continue
         vtype = f.types[0]
         sub = (f.types[1] if len(f.types) > 1 else GGUFValueType.INT32) if vtype == GGUFValueType.ARRAY else None
         w.add_key_value(f.name, f.contents(), vtype, sub_type=sub)
-    idx = src._index()
-    for t in r.tensors:
-        if t.name in replaced:
-            arr = replaced[t.name].astype(np.float16)
-            w.add_tensor(t.name, arr, raw_dtype=GGMLQuantizationType.F16)
-        else:
-            w.add_tensor(t.name, t.data, raw_shape=t.data.shape, raw_dtype=t.tensor_type)
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file(progress=False)
-    w.close()
+    todo, total = [], 0
+    for name, t in src.tensors.items():
+        at = src.where(name)
+        kind = edited_type(at) if name in replaced else at.ggml_type
+        size = _type_bytes(kind, t.n) if name in replaced else at.n_bytes
+        shape = (*src.raw(name).data.shape[:-1], at.shape[0])             # (the last axis of `data` counts bytes)
+        w.add_tensor_info(name, [int(n) for n in shape], np.dtype(np.float16), size, kind)
+        todo.append((name, at, kind, size))
+        total += size
+    done, files, buf = 0, {}, memoryview(bytearray(8 << 20))
+    make = lambda v: v() if callable(v) else v                                                     # noqa: E731
+
+    def write(fo, data):
+        nonlocal done
+        fo.write(data)
+        done += len(data)
+        if progress:
+            progress(done, total)
+
+    def copy(fo, at, start, n):
+        f = files.get(at.path) or files.setdefault(at.path, open(at.path, "rb", buffering=0))
+        f.seek(at.offset + start)
+        while n:
+            got = f.readinto(buf[:min(n, len(buf))])
+            if not got:
+                raise RuntimeError(f"{Path(at.path).name} ends too early: was it changed or moved?")
+            write(fo, buf[:got])
+            n -= got
+    try:
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_ti_data_to_file()
+        fo = w.fout[0]
+        w.write_padding(fo, fo.tell())
+        for name, at, kind, size in todo:
+            new = replaced.get(name)
+            if new is None:
+                copy(fo, at, 0, size)
+            elif isinstance(new, dict):
+                E, each = at.shape[-1], at.n_bytes // at.shape[-1]
+                for e in range(E):
+                    if e in new:
+                        a = make(new[e])
+                    elif kind == at.ggml_type:
+                        copy(fo, at, e * each, each)
+                        continue
+                    else:
+                        raw = np.array(src.raw(name).data[e])          # in memory: the file is a read-only map
+                        if swap:
+                            a = np.asarray(dequantize(raw, at.ggml_type), dtype=np.float32)
+                        else:
+                            import torch
+                            a = expand(torch.from_numpy(raw.view(np.uint8).reshape(at.shape[1], -1)), at.ggml_type)
+                    write(fo, memoryview(_encoded(a, kind, swap)).cast("B"))
+            else:
+                a = make(new)
+                if a.size != src.tensors[name].n:
+                    raise RuntimeError(f"The new weights of {name} are {list(a.shape)}; the tensor is {list(reversed(at.shape))}")
+                write(fo, memoryview(_encoded(a, kind, swap)).cast("B"))
+            w.write_padding(fo, size)
+        w.close()
+        os.replace(part, out)
+    except BaseException:
+        for f in w.fout or []:
+            f.close()
+        part.unlink(missing_ok=True)
+        raise
+    finally:
+        for f in files.values():
+            f.close()
+    return {"path": str(out), "bytes": out.stat().st_size, "types": {n: k.name for n, _, k, _ in todo if n in replaced}}
+
+
+def room_for(path, need: int, what: str = "The new file") -> int:
+    """Free bytes on the drive of `path`; RuntimeError, with the numbers, if `need` bytes don't fit on it."""
+    d = Path(path)
+    while not d.exists():
+        d = d.parent
+    free = shutil.disk_usage(d).free
+    if free < need + (1 << 28):                                         # the system needs some to breathe
+        raise RuntimeError(f"{what} would be {need / 1e9:.1f} GB, and the drive with {d} has {free / 1e9:.1f} GB free. "
+                           "Make room there first.")
+    return free
 
 
 def ollama_create(name: str, gguf_path: str, renderer: str | None, parser: str | None, params: str,

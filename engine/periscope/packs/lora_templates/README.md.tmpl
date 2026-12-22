@@ -79,7 +79,7 @@ there: `rsync -a {{target_host}}:{{recipe_dir_remote}}/adapter/ adapter/`.
 | the GPU box, or the Spark | step 4: merge the adapter into the weights, then requantize them to EXL3 |
 | the Spark | step 5: serve the new EXL3 checkpoint with your GLM repo's `start.sh` |
 
-One Spark can't train GLM: TensorFold (what your GLM repo serves with) has no training path, and Unsloth says
+One Spark can't hold GLM's 16-bit LoRA: TensorFold (what your GLM repo serves with) has no training path, and Unsloth says
 bitsandbytes 4-bit QLoRA isn't supported for MoE models, which leaves a 16-bit LoRA on ~640 GB of weights
 **[estimate: 320B parameters x 2 bytes]**. The way back to one Spark is to merge the adapter into the 16-bit weights
 and requantize them to EXL3, the format your repo serves.

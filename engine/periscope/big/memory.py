@@ -18,6 +18,7 @@ import random
 import re
 import threading
 import time
+from itertools import combinations
 
 import torch
 
@@ -25,6 +26,7 @@ from ..gguf_io import total_memory
 
 GB, GIB = 1e9, 1 << 30
 WORKING = 2.0e9            # Python and torch, activations and state, weights being read or expanded right now
+PASS = 0.5e9               # of which for the tokens of a pass; a pass over many borrows the rest from the budget
 FLOOR = 0.25e9             # the smallest cache that is any use
 ROWS_ONLY = ("per_layer_token_embd.weight",)          # read a few rows per token, straight from the file
 
@@ -94,6 +96,87 @@ def budget(device=None, total: float | None = None) -> float:
     """Bytes a `Store` may keep on this computer (or one with `total` bytes of memory)."""
     total = total or total_memory() or 8 * GIB
     return max(FLOOR, usable(total, device) - WORKING)
+
+
+def pass_bytes(width: int, streams: int, tokens: int, layers: int = 0) -> float:
+    """Memory that grows with the tokens of a pass: the streams, what the FFN reads, what it writes and what goes into
+    the experts. With gradients also what is kept for the way back through `layers` layers, the streams that enter each
+    and what its experts wrote, and on the way the streams between a layer's halves and their gradient. (Counted on the
+    tiny models with 24 texts of 384 tokens: 59.5 of the 60 that this gives for GLM, 39.2 of 40 for Qwen4.)"""
+    one = 4.0 * width * tokens
+    return one * ((4 if layers else 2) * streams + 4 + layers * (streams + 1))
+
+
+def batch_tokens(width: int, streams: int, budget: float, layers: int = 0) -> int:
+    """The most tokens a pass should have, if at least a quarter of the budget is to be left for weights."""
+    return max(1, int((0.75 * budget + PASS) / pass_bytes(width, streams, 1, layers)))
+
+
+def pass_cost(s: dict, tokens: int, texts: int = 1, experts: tuple = (0, 0), layers: float = 0.0, room: float = 0.0,
+              together: bool = True) -> dict:
+    """What taking `tokens` tokens (of `texts` texts, all told) through a big model comes to, whichever computer does it:
+
+    weights: how many are expanded; the matrices once, and every expert that one of the tokens goes to. If tokens
+        picked their experts independently, n of them would use 1 - (1 - k/E)^n of the E experts; those of one text
+        share more, so this errs on the high side.
+    bytes: what comes from the drive for that, if `room` bytes of weights stay in memory from pass to pass.
+    products: weights multiplied, all tokens together.
+    runs: how often a text goes through the mixers, which is what handing the work to the computer grows with.
+
+    s: `sizes` of the model; experts: (E, k), how many there are per layer and how many a token uses. layers: the share of
+    the layers a gradient goes back through (0: none). together: False if each text goes through on its own, which
+    costs the matrices and its experts again for each."""
+    E, k = experts
+    n = tokens if together else tokens / max(1, texts)
+    share = 1 - (1 - min(1.0, k / E)) ** n if E and k else 1.0
+    every = s["weights_active"] * E / k if E and k else s["weights_active"]
+    used, times = s["always"] + s["experts"] * share, 1 if together else texts
+    way = 1 + layers                                       # and back: the same weights once more
+    return {"weights": times * way * (s["weights_always"] + every * share), "bytes": times * way * max(0.0, used - room),
+            "products": tokens * (1 + 2 * layers) * (s["weights_always"] + s["weights_active"]), "runs": texts * (1 + 2 * layers)}
+
+
+# The slowest a computer is taken to be at each of these before it was measured, in seconds per piece: a processor, and
+# Apple's GPUs (an M1's took 15e9 weights a second and at least 1.8e11 products).
+SLOWEST = {"weights": 1 / 0.2e9, "bytes": 1 / 0.1e9, "products": 1 / 2e9, "runs": 2.0}
+SLOWEST_GPU = {**SLOWEST, "weights": 1 / 4e9, "products": 1 / 1e11}
+
+
+def seconds(samples: list, cost: dict, drive: tuple | None = None, off: float = 0.1,
+            slowest: dict = SLOWEST) -> tuple[float, float] | None:
+    """(low, high): how long something that costs `cost` (see `pass_cost`) should take on a computer that took t seconds
+    for each `samples` = [(cost, t)]. None without samples.
+
+    A pass takes so much per weight, per product, per byte and per run. A few passes don't tell the four apart, so
+    the answer is the range over all speeds, none negative, that give every sample's time to within a factor of
+    1 + `off` (or the smallest that any speeds reach). A sample like the thing asked about narrows it, one that is far
+    from it leaves it wide, as it should be. Reading and computing overlap, so when both take long the lower end is
+    nearer.
+    drive: (low, high) bytes per second, if known. slowest: what is taken for granted, `SLOWEST` or `SLOWEST_GPU`."""
+    import numpy as np
+    keys, K = list(slowest), len(slowest)
+    rows = np.array([[c[k] / t for k in keys] for c, t in samples if t > 0], dtype=float)
+    if not len(rows):
+        return None
+    scale = np.array([slowest[k] for k in keys])           # speeds from here on as parts of the slowest: 0 to 1
+    rows, want = rows * scale, np.array([cost[k] for k in keys], dtype=float) * scale
+    box = np.array([[0.0, 1.0]] * K)
+    if drive:
+        box[1] = [1 / drive[1] / scale[1], min(1.0, 1 / drive[0] / scale[1])]
+    while True:
+        A = np.concatenate([rows, -rows, np.eye(K), -np.eye(K)])                           # A x <= b
+        b = np.concatenate([np.full(len(rows), 1 + off), np.full(len(rows), -1 / (1 + off)), box[:, 1], -box[:, 0]])
+        some = np.array(list(combinations(range(len(A)), K)))
+        M = A[some]
+        good = np.abs(np.linalg.det(M)) > 1e-12 * np.prod(np.linalg.norm(M, axis=2) + 1e-30, axis=1)
+        x = np.linalg.solve(M[good], b[some][good][..., None])[..., 0] if good.any() else np.zeros((0, K))
+        x = x[(x @ A.T <= b + 1e-9).all(1)]                 # the corners of what is possible: the extremes lie there
+        if len(x):
+            t = x @ want
+            return float(t.min()), float(t.max())
+        off *= 1.5
+        if off > 1e3:
+            return None
 
 
 def ahead(budget: float) -> float:

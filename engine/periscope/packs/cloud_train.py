@@ -1,4 +1,5 @@
-"""Train a LoRA recipe on rented GPUs or a hosted fine-tuning service, then bring the adapter home.
+"""Train a LoRA recipe on rented GPUs or a hosted fine-tuning service, then bring the adapter home. An alternative to
+training on this computer (packs/variant.py, method "local-lora"), for when that takes too long.
 
     from periscope.packs import cloud_train as ct
 

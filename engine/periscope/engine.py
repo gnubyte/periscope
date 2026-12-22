@@ -6,22 +6,33 @@ import json
 import math
 import os
 import re
+import shlex
+import shutil
 import threading
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 import torch
 
+from .big import memory
+from .big.common import DENSE_GROUPS
+from .big.glm5next import Glm5Next
+from .big.qwen4exp import Qwen4Exp
+from .big.store import Experts, Matrix
 from .data import CATEGORIES, CORPUS, PROBES, NEUTRAL
-from .gguf_io import (GGUFFile, list_ollama_models, write_edited_gguf, ollama_create, local_models, describe_file,
-                      known_model_folders, total_memory, _params_from_label)
-from .qwen35 import Qwen35, Recorder, Intervention
+from .gguf_io import (GGUFFile, GGUFSet, _open_reader, list_ollama_models, write_edited_gguf, edited_gguf_size, room_for,
+                      ollama_create, local_models, describe_file, known_model_folders, total_memory, _params_from_label)
+from .qwen35 import Qwen35, Recorder, Intervention, pick_device
 from .transformer import Transformer
 from .tokenizer import make_tokenizer
 
-SUPPORTED_ARCHS = {"qwen35", "gemma3", "granitemoe"}
+# The two big families run piece by piece from their file (periscope/big), so a model larger than this computer's memory
+# opens too; the others are held in memory whole.
+BIG = {"qwen4exp": Qwen4Exp, "glm5-next": Glm5Next}
+SUPPORTED_ARCHS = {"qwen35", "gemma3", "granitemoe", *BIG}
 # Plain-English description of each supported family, shown in the model picker and on the Start screen.
 FAMILY = {
     "qwen35": {"name": "Qwen 3.5", "kind": "hybrid",
@@ -33,10 +44,21 @@ FAMILY = {
     "granitemoe": {"name": "Granite MoE", "kind": "moe",
                    "plain": "A mixture of experts: each layer has a pool of small specialist networks and a router "
                             "that sends each word to just a few of them. You can see which experts every word used."},
+    "qwen4exp": {"name": "Qwen4", "kind": "moe",
+                 "plain": "A big mixture of experts: hundreds of small specialists in every layer, of which each word uses "
+                          "about ten. Most layers keep a running summary of the text; every 4th looks back at the words "
+                          "themselves. Periscope reads the specialists from your drive when a word needs them."},
+    "glm5-next": {"name": "GLM-5.3", "kind": "moe",
+                  "plain": "A very big mixture of experts: after the first few layers, each word goes to a handful of "
+                           "hundreds of specialists. Most layers keep a running summary of the text; some look back at "
+                           "the words themselves. Most of the model stays on your drive while it runs."},
 }
 STOPWORDS = set("the a an of to is are was were be in on at and or for it its this that with as by from i you he she "
                 "we they his her their our your my me him them do does did not no yes so but if then than".split())
 CAT_KEYS = list(CATEGORIES)
+TRACE_ROOM = 1 << 30       # bytes all kept traces may take together (the newest always stays)
+VIEW_ROOM = 1 << 25        # weights read for the picture of a big model's tensor; of a bigger one, evenly spread rows
+READ_ROOM = 256 << 20      # bytes one trace of a big model may keep of what every layer's guess is read from
 
 
 def slug(s: str) -> str:
@@ -47,6 +69,7 @@ def comp_id(l, kind, idx):
     return f"L{l}.{'H' if kind == 'mixer' else 'G'}{idx}"
 
 
+@lru_cache(1 << 16)
 def parse_comp(cid: str):
     m = re.fullmatch(r"L(\d+)\.([HG])(\d+)", cid)
     if not m:
@@ -58,8 +81,52 @@ def b64f16(a: np.ndarray) -> str:
     return base64.b64encode(np.ascontiguousarray(a, dtype=np.float16).tobytes()).decode()
 
 
+def open_parts(parts: list[str]):
+    """One model from its file, or from all of its files in order (Ollama's have no part number in their names)."""
+    return GGUFSet(parts, [_open_reader(p) for p in parts]) if len(parts) > 1 else GGUFFile.open(str(parts[0]))
+
+
+def run_each(m, l: int, es: list[int], xs) -> torch.Tensor:
+    """What experts `es` of layer l write, each for its own input: xs [n, D] -> [n, D]."""
+    if not es:
+        return xs
+    names, out = [n for n in m.W if n.startswith(f"blk.{l}.") and "_exps." in n], []
+    for i, e in enumerate(es):
+        if i % 4 == 0:
+            m.store.prefetch([(n, f) for f in es[i:i + 8] for n in names])
+        out.append(m.expert(l, e, xs[i:i + 1]))
+    return torch.cat(out)
+
+
+def serve_command(path) -> str:
+    return f"llama-server -m {shlex.quote(str(path))} --jinja"
+
+
+def pad_rows(rows: list, width: int) -> np.ndarray:
+    out = np.zeros((len(rows), width), np.float32)
+    for a, r in zip(out, rows):
+        a[:len(r)] = r
+    return out
+
+
+def say_seconds(s: float) -> str:
+    return (f"{max(1, round(s))} second{'s' if round(s) > 1 else ''}" if s < 90 else f"{round(s / 60)} minutes" if s < 5400
+            else f"{s / 3600:.1f} hours")
+
+
+TRAINING = ("strand", "strand-refit", "pack-compile", "variant-build", "variant-rebuild")      # jobs that train the open model
+
+
+class Stopped(Exception):
+    """The user stopped a job. Raised inside its work by Job.check(); the job then ends as stopped, not as failed."""
+
+
 class Job:
-    def __init__(self, kind):
+    """Something that runs in the background. The work sets `progress` (0 to 1) and `msg`, and calls `check()` as often as
+    it can be interrupted. `expect`: how many seconds it should take, as told beforehand (Engine.estimate); it
+    stands in for the time left until the job's own progress says better."""
+
+    def __init__(self, kind, expect: float | None = None):
         self.id = uuid.uuid4().hex[:8]
         self.kind = kind
         self.progress = 0.0
@@ -67,10 +134,45 @@ class Job:
         self.done = False
         self.error = None
         self.result = None
+        self.partial = None        # what there is so far, for work that shows it (a trace's words)
+        self.stopping = self.stopped = False
+        self.expect = expect
+        self._t0 = time.monotonic()
+
+    def stop(self):
+        """Ask the work to end at its next `check()`."""
+        if not self.done:
+            self.stopping, self.msg = True, "Stopping"
+
+    def check(self):
+        if self.stopping:
+            raise Stopped()
+
+    def step(self, progress: float | None = None, msg: str | None = None):
+        """Note how far the work is, unless it was stopped."""
+        self.check()
+        if progress is not None:
+            self.progress = min(0.999, progress)
+        if msg is not None:
+            self.msg = msg
+
+    @property
+    def eta(self) -> float | None:
+        """Seconds left: the estimate made beforehand at first, and more and more what the progress so far says."""
+        if self.done:
+            return 0.0
+        t, p = time.monotonic() - self._t0, self.progress
+        left = t * (1 - p) / p if p >= 0.02 and t >= 2 else None
+        if self.expect is None:
+            return None if left is None else round(left, 1)
+        w = 0.0 if left is None else min(1.0, p / 0.25)
+        return round(w * (left or 0) + (1 - w) * max(self.expect - t, self.expect * 0.05), 1)
 
     def as_dict(self):
         return {"id": self.id, "kind": self.kind, "progress": self.progress, "msg": self.msg,
-                "done": self.done, "error": self.error, "result": self.result}
+                "done": self.done, "error": self.error, "result": self.result, "eta": self.eta, "stopped": self.stopped,
+                "stoppable": True,
+                **({"partial": self.partial} if self.partial is not None else {})}
 
 
 class Engine:
@@ -79,9 +181,9 @@ class Engine:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.status = {"state": "idle", "msg": "No model loaded", "progress": 0.0}
         self.gpu = threading.Lock()
-        self.model: Qwen35 | None = None
-        self.gf: GGUFFile | None = None
-        self.tok: GGUFTokenizer | None = None
+        self.model = None         # Qwen35, Transformer, or one of the big families (big/common.py)
+        self.gf: GGUFFile | GGUFSet | None = None
+        self.tok = None
         self.model_name = None
         self.model_info = None
         self.traces: dict[str, dict] = {}
@@ -93,6 +195,40 @@ class Engine:
         self.edit_cache: dict[str, np.ndarray] = {}
         self.view_cache: tuple[str, np.ndarray] | None = None
         self.strand_live = None   # the strand running live on the loaded model (see strand_jobs)
+        self.plan = None          # memory.plan() of a big model: what fits, how fast it should be
+        self.speed = None         # measured: {"tokens_per_second", "pass_seconds"}
+        self._passes: list[tuple[int, float]] = []      # (tokens, seconds) of the first passes made with this model
+        self._plans: dict = {}    # the picker's plans, by file
+
+    # ================================================================ jobs
+    def run_job(self, kind: str, fn, expect: float | None = None) -> dict:
+        """Run fn(job) on a thread of its own. What it returns is the result; if it raises, the message is the error."""
+        job = Job(kind, expect)
+        self.jobs[job.id] = job
+
+        def run():
+            try:
+                job.result = fn(job)
+                job.progress = 1.0
+                if job.msg in ("", "Stopping"):
+                    job.msg = "Done"
+            except Stopped:
+                job.stopped, job.msg = True, "Stopped"
+            except Exception as e:  # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+                job.error = str(e) or e.__class__.__name__
+            finally:
+                job.done = True
+        threading.Thread(target=run, daemon=True).start()
+        return job.as_dict()
+
+    def stop_job(self, jid: str) -> dict:
+        job = self.jobs[jid]
+        if not hasattr(job, "stop"):
+            raise RuntimeError("This job can't be stopped; it ends by itself.")
+        job.stop()
+        return job.as_dict()
 
     # ================================================================ models
     # ---------------------------------------------------------------- app settings: extra model folders, recent files
@@ -133,27 +269,61 @@ class Engine:
                     "it with llama.cpp's convert_hf_to_gguf.py.")
         if m.get("error"):
             return m["error"]
-        if m.get("split"):
-            return (f"This model is split into {m['split']} files. Periscope can't open split GGUFs yet; merge them into one "
-                    "file first with llama.cpp's llama-gguf-split --merge.")
+        if m.get("missing_parts"):
+            gone = m["missing_parts"]
+            return (f"This model comes in {m.get('split')} files and {len(gone)} of them {'is' if len(gone) == 1 else 'are'} "
+                    f"missing: {', '.join(gone[:3])}{' …' if len(gone) > 3 else ''}. Download the rest into the same folder "
+                    "(if a download is still running, wait for it to finish).")
         if m.get("arch") not in SUPPORTED_ARCHS:
-            return (f"This model family (“{m.get('arch')}”) isn’t supported yet. Periscope runs Qwen 3.5, Gemma 3 and "
-                    "Granite MoE models today.")
+            names = [f["name"] for f in FAMILY.values()]
+            return (f"This model family (“{m.get('arch')}”) isn’t supported yet. Periscope runs {', '.join(names[:-1])} and "
+                    f"{names[-1]} models today.")
+        if m["arch"] in BIG:                     # read piece by piece from the file: too big only if nothing would fit
+            p = m.get("plan") or {}
+            return p.get("text") if p.get("refused") else None
         if mem and m.get("mem_need", 0) > 0.8 * mem:
             return (f"Too big for this computer: Periscope needs about {m['mem_need'] / 1e9:.0f} GB of memory for it (it holds "
-                    f"the weights as 8-bit numbers so it can read and edit every one), and this machine has {mem / 1e9:.0f} GB.")
+                    f"the weights of this family as 8-bit numbers so it can read and edit every one), and this machine has "
+                    f"{mem / 1e9:.0f} GB.")
         return None
+
+    def plan_for(self, m: dict) -> dict | None:
+        """memory.plan() for a picker entry of a big family. Reading the whole index of a file takes a moment, so plans are
+        kept, in the data folder too, until the file changes."""
+        if m.get("arch") not in BIG or m.get("missing_parts") or m.get("error") or not m.get("path"):
+            return None
+        kept = self.data_dir / "model-plans.json"
+        if not self._plans:
+            try:
+                self._plans = json.loads(kept.read_text())
+            except (OSError, ValueError):
+                pass
+        parts, device = m.get("parts") or [m["path"]], str(pick_device())
+        try:
+            key = json.dumps(["1", device, total_memory(), *([p, os.path.getsize(p), os.path.getmtime(p)] for p in parts)])
+            if key not in self._plans:
+                self._plans[key] = memory.plan(open_parts(parts), device=device)
+                kept.write_text(json.dumps(dict(list(self._plans.items())[-200:])))
+        except (OSError, ValueError, KeyError, RuntimeError):
+            return None                          # what is wrong with the file is said when it is opened
+        return self._plans[key]
 
     def models(self):
         st, mem = self._settings(), total_memory()
-        ms = list_ollama_models()
+        ms = list_ollama_models(cache_dir=self.data_dir)
         seen = {os.path.realpath(m["path"]) for m in ms if m.get("path")}
-        ms += [m for m in local_models(st["model_folders"], st["recent_files"]) if os.path.realpath(m["path"]) not in seen]
+        ms += [m for m in local_models(st["model_folders"], st["recent_files"], cache_dir=self.data_dir)
+               if os.path.realpath(m["path"]) not in seen]
         cur = os.path.realpath((self.model_info or {}).get("path") or "") if self.model_name else None
         for m in ms:
             if "mem_need" not in m:
                 m["mem_need"] = int(_params_from_label(m.get("parameter_size")) * 1.1)
+            m["big"], m["plan"] = m.get("arch") in BIG, self.plan_for(m)
             m["why"] = self.why_not(m, mem)
+            m["plan_text"] = (m.pop("plan") or {}).get("text")
+            for k in ("size_bytes_total", "n_params"):
+                m.setdefault(k, None)
+            m.setdefault("missing_parts", [])
             m["supported"] = m["why"] is None
             m["loaded"] = bool(cur and m.get("path") and os.path.realpath(m["path"]) == cur) or (m.get("source") != "file" and m["name"] == self.model_name)
             m["family"] = FAMILY.get(m.get("arch"))
@@ -163,13 +333,21 @@ class Engine:
     def load(self, name: str, path: str | None = None):
         if self.status["state"] == "loading":
             raise RuntimeError("A model is already loading")
+        busy = next((j for j in self.jobs.values() if self.big and not j.done and j.kind in TRAINING), None)
+        if busy is not None:                         # hours of work on a big model: not to be thrown away by a click
+            raise RuntimeError(f"{self.model_name} is being trained ({busy.progress:.0%} done). Stop that first, or let it finish; "
+                               "then open the other model.")
         info = None
         if path is None:
-            for m in list_ollama_models():
+            for m in list_ollama_models(cache_dir=self.data_dir):
                 if m["name"] == name:
                     info, path = m, m["path"]
             if not path or not os.path.exists(path):
                 raise RuntimeError(f"Could not find a GGUF file for {name}")
+            if info.get("missing_parts") or info.get("arch") in BIG:
+                why = self.why_not({**info, "plan": self.plan_for(info)}, total_memory())
+                if why:
+                    raise RuntimeError(why)
         else:   # a .gguf file from anywhere on disk (Hugging Face, Atomic Chat, LM Studio, a file the user picked...)
             path = os.path.abspath(os.path.expanduser(path))
             if os.path.isdir(path):
@@ -180,52 +358,185 @@ class Engine:
                 raise RuntimeError("Periscope opens .gguf model files. Hugging Face models that only come as .safetensors "
                                    "need a GGUF version first (search the model name plus “GGUF” on huggingface.co).")
             st = self._settings()
-            info = next((m for m in local_models(st["model_folders"], []) if os.path.realpath(m["path"]) == os.path.realpath(path)), None) \
-                or describe_file(path, "Opened before")
-            why = self.why_not(info, total_memory())
+            given = describe_file(path, "Opened before")       # its `path` is the first part, whichever part was picked
+            info = next((m for m in local_models(st["model_folders"], [], cache_dir=self.data_dir)
+                         if os.path.realpath(m["path"]) == os.path.realpath(given["path"])), None) or given
+            why = self.why_not({**info, "plan": self.plan_for(info)}, total_memory())
             if why:
                 raise RuntimeError(why)
-            name = info["name"]
+            name, path = info["name"], info["path"]
             st["recent_files"] = [path] + [f for f in st["recent_files"] if f != path][:11]
             self._save_settings(st)
         self.status = {"state": "loading", "msg": "Reading GGUF", "progress": 0.02}
+        parts = (info or {}).get("parts") or [path]
 
         def run():
+            gf = model = None
             try:
-                gf = GGUFFile.open(path)
+                gf = open_parts(parts)
                 if gf.arch() not in SUPPORTED_ARCHS:
-                    raise RuntimeError(f"Architecture '{gf.arch()}' is not supported yet (supported: {', '.join(SUPPORTED_ARCHS)}). "
+                    raise RuntimeError(f"Architecture '{gf.arch()}' is not supported yet (supported: {', '.join(sorted(SUPPORTED_ARCHS))}). "
                                        "Weights can still be browsed in a later version.")
                 tok = make_tokenizer(gf)
                 tok.chat.default_system = (info or {}).get("system")
-                n = sum(1 for t in gf.tensors if t.startswith("blk.")) + 2
 
                 def log(msg):
                     m = re.match(r"loading weights (\d+)/(\d+)", msg)
                     if m:
                         self.status["progress"] = 0.05 + 0.9 * int(m.group(1)) / int(m.group(2))
                     self.status["msg"] = msg
+                for j in self.jobs.values():                 # they work on the model that is about to go
+                    if isinstance(j, Job) and j.kind.split(":")[0] in ("labels", "skills", "trace", "compare", "export"):
+                        j.stop()
                 with self.gpu:
-                    self.model = None
-                    if torch.backends.mps.is_available():
-                        torch.mps.empty_cache()
-                    model = Qwen35(gf, log=log) if gf.arch() == "qwen35" else Transformer(gf, log=log)
-                    self.status["msg"] = "Warming up"
-                    model.forward(tok.doc("Hello world, warming up."), model.new_state(), logits_for="none")
+                    self.close_model()
+                    plan = None
+                    if gf.arch() in BIG:
+                        plan = self._plan_big(gf)
+                        self.status.update(plan_text=plan["text"], msg="Opening the weights", progress=0.05)
+                        model = BIG[gf.arch()](gf, log=log, budget=plan["budget"])
+                    else:
+                        model = Qwen35(gf, log=log) if gf.arch() == "qwen35" else Transformer(gf, log=log)
+                    speed, passes = self._warm_up(model, tok)
                 self.gf, self.tok, self.model, self.model_name = gf, tok, model, name
                 self.model_info = info or {"name": name, "path": path}
-                self.traces.clear()
-                self.edit_cache.clear()
-                self.strand_live = None
-                self.view_cache = None
+                self.plan, self.speed, self._passes = plan, speed, passes
                 self.load_project()
-                self.status = {"state": "ready", "msg": f"{name} loaded on {model.device}", "progress": 1.0}
+                self.status = {"state": "ready", "msg": f"{name} loaded on {model.device}", "progress": 1.0,
+                               **({"plan_text": plan["text"]} if plan else {})}
             except Exception as e:  # noqa
                 import traceback
                 traceback.print_exc()
-                self.status = {"state": "error", "msg": str(e), "progress": 0.0}
+                if model is not None or self.model is None:
+                    self.model = self.model or model
+                    self.close_model()
+                if gf is not None and hasattr(gf, "close") and gf is not self.gf:
+                    gf.close()
+                why = f"This file is incomplete: it holds no “{e.args[0]}”" if isinstance(e, KeyError) and e.args else str(e)
+                self.status = {"state": "error", "msg": why, "progress": 0.0}
 
         threading.Thread(target=run, daemon=True).start()
+
+    def close_model(self):
+        """Let go of the loaded model: its weights in memory, its files and everything computed with it."""
+        store, gf = getattr(self.model, "store", None), self.gf
+        self.model = self.gf = self.tok = self.model_name = self.model_info = None
+        self.plan = self.speed = self.strand_live = self.view_cache = None
+        self.traces.clear()
+        self.edit_cache.clear()
+        if store is not None:
+            store.close()
+        if hasattr(gf, "close"):
+            gf.close()
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+
+    def _plan_big(self, gf) -> dict:
+        """What to expect of a big model here. When it doesn't fit in memory, the speed of its drive decides, so that is
+        measured for a second instead of taken from a table."""
+        device = str(pick_device())
+        plan = memory.plan(gf, device=device)
+        if plan["refused"]:
+            raise RuntimeError(plan["text"])
+        if not plan["fits"]:
+            self.status.update(plan_text=plan["text"], msg="Measuring how fast the drive is", progress=0.04)
+            plan = memory.plan(gf, device=device, drive=memory.measure_drive(gf) or None)
+        return plan
+
+    def _warm_up(self, model, tok) -> tuple[dict, list]:
+        """The first pass through a model, timed, and a few single tokens: ({"tokens_per_second", "pass_seconds"},
+        [(tokens, seconds)]).
+
+        A big model also gets the first text 16 times side by side. That uses the same experts again, so it tells apart
+        what a weight costs (read, expanded) and what a token costs (multiplied). Without it, how long labeling or
+        training takes could only be told to within a factor of ten."""
+        big = getattr(model, "big", False)
+        ids, st = tok.doc("Hello world, warming up. The quick brown fox jumps over the lazy dog."), model.new_state()
+        self.status.update(msg="Warming up: the first words are read from your drive" if big else "Warming up")
+        hooks = {}
+        if big:
+            hooks["streams"] = lambda l, x: self.status.update(progress=0.1 + 0.5 * (l + 1) / model.L)
+        else:                                      # the first pass of a model in memory is mostly the GPU getting ready
+            model.forward(ids, model.new_state(), logits_for="none")
+        t0 = time.monotonic()
+        lg, _ = model.forward(ids, st, hooks=hooks)
+        nxt = int(lg.argmax())
+        passes = [(len(ids), time.monotonic() - t0)]
+        self.status.update(msg="Warming up: measuring the speed", progress=0.6)
+        if big:
+            many = 16
+            model.forward_many([ids] * many, logits_for="none", hooks=[
+                {"streams": lambda l, x: self.status.update(progress=0.6 + 0.3 * (l + 1) / model.L)}] + [None] * (many - 1))
+        t1, n = time.monotonic(), 0
+        while n < 1 or (n < 4 and time.monotonic() - t1 < 4):
+            lg, _ = model.forward([nxt], st)
+            nxt, n = int(lg.argmax()), n + 1
+        passes.append((1, (time.monotonic() - t1) / n))
+        return {"tokens_per_second": round(1 / max(passes[1][1], 1e-6), 3), "pass_seconds": round(passes[0][1], 3)}, passes
+
+    # ================================================================ how long things take
+    def _seconds(self, tokens: float, texts: int = 1, layers: int = 0, passes: float = 1) -> tuple[float, float]:
+        """(low, high) seconds for going `passes` times through `tokens` tokens of `texts` texts, `layers` of the layers also
+        backwards, from the passes timed on this computer. A big model takes all texts along in one pass, and its own
+        passes say what one costs (BigModel.seconds); one in memory takes them one by one, and its first two passes gave
+        so much per pass and so much per token."""
+        if self.big:
+            low, high = self.model.seconds(max(1, round(tokens)), texts, layers)
+            return passes * low, passes * high
+        (many, long), (_, one) = self._passes
+        token = max(0.0, (long - one) / max(1, many - 1))
+        s = passes * (1 + 2 * layers / self.model.L) * (texts * max(0.0, one - token) + tokens * token)
+        return 0.6 * s, 1.8 * s
+
+    def _note_speed(self, seconds: list[float]):
+        """What the words of an answer took, for the next estimate. (The first one waits for the prompt.)"""
+        if len(seconds) > 4 and self.speed:
+            now = 1 / max(float(np.median(seconds[1:])), 1e-6)
+            self.speed["tokens_per_second"] = round(0.5 * self.speed["tokens_per_second"] + 0.5 * now, 3)
+
+    def _expect(self, op: str, **kw) -> float:
+        return sum(self.estimate(op, **kw)["seconds"]) / 2
+
+    def estimate(self, op: str, tokens: int | None = None, steps: int | None = None, mode: str = "profile",
+                 skill: str | None = None, form: str = "full") -> dict:
+        """How long something will take on this computer, before it starts: {"seconds": [low, high], "text", "measured"}.
+
+        op: "label", "skills" (`mode` "profile", "sweep" or "verify"), "trace" (`tokens`: words to write), "saliency" (the
+        gradient probe before training), "train" (`steps` of `tokens` tokens each), or "export" (which also says how big
+        the file gets and how much room there is)."""
+        self.require()
+        m, extra = self.model, {}
+        if op == "label":
+            enc = self._sample_texts()[1]
+            low, high = self._seconds(sum(map(len, enc)), len(enc), passes=1 if self.big else 2)
+            high *= 1.3                                       # and the experts once more, on their average input
+        elif op == "skills":
+            keys = [skill] if mode == "sweep" and skill in PROBES else list(PROBES)
+            times = m.L + 1 if mode == "sweep" else 2 if mode == "verify" or self.project.get("frozen") else 1
+            enc = self._probe_texts(keys)[0]
+            n, texts = times * sum(map(len, enc)), times * len(enc)
+            parts = math.ceil(n / self._batch_tokens()) if self.big else 1        # as many as memory allows side by side
+            low, high = self._seconds(n / parts, math.ceil(texts / parts), passes=parts)
+        elif op == "trace":
+            (low, high), words = self._seconds(32), (tokens or 160) / self.speed["tokens_per_second"]
+            low, high = low + 0.3 * words, high + 1.4 * words                     # it may well stop earlier
+        elif op == "saliency":
+            low, high = self._seconds(tokens or 6 * 256, 6, m.L)
+        elif op == "train":
+            n = tokens or 384
+            low, high = self._seconds(n, math.ceil(n / 384), m.L, steps or 60)
+        elif op == "export":
+            extra = self.export_size(form)
+            low, high = extra["bytes"] / 3e9, extra["bytes"] / 0.4e9              # copied: read and written
+        else:
+            raise ValueError(f"Unknown operation “{op}”: label, skills, trace, saliency, train or export")
+        sec = [round(low, 1), round(max(high, 0.1), 1)]
+        a, b = say_seconds(sec[0]), say_seconds(sec[1])
+        if a.split()[-1] == b.split()[-1]:
+            a = a.split()[0]
+        text = f"about {b}" if a.split()[0] == b.split()[0] else f"about {a} to {b}"
+        return {"seconds": sec, "measured": op != "export",
+                "text": f"{text}, from the speed {'typical of drives' if op == 'export' else 'measured on this computer'}", **extra}
 
     def require(self):
         if self.model is None:
@@ -253,7 +564,7 @@ class Engine:
         self.stats = dict(np.load(sp)) if sp.exists() else None
         if self.model is not None:
             self.model.ffn_perm = None
-            if self.stats is not None and "ffn_perm" in self.stats:
+            if self.stats is not None and "ffn_perm" in self.stats and not self.big:
                 self.model.ffn_perm = [torch.from_numpy(self.stats["ffn_perm"][l].astype(np.int64)).to(self.model.device)
                                        for l in range(self.model.L)]
         kp = d / "skills.json"
@@ -261,6 +572,11 @@ class Engine:
         # re-apply saved weight edits
         if self.project["edits"]:
             self.reapply_edits({e["tensor"] for e in self.project["edits"]})
+
+    @property
+    def big(self) -> bool:
+        """Whether the loaded model is one that runs piece by piece from its file."""
+        return bool(getattr(self.model, "big", False))
 
     def save_project(self):
         (self.proj_dir() / "project.json").write_text(json.dumps(self.project, indent=1))
@@ -277,13 +593,20 @@ class Engine:
         m = self.require()
         gf = self.gf
         layers = []
+        big, of = self.big, {}
+        for n in gf.tensors:
+            of.setdefault(n.split(".")[1] if n.startswith("blk.") else "", []).append(n)
+        engram = getattr(getattr(m, "engram", None), "layer", None)
         for l in range(m.L):
-            ts = [n for n in gf.tensors if n.startswith(f"blk.{l}.")]
-            layers.append({"l": l, "type": m.layer_type(l),
+            ts = of.get(str(l), [])
+            heads, width = self.mixer_shape(l)
+            n, kind = self.ffn_units(l)
+            layers.append({"l": l, "type": m.layer_type(l), "mixer": [heads, width], "ffn": {"n": n, "kind": kind},
+                           **({"engram": True} if l == engram else {}),
                            "params": int(sum(gf.tensors[n].n for n in ts)),
                            "tensors": [{"name": n, "dtype": gf.tensors[n].dtype, "shape": gf.tensors[n].shape} for n in sorted(ts)]})
         glob = [{"name": n, "dtype": gf.tensors[n].dtype, "shape": gf.tensors[n].shape}
-                for n in ("token_embd.weight", "output_norm.weight") if n in gf.tensors]
+                for n in (of.get("", []) if big else ("token_embd.weight", "output_norm.weight")) if n in gf.tensors]
         return {
             "name": self.model_name, "arch": gf.arch(), "path": gf.path,
             "params": int(gf.meta.get("general.parameter_count") or sum(t.n for t in gf.tensors.values())),
@@ -294,11 +617,31 @@ class Engine:
             "family": FAMILY.get(gf.arch()), "bos": bool(self.tok.bos_text),
             "layers": layers, "global": glob, "n_tensors": len(gf.tensors),
             "tied_embeddings": "output.weight" not in gf.tensors,
-            "device": str(m.device),
+            "device": str(m.device), "big": big, "plan": self.plan, "speed": self.speed,
             "labels": self.labels, "project": self.project, "categories": CATEGORIES,
             "skills": self.skill_results,
             "info": {k: v for k, v in (self.model_info or {}).items() if k != "parameters"},
         }
+
+    def mixer_shape(self, l: int) -> tuple[int, int]:
+        """(heads, numbers per head) of layer l's mixer output, before its output projection."""
+        m = self.model
+        if hasattr(m, "mixer_shape"):
+            return m.mixer_shape(l)
+        return (m.H, m.HD) if m.is_attn(l) or not hasattr(m, "ssm_vheads") else (m.ssm_vheads, m.ssm_state)
+
+    def comp_heads(self, l: int) -> list[list[int]]:
+        """The heads of each mixer component of layer l."""
+        m = self.model
+        ch = m.comp_heads(l) if hasattr(m, "comp_heads") else None if m.is_attn(l) else getattr(m, "dn_heads", None)
+        return ch or [[h] for h in range(m.n_mix)]
+
+    def ffn_units(self, l: int) -> tuple[int, str]:
+        """How many components layer l's FFN has, and what they are: experts, or clusters of neurons."""
+        m = self.model
+        if hasattr(m, "ffn_units"):
+            return m.ffn_units(l)
+        return m.n_ffn_groups, "expert" if m.moe else "cluster"
 
     # ================================================================ interventions
     def interventions(self, frozen: dict | None = None, steer: list | None = None):
@@ -313,20 +656,21 @@ class Engine:
             if not pc:
                 continue
             l, kind, idx = pc
+            unit = "head" if kind == "mixer" else self.ffn_units(l)[1] if l < m.L else ""
+            if l >= m.L or idx >= (m.n_mix if kind == "mixer" else self.ffn_units(l)[0]):
+                continue                          # saved for another model of the same name
             mode = spec if isinstance(spec, str) else spec.get("mode", "zero")
             k = 1.0 if isinstance(spec, str) else float(spec.get("k", 1.0))
             vec = None
-            if mode in ("mean", "clamp") and self.stats is not None:
+            if self.big and unit == "expert":
+                pass                              # frozen at the router: no vector to put in its place
+            elif mode in ("mean", "clamp") and self.stats is not None:
                 if kind == "ffn":
-                    G = m.ffn_group
                     vec = torch.from_numpy(self.stats["ffn_mean"][l, self.group_neurons(l, idx)].astype(np.float32))
                 else:
-                    o = self.stats["mix_mean"][l]  # [4096]
-                    if m.is_attn(l):
-                        vec = torch.from_numpy(o.reshape(m.H, m.HD)[idx:idx + 1].astype(np.float32))
-                    else:
-                        oo = o.reshape(m.ssm_vheads, m.ssm_state)
-                        vec = torch.from_numpy(oo[m.dn_heads[idx]].astype(np.float32))
+                    heads, width = self.mixer_shape(l)
+                    o = self.stats["mix_mean"][l][:heads * width].reshape(heads, width)
+                    vec = torch.from_numpy(o[self.comp_heads(l)[idx]].astype(np.float32))
                 if mode == "clamp":
                     # "pin on": the component's mean direction scaled up to its 99th-percentile strength
                     key = "ffn" if kind == "ffn" else "mix"
@@ -355,21 +699,29 @@ class Engine:
             ffnn = ffn / np.maximum(ffn.max(axis=(1, 2), keepdims=True), 1e-6)
         return np.clip(mixn, 0, 1.5), np.clip(ffnn, 0, 1.5)
 
+    def start_trace(self, prompt: str, max_new: int = 160, **kw) -> dict:
+        """`trace` in the background: the job's `partial` grows word by word, and stopping it keeps the words so far."""
+        self.require()
+        return self.run_job("trace", lambda job: self.trace(prompt, max_new, job=job, **kw),
+                            self._expect("trace", tokens=max_new))
+
     def trace(self, prompt: str, max_new: int = 160, think: bool = False, system: str | None = None,
-              frozen: dict | None = None, steer: list | None = None, raw: bool = False):
+              frozen: dict | None = None, steer: list | None = None, raw: bool = False, job: Job | None = None):
         m, tok = self.require(), self.tok
         ids = tok.doc(prompt) if raw else tok.encode(tok.chat_prompt(prompt, system=system, think=think))
         ivs = self.interventions(frozen, steer)
-        rec = Recorder(m.L)
-        t0 = time.time()
+        rec = Recorder(m.L, keep_resid=not self.big)
         with self.gpu:
-            out = m.generate(ids, max_new=max_new, stop_ids=tok.stop_ids, rec=rec, ivs=ivs)
+            t0 = time.time()
+            out, more, took = self._answer(ids, max_new, rec, ivs, job)
+        self._note_speed(took)
         dt = time.time() - t0
-        R = rec.cat()
+        R = {**rec.cat(), **more}
         all_ids = ids + out
         T = len(all_ids)
         # recorder covers positions 0..T-2 (the last sampled token is never fed back); pad last
         def padT(a):
+            a = a[:, :T]
             if a.shape[1] < T:
                 a = torch.cat([a, torch.zeros_like(a[:, :1]).repeat(1, T - a.shape[1], *([1] * (a.dim() - 2)))], 1)
             return a
@@ -381,16 +733,95 @@ class Engine:
             "pieces": [tok.piece(i) for i in all_ids], "special": [i in tok.special for i in all_ids],
             "mix": mixn.astype(np.float32), "ffn": ffnn.astype(np.float32),
             "mix_out": padT(R["mixn"]).numpy(), "ffn_out": padT(R["ffnn"]).numpy(),
-            "resid": padT(R["resid"]), "frozen": dict(frozen if frozen is not None else self.project.get("frozen", {})),
+            "frozen": dict(frozen if frozen is not None else self.project.get("frozen", {})),
             "steer": steer or [], "text": tok.decode(out), "seconds": dt, "tps": len(out) / max(dt, 1e-6),
             "created": time.time(),
         }
+        if self.big:       # the state each layer's guess is read from, for the last `read` positions; and its size
+            tr["read"], tr["resid_norm"], tr["read_from"] = R["read"], padT(R["norm"]).numpy(), R["read_from"]
+        else:
+            tr["resid"] = padT(R["resid"])
         if m.moe:  # raw router weights: [L, T, experts], 0 for experts the token was not sent to
-            tr["route"] = padT(R["ffn"]).numpy().astype(np.float32)
+            tr["route"] = ffn.astype(np.float32)
+            for l in range(m.L):
+                if self.ffn_units(l)[1] != "expert":
+                    tr["route"][l] = 0             # a dense layer among them: its cells are clusters of neurons
         self.traces[tid] = tr
-        while len(self.traces) > 12:
+        size = lambda t: sum(a.nbytes for a in t.values() if isinstance(a, (np.ndarray, torch.Tensor)))      # noqa: E731
+        while len(self.traces) > 12 or (len(self.traces) > 1 and sum(map(size, self.traces.values())) > TRACE_ROOM):
             self.traces.pop(next(iter(self.traces)))
         return self.trace_summary(tr)
+
+    def _answer(self, ids: list[int], max_new: int, rec, ivs, job: Job | None = None) -> tuple[list[int], dict, list]:
+        """The model's answer to `ids`, recorded in `rec`; for a big model also the state its guesses are read from
+        ("read", [L + 1, positions, D], of position `read_from` on) and the size of its streams ("norm", [L + 1, T]); and
+        the seconds each word took.
+        With a job: the words show in its `partial`, and when it is stopped the answer ends there."""
+        m, tok = self.model, self.tok
+        out, took, t0 = [], [], time.monotonic()
+        first = sum(self._seconds(len(ids))) / 2
+        whole = max(1e-3, first + max_new / self.speed["tokens_per_second"])
+
+        def show(tok_id=None):
+            nonlocal t0
+            if tok_id is not None:
+                out.append(tok_id)
+                took.append(round(time.monotonic() - t0, 3))
+                t0 = time.monotonic()
+            if job is not None:
+                job.partial = {"n_prompt": len(ids), "pieces": [tok.piece(i) for i in out], "text": tok.decode(out),
+                               "seconds": list(took), "max_new": max_new}
+                job.step((first + len(out) / max_new * (whole - first)) / whole if out else None,
+                         f"Word {len(out)} of at most {max_new}" if out else "Reading the prompt")
+        show()
+        if not self.big:
+            try:
+                m.generate(ids, max_new=max_new, stop_ids=tok.stop_ids, rec=rec, ivs=ivs, on_token=show)
+            except Stopped:
+                if not out:
+                    raise
+                job.stopped, job.msg = True, "Stopped"
+            return out, {}, took
+        # Only what the lens can show is kept of a long prompt: a full record of one is gigabytes.
+        keep = max(64, int(READ_ROOM / ((m.L + 1) * m.D * 2)) - max_new)
+        reads, norms, cur = [], [], None
+
+        def see(l, x):
+            if job is not None:
+                job.check()
+                if not out:
+                    job.progress = max(job.progress, 0.98 * (l + 1) / m.L * first / whole)
+            cur[0].append(m.readout(x[-keep:]).to(torch.float16))
+            cur[1].append(m.mean(x).norm(dim=-1))
+        st, feed = m.new_state(), ids
+        try:
+            for i in range(max_new + 1):
+                cur = [], []
+                lg, _ = m.forward(feed, st, rec, ivs, hooks={"streams": see})
+                reads.append(torch.stack(cur[0]).cpu())
+                norms.append(torch.stack(cur[1]).float().cpu())
+                nxt = int(lg.argmax())
+                if i == max_new or nxt in tok.stop_ids:
+                    break
+                show(nxt)
+                feed = [nxt]
+        except Stopped:
+            if not out:
+                raise
+            job.stopped, job.msg = True, "Stopped"
+        return out, {"read": torch.cat(reads, 1), "norm": torch.cat(norms, 1), "read_from": max(0, len(ids) - keep)}, took
+
+    def _read(self, tr: dict, t: int):
+        """What each layer's guess at position t of a trace is read from: [L + 1, D]."""
+        if "resid" in tr:
+            return tr["resid"][:, t]
+        i = t - tr["read_from"]
+        if i < 0:
+            raise ValueError(f"Of a long prompt only the last part keeps every layer's guess: pick word {tr['read_from'] + 1} "
+                             "or a later one.")
+        if i >= tr["read"].shape[1]:
+            return torch.zeros_like(tr["read"][:, 0])      # the last word: it was never fed back
+        return tr["read"][:, i]
 
     def trace_summary(self, tr):
         T = len(tr["ids"])
@@ -414,9 +845,8 @@ class Engine:
     def lens(self, tid: str, t: int, k: int = 5):
         m, tok = self.require(), self.tok
         tr = self.get_trace(tid)
-        res = tr["resid"][:, t]  # [L+1, D]
         with self.gpu:
-            ids, ps = m.lens(res, k)
+            ids, ps = m.lens(self._read(tr, t), k)
         nxt = tr["ids"][t + 1] if t + 1 < len(tr["ids"]) else None
         rows = []
         for l in range(ids.shape[0]):
@@ -427,13 +857,17 @@ class Engine:
     def fired(self, tid: str, t: int, n: int = 16):
         tr = self.get_trace(tid)
         m = self.require()
-        items = []
         mix, ffn = tr["mix"][:, t], tr["ffn"][:, t]
-        for l in range(m.L):
-            for i in range(mix.shape[1]):
-                items.append((float(mix[l, i]), comp_id(l, "mixer", i)))
-            for g in range(ffn.shape[1]):
-                items.append((float(ffn[l, g]), comp_id(l, "ffn", g)))
+        real = np.array([self.ffn_units(l)[0] for l in range(m.L)])[:, None] > np.arange(ffn.shape[1])[None]
+        acts = np.concatenate([mix, np.where(real, ffn, -1.0)], 1)      # [L, components]
+        flat, n = acts.ravel(), min(max(int(n), 0), int(mix.size + real.sum()))
+        if not n:
+            return []
+        floor = np.partition(flat, flat.size - n)[flat.size - n]        # the n-th largest: only those can be among them
+        items = []
+        for i in np.flatnonzero(flat >= floor):
+            l, c = divmod(int(i), acts.shape[1])
+            items.append((float(flat[i]), comp_id(l, *(("mixer", c) if c < mix.shape[1] else ("ffn", c - mix.shape[1])))))
         items.sort(reverse=True)
         return [{"id": cid, "act": round(a, 4)} for a, cid in items[:n]]
 
@@ -461,9 +895,9 @@ class Engine:
         j = max(1, min(int(j), T - 1))
         t = j - 1                          # the residual stream at t is what predicts token j
         target = ids[j]
-        res = tr["resid"][:, t].float().to(m.device)      # [L+1, D]
+        res = self._read(tr, t).float().to(m.device)      # [L+1, D]
         with self.gpu:
-            p = m.unembed(res).softmax(-1)
+            p = (m.unembed_read(res) if self.big else m.unembed(res)).softmax(-1)
             pt = p[:, target].cpu().numpy()
             top_p, top_i = p.max(-1)
             rank = (p > p[:, target:target + 1]).sum(-1).cpu().numpy()
@@ -508,7 +942,6 @@ class Engine:
     # ================================================================ breakpoints
     def eval_breakpoints(self, tid: str, bps: list[dict]):
         tr = self.get_trace(tid)
-        m = self.require()
         L, T = tr["mix"].shape[0], len(tr["ids"])
         syms = {v: k for k, v in self.project.get("symbols", {}).items()}
         out = []
@@ -576,29 +1009,83 @@ class Engine:
     def layer_stack(self, tid: str, t: int):
         tr = self.get_trace(tid)
         mo, fo = tr["mix_out"][:, t], tr["ffn_out"][:, t]
-        res = tr["resid"][:, t].float()
+        norm = tr["resid_norm"][:, t] if "resid_norm" in tr else tr["resid"][:, t].float().norm(dim=-1)
         lens = self.lens(tid, t, 1)
-        return {"t": t, "mix_out": mo.tolist(), "ffn_out": fo.tolist(), "resid_norm": res.norm(dim=-1).tolist(),
+        return {"t": t, "mix_out": mo.tolist(), "ffn_out": fo.tolist(), "resid_norm": norm.tolist(),
                 "lens": [{"piece": r["top"][0]["piece"], "p": r["top"][0]["p"]} for r in lens["rows"]],
                 "next": lens["next"]}
 
     # ================================================================ compare / diff
-    def compare(self, prompt: str, frozen: dict | None = None, steer: list | None = None, max_new: int = 120):
+    def start_compare(self, prompt: str, max_new: int = 120, **kw) -> dict:
+        """`compare` in the background: with a big model, two answers can take minutes."""
+        self.require()
+        return self.run_job("compare", lambda job: self.compare(prompt, max_new=max_new, job=job, **kw),
+                            2 * self._expect("trace", tokens=max_new))
+
+    def _compare_big(self, ids, max_new, ivs, job):
+        """Both answers and how far they are apart, with as few passes as possible: the logits of the plain answer come
+        with writing it, and one more pass gives the changed model's on the same words."""
+        m, tok = self.model, self.tok
+
+        def write(ivs, at, keep=None):
+            st, feed, out = m.new_state(), ids, []
+
+            def see(l, x):
+                if job is not None:
+                    job.step(at + 0.45 * min(1, (len(out) + (l + 1) / m.L) / (max_new + 1)))
+            while True:
+                lg, _ = m.forward(feed, st, None, ivs, hooks={"streams": see})
+                nxt = int(lg.argmax())
+                if nxt in tok.stop_ids or len(out) >= max_new:
+                    return out
+                if keep is not None:
+                    keep.append(lg.log_softmax(-1).cpu())
+                out.append(nxt)
+                feed = [nxt]
+        plain = []
+        if job is not None:
+            job.msg = "Writing the answer as the model is"
+        base = write(None, 0.0, plain)
+        if not ivs or not base:
+            return base, base if not ivs else write(ivs, 0.45), 0.0, 1.0
+        if job is not None:
+            job.msg = "Writing it with your changes"
+        patched = write(ivs, 0.45)
+        kl, same, n0, out = 0.0, 0, len(ids) - 1, []
+
+        def see(l, x):
+            if job is not None:
+                job.step(0.9 + 0.09 * (l + 1) / m.L)
+            if l == m.L - 1:
+                out.append(m.readout(x[n0:]))
+        m.forward(ids + base[:-1], m.new_state(), None, ivs, logits_for="none", hooks={"streams": see})
+        for i in range(0, len(base), 64):
+            b = m.unembed_read(out[0][i:i + 64]).log_softmax(-1)
+            a = torch.stack(plain[i:i + 64]).to(b.device)
+            kl += float((b.exp() * (b - a)).sum())
+            same += int((a.argmax(-1) == b.argmax(-1)).sum())
+        return base, patched, kl / len(base), same / len(base)
+
+    def compare(self, prompt: str, frozen: dict | None = None, steer: list | None = None, max_new: int = 120,
+                job: Job | None = None):
         m, tok = self.require(), self.tok
         ids = tok.encode(tok.chat_prompt(prompt))
         ivs = self.interventions(frozen, steer)
         with self.gpu:
-            base = m.generate(ids, max_new=max_new, stop_ids=tok.stop_ids)
-            patched = m.generate(ids, max_new=max_new, stop_ids=tok.stop_ids, ivs=ivs)
-            # KL(patched || baseline) on the baseline continuation, teacher-forced
-            seq = ids + base
-            st1, st2 = m.new_state(), m.new_state()
-            lb, _ = m.forward(seq, st1, logits_for="all")
-            lp, _ = m.forward(seq, st2, ivs=ivs, logits_for="all")
-            a = lb[len(ids) - 1:-1].log_softmax(-1)
-            b = lp[len(ids) - 1:-1].log_softmax(-1)
-            kl = (b.exp() * (b - a)).sum(-1).mean().item() if len(base) else 0.0
-            agree = (a.argmax(-1) == b.argmax(-1)).float().mean().item() if len(base) else 1.0
+            if self.big:
+                base, patched, kl, agree = self._compare_big(ids, max_new, ivs, job)
+            else:
+                base = m.generate(ids, max_new=max_new, stop_ids=tok.stop_ids)
+                patched = m.generate(ids, max_new=max_new, stop_ids=tok.stop_ids, ivs=ivs)
+                # KL(patched || baseline) on the baseline continuation, teacher-forced
+                seq = ids + base
+                st1, st2 = m.new_state(), m.new_state()
+                lb, _ = m.forward(seq, st1, logits_for="all")
+                lp, _ = m.forward(seq, st2, ivs=ivs, logits_for="all")
+                a = lb[len(ids) - 1:-1].log_softmax(-1)
+                b = lp[len(ids) - 1:-1].log_softmax(-1)
+                kl = (b.exp() * (b - a)).sum(-1).mean().item() if len(base) else 0.0
+                agree = (a.argmax(-1) == b.argmax(-1)).float().mean().item() if len(base) else 1.0
         bp = [tok.piece(i) for i in base]
         pp = [tok.piece(i) for i in patched]
         import difflib
@@ -611,210 +1098,402 @@ class Engine:
     # ================================================================ labeling
     def start_labeling(self):
         self.require()
-        job = Job("labels")
-        self.jobs[job.id] = job
-        threading.Thread(target=self._labeling, args=(job,), daemon=True).start()
-        return job.as_dict()
+        return self.run_job("labels", self._label_big if self.big else self._labeling, self._expect("label"))
 
-    def _labeling(self, job: Job):
+    def _sample_texts(self) -> tuple[list[tuple[str, str]], list[list[int]], int]:
+        """The texts components are labeled with: [(category, text)], their token ids, and how many tokens at the start of
+        each are left out (the start-of-text token is an outlier in every model that uses one)."""
+        tok = self.tok
+        passages = [(c, p) for c in CAT_KEYS for p in CORPUS[c]] + [("neutral", p) for p in NEUTRAL]
+        return passages, [tok.doc(p) for _, p in passages], 1 if tok.bos_text else 0
+
+    @staticmethod
+    def _component(means, zk, vals, p99: float, mu: float, tok_ctx, passages, keep: int = 8, sparse: bool = False) -> dict:
+        """What the sample texts say about one component: `vals` is its activity at every token, `means` and `zk` its mean
+        activity per category and how far that is above its own average."""
+        sh = means / max(means.sum(), 1e-9)
+        b = int(np.argmax(zk))
+        conf = float(np.clip(zk[b] / 2.0, 0, 1))  # z of 2 std above its mean = full confidence
+        top = np.argsort(-vals)[:keep]
+        examples, toks = [], []
+        for ti in top:
+            if sparse and vals[ti] <= 0:
+                break                              # an expert that few tokens went to
+            pi, j, pieces = tok_ctx[ti]
+            a0 = max(0, j - 8)
+            examples.append({"pre": "".join(pieces[a0:j]), "tok": pieces[j], "post": "".join(pieces[j + 1:j + 4]),
+                             "act": round(float(vals[ti] / max(p99, 1e-6)), 3), "cat": passages[pi][0]})
+            if pieces[j].strip() and pieces[j] not in toks:
+                toks.append(pieces[j])
+        cat = CAT_KEYS[b] if conf >= 0.3 else None
+        K = len(CAT_KEYS)
+        entry = {"cat": cat, "label": None, "conf": round(conf, 3),
+                 "share": {CAT_KEYS[k]: round(float(sh[k]), 3) for k in range(K)},
+                 "z": {CAT_KEYS[k]: round(float(zk[k]), 2) for k in range(K)},
+                 "examples": examples, "top_tokens": toks[:6], "mu": float(mu), "p99": float(p99),
+                 "method": "corpus selectivity"}
+        if cat:
+            entry["label"] = f"{CATEGORIES[cat]}: {', '.join(repr(t) for t in toks[:3])}"
+        return entry
+
+    @staticmethod
+    def _circuit(entry: dict, circ: dict | None):
+        """Note what an attention head did on a sequence of random tokens that came twice."""
+        if not circ:
+            return
+        entry["circuit"] = circ
+        if circ["induction"] >= 0.25:
+            entry.update(cat="circuit", label="Induction head", conf=round(min(1, circ["induction"] * 1.5), 3),
+                         method="repeated-sequence attention test")
+        elif circ["prev"] >= 0.45:
+            entry.update(cat="circuit", label="Previous-token head", conf=round(min(1, circ["prev"]), 3),
+                         method="repeated-sequence attention test")
+
+    def _keep_labels(self, comps: dict, n_tok: int, method: str) -> dict:
+        np.savez(self.proj_dir() / "stats.npz", **self.stats)
+        n_lab = sum(1 for v in comps.values() if v["cat"])
+        self.labels = {"components": comps, "created": time.time(), "corpus_tokens": int(n_tok), "n_labeled": n_lab,
+                       "n_total": len(comps), "clustered": True, "method": method}
+        (self.proj_dir() / "labels.json").write_text(json.dumps(self.labels))
+        self.traces.clear()  # old traces used the previous FFN grouping
+        return {"n_labeled": n_lab, "n_total": len(comps)}
+
+    def _label_big(self, job: Job) -> dict:
+        """Labels for a big model, from ONE pass over the weights: every sample text goes through a layer before the next
+        layer is read (forward_many). A layer is finished as soon as all texts are through it: its experts' mean inputs
+        go through the experts while those are still in memory, which gives what each writes; what that promotes is
+        read off the output matrix at the end, for all at once. Kept until then: the activity of every component at every
+        token (tens of MB) and one vector per expert (up to 200 MB)."""
+        m, tok = self.require(), self.tok
+        L, D, K, dev = m.L, m.D, len(CAT_KEYS), m.device
+        passages, enc, s0 = self._sample_texts()
+        scored = [i for i, (c, _) in enumerate(passages) if c != "neutral"]
+        tc = np.array([CAT_KEYS.index(passages[i][0]) for i in scored for _ in enc[i][s0:]])
+        tok_ctx = []
+        for i in scored:
+            pieces = [tok.piece(t) for t in enc[i]]
+            tok_ctx += [(i, j, pieces) for j in range(s0, len(pieces))]
+        cats = np.stack([tc == k for k in range(K)]).astype(np.float32)
+        cats /= np.maximum(cats.sum(1, keepdims=True), 1)
+        # the probe for induction heads: random tokens, twice
+        hi, rng = min(30000, m.vocab), np.random.default_rng(0)
+        rand = rng.integers(min(1000, hi // 2), hi, 40).tolist()
+        pre, n = [tok.bos_id] if s0 else [], len(rand)
+        rows = torch.arange(n, 2 * n - 1) + len(pre)
+        prev = torch.arange(1, 2 * n) + len(pre)
+
+        keys = CAT_KEYS + ["neutral"]
+        resid = torch.zeros(L + 1, K + 1, D, device=dev)
+        norm = torch.zeros(L + 1, device=dev)
+        mix, ffn = [{} for _ in range(L)], [{} for _ in range(L)]      # layer -> {text: activity [tokens, components]}
+        mix_sum, in_sum, act_sum = {}, {}, {}
+        circuit, comps, writes = {}, {}, []                            # writes: (component ids, what they write [n, D])
+        st = {f"{k}_{w}": np.zeros((L, c), np.float32) for k, c in (("mix", m.n_mix), ("ffn", m.n_ffn_groups))
+              for w in ("p99", "mu")}
+        ffn_mean, done, calls = {}, 0, (L + 1) * (len(enc) + 1)
+
+        def finish(l):
+            """All texts are through layer l: score its components."""
+            units, unit = m.ffn_units(l)
+            for kind, got, C in (("mixer", mix, m.n_mix), ("ffn", ffn, units)):
+                a = torch.cat([got[l][i][:, :C] for i in scored]).float().cpu().numpy()                 # [tokens, C]
+                got[l] = None
+                sparse = kind == "ffn" and unit == "expert"
+                mu, sd, cm = a.mean(0), a.std(0) + 1e-9, cats @ a                                       # cm [K, C]
+                p99 = np.percentile(a, 99, axis=0)
+                if sparse:           # most experts see fewer than 1 % of the tokens: go by those they do see
+                    p99 = np.array([np.percentile(v[v > 0], 99) if (v > 0).any() else 0 for v in a.T], np.float32)
+                    p99 = np.where(p99 > 0, p99, p99.max())
+                key = "mix" if kind == "mixer" else "ffn"
+                st[f"{key}_p99"][l, :C], st[f"{key}_mu"][l, :C] = p99, mu
+                z = (cm - mu) / sd
+                for i in range(C):
+                    cid = comp_id(l, kind, i)
+                    if sparse and mu[i] <= 0:
+                        comps[cid] = {"cat": None, "label": None, "conf": 0.0, "share": {}, "z": {}, "examples": [],
+                                      "top_tokens": [], "mu": 0.0, "p99": float(p99[i]), "expert": {"usage": 0.0, "mean_weight": 0.0},
+                                      "method": "no sample text used this expert"}
+                        continue
+                    comps[cid] = e = self._component(cm[:, i], z[:, i], a[:, i], p99[i], mu[i], tok_ctx, passages, 6, sparse)
+                    if sparse:
+                        e["expert"] = {"usage": round(float((a[:, i] > 0).mean()), 3), "mean_weight": round(float(mu[i]), 4)}
+                    elif kind == "ffn":
+                        G = m.FF // DENSE_GROUPS
+                        e["neurons"] = {"first": list(range(i * G, i * G + min(12, G))), "n": int(G), "mix": {}}
+                    else:
+                        self._circuit(e, circuit.get(cid))
+            if unit == "expert":
+                w = act_sum.pop(l)
+                es = torch.nonzero(w > 0)[:, 0].tolist()
+                at = torch.tensor(es, device=dev)
+                xs = in_sum.pop(l)[at] / w[at][:, None]
+                out = run_each(m, l, es, xs)
+            else:
+                es = [g for g in range(units) if comps[comp_id(l, "ffn", g)]["cat"]]
+                ffn_mean[l] = (act_sum.pop(l) / len(tc)).cpu().numpy()
+                if not es:
+                    return
+                G, x = m.FF // DENSE_GROUPS, torch.zeros(len(es), m.FF, device=dev)
+                for i, g in enumerate(es):
+                    x[i, g * G:(g + 1) * G] = torch.from_numpy(ffn_mean[l][g * G:(g + 1) * G]).to(dev)
+                out = m.w(l, "ffn_down.weight").mm(x)
+            writes.append(([comp_id(l, "ffn", e) for e in es], out.to(torch.float16).cpu()))
+
+        def hooks_for(i):
+            k, held = keys.index(passages[i][0]), {}
+            share = (len(enc[i]) - s0) * sum(1 for c, _ in passages if c == passages[i][0])
+
+            def streams(l, x):
+                nonlocal done
+                done += 1
+                r = m.mean(x)[s0:]
+                resid[l + 1, k] += r.sum(0) / share
+                norm[l + 1] += r.norm(dim=-1).mean() / len(enc)
+                job.step(0.9 * done / calls, f"Reading {len(enc)} sample texts: layer {min(L, max(1, l + 1))} of {L}")
+            if k == K:
+                return {"streams": streams}
+
+            def mixer(l, o):
+                o = o[s0:]
+                mix[l][i] = m.mixer_comp(l, o.view(len(o), *m.mixer_shape(l))).to(torch.float16)
+                mix_sum[l] = mix_sum.get(l, 0) + o.sum(0)
+
+            def after(l, act):
+                act, h = act[s0:], held.pop(l)
+                if m.ffn_units(l)[1] == "expert":
+                    in_sum[l] = in_sum.get(l, 0) + act.T @ h
+                    ffn[l][i] = act.to(torch.float16)
+                else:
+                    ffn[l][i] = m.dense_comp(act).to(torch.float16)
+                act_sum[l] = act_sum.get(l, 0) + act.sum(0)
+                if len(ffn[l]) == len(scored):
+                    finish(l)
+            return {"streams": streams, "mixer": mixer, "ffn": after, "ffn_in": lambda l, h: held.__setitem__(l, h[s0:])}
+
+        def probe(l, a):                                                   # a [H, T, T]
+            r, p = rows.to(a.device), prev.to(a.device)
+            ind, pr = a[:, r, r - n + 1].mean(-1).tolist(), a[:, p, p - 1].mean(-1).tolist()
+            for h in range(len(ind)):
+                cid = comp_id(l, "mixer", h)
+                circuit[cid] = {"induction": round(ind[h], 3), "prev": round(pr[h], 3)}
+                if cid in comps:
+                    self._circuit(comps[cid], circuit[cid])
+
+        def count(l, x):
+            nonlocal done
+            done += 1
+            job.check()
+        with self.gpu, torch.no_grad():
+            m.forward_many([pre + rand + rand] + enc, logits_for="none",
+                           hooks=[{"attn": probe, "streams": count}] + [hooks_for(i) for i in range(len(enc))])
+            job.step(0.9, "Reading off what each expert promotes")
+            ids = [c for cs, _ in writes for c in cs]
+            if ids:
+                ups, downs = self._top_tokens(torch.cat([w for _, w in writes]), 6, 4, job)
+                for cid, up, down in zip(ids, ups, downs):
+                    comps[cid]["promotes"] = [tok.piece(i) for i in up]
+                    comps[cid]["suppresses"] = [tok.piece(i) for i in down]
+        self.stats = {**st, "resid_norm": norm.cpu().numpy(),
+                      "mix_mean": pad_rows([(mix_sum[l] / len(tc)).cpu().numpy() for l in range(L)], m.mix_dim),
+                      "ffn_mean": pad_rows([ffn_mean.get(l, st["ffn_mu"][l]) for l in range(L)],
+                                           max([m.n_ffn_groups, *(len(v) for v in ffn_mean.values())])),
+                      **{f"resid_{c}": resid[:, i].cpu().numpy() for i, c in enumerate(keys)}}
+        order = {cid: i for i, cid in enumerate(comp_id(l, k, i) for l in range(L) for k, C in
+                                                (("mixer", m.n_mix), ("ffn", m.ffn_units(l)[0])) for i in range(C))}
+        res = self._keep_labels(dict(sorted(comps.items(), key=lambda kv: order[kv[0]])), len(tc),
+                                "corpus selectivity + attention tests, all sample texts in one pass over the weights")
+        job.msg = f"Labeled {res['n_labeled']}/{res['n_total']} components"
+        return res
+
+    def _top_tokens(self, vecs, up: int, down: int, job: Job | None = None):
+        """The tokens each vector [n, D] raises and lowers most, with one pass over the output matrix, a block of its rows at
+        a time: 20,000 experts times 250,000 tokens would be 20 GB at once."""
+        m = self.model
+        V, block = int(m.out_w.shape[0]), max(1024, min(1 << 15, (1 << 25) // m.D))
+        best = [torch.zeros(len(vecs), 0), torch.zeros(len(vecs), 0, dtype=torch.int32)]
+        worst = [b.clone() for b in best]
+        for a in range(0, V, block):
+            if job is not None:
+                job.step(0.9 + 0.09 * a / V)
+            w = m.out_w.full(torch.arange(a, min(V, a + block)))
+            found = []
+            for i in range(0, len(vecs), 1024):
+                lg = vecs[i:i + 1024].to(w.device).float() @ w.T
+                found.append([t.cpu() for t in (*lg.topk(min(up, lg.shape[1])), *(-lg).topk(min(down, lg.shape[1])))])
+            v1, i1, v2, i2 = (torch.cat(c) for c in zip(*found))
+            for keep, v, i, k in ((best, v1, i1, up), (worst, v2, i2, down)):
+                v, i = torch.cat([keep[0], v], 1), torch.cat([keep[1], i.to(torch.int32) + a], 1)
+                keep[0], at = v.topk(min(k, v.shape[1]), 1)
+                keep[1] = i.gather(1, at)
+        return best[1].tolist(), worst[1].tolist()
+
+    def _labeling(self, job: Job) -> dict:
+        was = self.require().ffn_perm
         try:
-            m, tok = self.require(), self.tok
-            L, NM, NF, D, G = m.L, m.n_mix, m.n_ffn_groups, m.D, m.ffn_group
-            FF = NF * G          # FFN units scored: neurons (dense) or experts (MoE)
-            moe = bool(m.moe)
-            s0 = 1 if tok.bos_text else 0   # skip the start-of-text token: it is an outlier in every model that uses one
-            K = len(CAT_KEYS)
-            passages = [(c, p) for c in CAT_KEYS for p in CORPUS[c]] + [("neutral", p) for p in NEUTRAL]
-            enc = [tok.doc(p) for _, p in passages]
-            # ---- pass 1: per-neuron (or per-expert) category selectivity -> functional clusters
-            m.ffn_perm = None
-            cat_abs = torch.zeros(L, K, FF, device=m.device)
-            sq = torch.zeros(L, FF, device=m.device)
-            ffn_sum = torch.zeros(L, FF, device=m.device)
-            mix_sum = torch.zeros(L, m.mix_dim, device=m.device)
-            exp_in = torch.zeros(L, FF, D, device=m.device) if moe else None   # mean input each expert received
-            exp_w = torch.zeros(L, FF, device=m.device) if moe else None
-            cur_in = {}
-            cnt = np.zeros(K)
-            for pi, (c, _) in enumerate(passages):
-                if c == "neutral":
-                    continue
-                k = CAT_KEYS.index(c)
-                cnt[k] += len(enc[pi]) - s0
+            return self._label_twice(job)
+        except BaseException:
+            self.model.ffn_perm = was          # the clusters the saved statistics are about
+            raise
 
-                def h_ffn(l, act, k=k):
-                    act = act[s0:]
-                    aa = act.abs()
-                    cat_abs[l, k] += aa.sum(0)
-                    sq[l] += aa.pow(2).sum(0)
-                    ffn_sum[l] += act.sum(0)
-                    if moe:
-                        exp_in[l] += act.T @ cur_in[l][s0:]
-                        exp_w[l] += act.sum(0)
+    def _label_twice(self, job: Job) -> dict:
+        """Labels for a model held in memory: one pass over the sample texts to group its neurons, one to score the groups."""
+        m, tok = self.require(), self.tok
+        L, NM, NF, D, G = m.L, m.n_mix, m.n_ffn_groups, m.D, m.ffn_group
+        FF = NF * G          # FFN units scored: neurons (dense) or experts (MoE)
+        moe = bool(m.moe)
+        K = len(CAT_KEYS)
+        passages, enc, s0 = self._sample_texts()
+        # ---- pass 1: per-neuron (or per-expert) category selectivity -> functional clusters
+        m.ffn_perm = None
+        cat_abs = torch.zeros(L, K, FF, device=m.device)
+        sq = torch.zeros(L, FF, device=m.device)
+        ffn_sum = torch.zeros(L, FF, device=m.device)
+        mix_sum = torch.zeros(L, m.mix_dim, device=m.device)
+        exp_in = torch.zeros(L, FF, D, device=m.device) if moe else None   # mean input each expert received
+        exp_w = torch.zeros(L, FF, device=m.device) if moe else None
+        cur_in = {}
+        cnt = np.zeros(K)
+        for pi, (c, _) in enumerate(passages):
+            if c == "neutral":
+                continue
+            k = CAT_KEYS.index(c)
+            cnt[k] += len(enc[pi]) - s0
 
-                def h_mix(l, o):
-                    mix_sum[l] += o[s0:].sum(0)
-                with self.gpu:
-                    m.forward(enc[pi], m.new_state(), hooks={"ffn": h_ffn, "mixer": h_mix,
-                                                             "ffn_in": lambda l, h: cur_in.__setitem__(l, h)},
-                              logits_for="none")
-                job.progress = 0.4 * (pi + 1) / len(passages)
-                job.msg = (f"Pass 1/2: scoring {L * FF:,} {'expert routes' if moe else 'neurons'} "
-                           f"({pi + 1}/{len(passages)})")
-            n_tok = int(cnt.sum())
-            cm = (cat_abs / torch.tensor(cnt, device=m.device, dtype=torch.float32)[None, :, None]).cpu().numpy()  # [L,K,FF]
-            mean_all = (cat_abs.sum(1) / n_tok).cpu().numpy()                     # [L, FF]
-            std_all = np.sqrt(np.maximum((sq / n_tok).cpu().numpy() - mean_all ** 2, 1e-12))
-            z = (cm - mean_all[:, None]) / std_all[:, None]                        # [L, K, FF] selectivity in std units
-            best = z.argmax(1)
-            strength = z.max(1)
-            perm = np.zeros((L, FF), np.int64)
-            neuron_cat = np.where(strength > 0.35, best, K)         # weakly selective -> "general"
+            def h_ffn(l, act, k=k):
+                act = act[s0:]
+                aa = act.abs()
+                cat_abs[l, k] += aa.sum(0)
+                sq[l] += aa.pow(2).sum(0)
+                ffn_sum[l] += act.sum(0)
+                if moe:
+                    exp_in[l] += act.T @ cur_in[l][s0:]
+                    exp_w[l] += act.sum(0)
+
+            def h_mix(l, o):
+                mix_sum[l] += o[s0:].sum(0)
+            with self.gpu:
+                m.forward(enc[pi], m.new_state(), hooks={"ffn": h_ffn, "mixer": h_mix,
+                                                         "ffn_in": lambda l, h: cur_in.__setitem__(l, h)},
+                          logits_for="none")
+            job.step(0.4 * (pi + 1) / len(passages), f"Pass 1/2: scoring {L * FF:,} "
+                     f"{'expert routes' if moe else 'neurons'} ({pi + 1}/{len(passages)})")
+        n_tok = int(cnt.sum())
+        cm = (cat_abs / torch.tensor(cnt, device=m.device, dtype=torch.float32)[None, :, None]).cpu().numpy()  # [L,K,FF]
+        mean_all = (cat_abs.sum(1) / n_tok).cpu().numpy()                     # [L, FF]
+        std_all = np.sqrt(np.maximum((sq / n_tok).cpu().numpy() - mean_all ** 2, 1e-12))
+        z = (cm - mean_all[:, None]) / std_all[:, None]                        # [L, K, FF] selectivity in std units
+        best = z.argmax(1)
+        strength = z.max(1)
+        perm = np.zeros((L, FF), np.int64)
+        neuron_cat = np.where(strength > 0.35, best, K)         # weakly selective -> "general"
+        for l in range(L):
+            # MoE: experts keep their own numbers (G = 1); dense: neurons are regrouped into functional clusters
+            perm[l] = np.arange(FF) if moe else np.lexsort((-strength[l], neuron_cat[l]))
+        m.ffn_perm = None if moe else [torch.from_numpy(perm[l]).to(m.device) for l in range(L)]
+        # ---- pass 2: component-level activity with clusters in place
+        resid_cat = {c: np.zeros((L + 1, D), np.float64) for c in CAT_KEYS + ["neutral"]}
+        resid_n = {c: 0 for c in CAT_KEYS + ["neutral"]}
+        resid_norm, n_norm = np.zeros(L + 1), 0   # typical size of the residual stream per layer (steering scale)
+        mix_vals, ffn_vals, tok_cat, tok_ctx = [], [], [], []
+        for pi, (c, text) in enumerate(passages):
+            ids = enc[pi]
+            rec = Recorder(L)
+            with self.gpu:
+                m.forward(ids, m.new_state(), rec, logits_for="none")
+            R = rec.cat()
+            if c != "neutral":
+                mix_vals.append(R["mix"][:, s0:].numpy())
+                ffn_vals.append(R["ffn"][:, s0:].numpy())
+                tok_cat += [CAT_KEYS.index(c)] * (len(ids) - s0)
+                pieces = [tok.piece(i) for i in ids]
+                tok_ctx += [(pi, j, pieces) for j in range(s0, len(ids))]
+            resid_cat[c] += R["resid"][:, s0:].float().mean(1).double().numpy()
+            resid_norm += R["resid"][:, s0:].float().norm(dim=-1).mean(1).double().numpy()
+            n_norm += 1
+            resid_n[c] += 1
+            job.step(0.4 + 0.4 * (pi + 1) / len(passages), f"Pass 2/2: component activity ({pi + 1}/{len(passages)})")
+        mix_all = np.concatenate(mix_vals, 1)
+        ffn_all = np.concatenate(ffn_vals, 1)
+        tc = np.array(tok_cat)
+        job.msg = "Scoring selectivity"
+
+        def stats_for(all_v):
+            p99 = np.percentile(all_v, 99, axis=1)
+            mu = all_v.mean(1)
+            sd = all_v.std(1) + 1e-9
+            cmm = np.stack([all_v[:, tc == k].mean(1) for k in range(K)], -1)
+            zz = (cmm - mu[..., None]) / sd[..., None]          # [L, C, K]
+            return p99, mu, cmm, zz
+        mix_p99, mix_mu, mix_cm, mix_z = stats_for(mix_all)
+        ffn_p99, ffn_mu, ffn_cm, ffn_z = stats_for(ffn_all)
+
+        job.msg = "Probing attention circuits"
+        rng = np.random.default_rng(0)
+        hi = min(30000, m.vocab)
+        rand = rng.integers(min(1000, hi // 2), hi, 40).tolist()
+        atts = {}
+        pre = [tok.bos_id] if s0 else []
+        with self.gpu:
+            m.forward(pre + rand + rand, m.new_state(), hooks={"attn": lambda l, a: atts.__setitem__(l, a.cpu())}, logits_for="none")
+        circuit = {}
+        n, o0 = len(rand), len(pre)
+        for l, a in atts.items():
+            for h in range(a.shape[0]):
+                ind = float(np.mean([a[h, o0 + i, o0 + i - n + 1].item() for i in range(n, 2 * n - 1)]))
+                prev = float(np.mean([a[h, o0 + i, o0 + i - 1].item() for i in range(1, 2 * n)]))
+                circuit[comp_id(l, "mixer", h)] = {"induction": round(ind, 3), "prev": round(prev, 3)}
+
+        comps = {}
+        for kind, p99, mu, cmm, zall, allv, C in (("mixer", mix_p99, mix_mu, mix_cm, mix_z, mix_all, NM),
+                                                 ("ffn", ffn_p99, ffn_mu, ffn_cm, ffn_z, ffn_all, NF)):
             for l in range(L):
-                # MoE: experts keep their own numbers (G = 1); dense: neurons are regrouped into functional clusters
-                perm[l] = np.arange(FF) if moe else np.lexsort((-strength[l], neuron_cat[l]))
-            m.ffn_perm = None if moe else [torch.from_numpy(perm[l]).to(m.device) for l in range(L)]
-            # ---- pass 2: component-level activity with clusters in place
-            resid_cat = {c: np.zeros((L + 1, D), np.float64) for c in CAT_KEYS + ["neutral"]}
-            resid_n = {c: 0 for c in CAT_KEYS + ["neutral"]}
-            resid_norm, n_norm = np.zeros(L + 1), 0   # typical size of the residual stream per layer (steering scale)
-            mix_vals, ffn_vals, tok_cat, tok_ctx = [], [], [], []
-            for pi, (c, text) in enumerate(passages):
-                ids = enc[pi]
-                rec = Recorder(L)
-                with self.gpu:
-                    m.forward(ids, m.new_state(), rec, logits_for="none")
-                R = rec.cat()
-                if c != "neutral":
-                    mix_vals.append(R["mix"][:, s0:].numpy())
-                    ffn_vals.append(R["ffn"][:, s0:].numpy())
-                    tok_cat += [CAT_KEYS.index(c)] * (len(ids) - s0)
-                    pieces = [tok.piece(i) for i in ids]
-                    tok_ctx += [(pi, j, pieces) for j in range(s0, len(ids))]
-                resid_cat[c] += R["resid"][:, s0:].float().mean(1).double().numpy()
-                resid_norm += R["resid"][:, s0:].float().norm(dim=-1).mean(1).double().numpy()
-                n_norm += 1
-                resid_n[c] += 1
-                job.progress = 0.4 + 0.4 * (pi + 1) / len(passages)
-                job.msg = f"Pass 2/2: component activity ({pi + 1}/{len(passages)})"
-            mix_all = np.concatenate(mix_vals, 1)
-            ffn_all = np.concatenate(ffn_vals, 1)
-            tc = np.array(tok_cat)
-            job.msg = "Scoring selectivity"
-
-            def stats_for(all_v):
-                p99 = np.percentile(all_v, 99, axis=1)
-                mu = all_v.mean(1)
-                sd = all_v.std(1) + 1e-9
-                cmm = np.stack([all_v[:, tc == k].mean(1) for k in range(K)], -1)
-                zz = (cmm - mu[..., None]) / sd[..., None]          # [L, C, K]
-                return p99, mu, cmm, zz
-            mix_p99, mix_mu, mix_cm, mix_z = stats_for(mix_all)
-            ffn_p99, ffn_mu, ffn_cm, ffn_z = stats_for(ffn_all)
-
-            job.msg = "Probing attention circuits"
-            rng = np.random.default_rng(0)
-            rand = rng.integers(1000, 30000, 40).tolist()
-            atts = {}
-            pre = [tok.bos_id] if s0 else []
-            with self.gpu:
-                m.forward(pre + rand + rand, m.new_state(), hooks={"attn": lambda l, a: atts.__setitem__(l, a.cpu())}, logits_for="none")
-            circuit = {}
-            n, o0 = len(rand), len(pre)
-            for l, a in atts.items():
-                for h in range(a.shape[0]):
-                    ind = float(np.mean([a[h, o0 + i, o0 + i - n + 1].item() for i in range(n, 2 * n - 1)]))
-                    prev = float(np.mean([a[h, o0 + i, o0 + i - 1].item() for i in range(1, 2 * n)]))
-                    circuit[comp_id(l, "mixer", h)] = {"induction": round(ind, 3), "prev": round(prev, 3)}
-
-            comps = {}
-            for kind, p99, mu, cmm, zall, allv, C in (("mixer", mix_p99, mix_mu, mix_cm, mix_z, mix_all, NM),
-                                                     ("ffn", ffn_p99, ffn_mu, ffn_cm, ffn_z, ffn_all, NF)):
-                for l in range(L):
-                    for i in range(C):
-                        cid = comp_id(l, kind, i)
-                        means = cmm[l, i]
-                        sh = means / max(means.sum(), 1e-9)
-                        zk = zall[l, i]
-                        b = int(np.argmax(zk))
-                        conf = float(np.clip(zk[b] / 2.0, 0, 1))  # z of 2 std above its mean = full confidence
-                        vals = allv[l, :, i]
-                        top = np.argsort(-vals)[:8]
-                        examples, toks = [], []
-                        for ti in top:
-                            pi, j, pieces = tok_ctx[ti]
-                            a0 = max(0, j - 8)
-                            examples.append({"pre": "".join(pieces[a0:j]), "tok": pieces[j], "post": "".join(pieces[j + 1:j + 4]),
-                                             "act": round(float(vals[ti] / max(p99[l, i], 1e-6)), 3), "cat": passages[pi][0]})
-                            if pieces[j].strip() and pieces[j] not in toks:
-                                toks.append(pieces[j])
-                        cat = CAT_KEYS[b] if conf >= 0.3 else None
-                        entry = {"cat": cat, "label": None, "conf": round(conf, 3),
-                                 "share": {CAT_KEYS[k]: round(float(sh[k]), 3) for k in range(K)},
-                                 "z": {CAT_KEYS[k]: round(float(zk[k]), 2) for k in range(K)},
-                                 "examples": examples, "top_tokens": toks[:6], "mu": float(mu[l, i]), "p99": float(p99[l, i]),
-                                 "method": "corpus selectivity"}
-                        if kind == "ffn" and moe:
-                            entry["expert"] = {"usage": round(float((allv[l, :, i] > 0).mean()), 3),
-                                               "mean_weight": round(float(allv[l, :, i].mean()), 4)}
-                        elif kind == "ffn":
-                            idx = perm[l, i * G:(i + 1) * G]
-                            nc = neuron_cat[l, idx]
-                            vals_c, counts = np.unique(nc, return_counts=True)
-                            entry["neurons"] = {"first": idx[:12].tolist(), "n": int(G),
-                                                "mix": {("general" if v == K else CAT_KEYS[v]): int(c2) for v, c2 in zip(vals_c, counts)}}
-                        if cat:
-                            entry["label"] = f"{CATEGORIES[cat]}: {', '.join(repr(t) for t in toks[:3])}"
-                        circ = circuit.get(cid)
-                        if circ:
-                            entry["circuit"] = circ
-                            if circ["induction"] >= 0.25:
-                                entry.update(cat="circuit", label="Induction head", conf=round(min(1, circ["induction"] * 1.5), 3),
-                                             method="repeated-sequence attention test")
-                            elif circ["prev"] >= 0.45:
-                                entry.update(cat="circuit", label="Previous-token head", conf=round(min(1, circ["prev"]), 3),
-                                             method="repeated-sequence attention test")
-                        comps[cid] = entry
-            job.msg = "Computing output effects"
-            ffn_mean = (ffn_sum / max(n_tok, 1)).cpu().numpy().astype(np.float32)
-            with self.gpu:
-                E = getattr(m, "out_w", m.W["token_embd.weight"])
-                for l in range(L):
-                    for g in range(NF):
-                        cid = comp_id(l, "ffn", g)
-                        if moe:
-                            if float(exp_w[l, g]) <= 0:
-                                continue
-                            vec = m.ffn_effect(l, g, mean_in=exp_in[l, g] / exp_w[l, g])
-                        else:
-                            if not comps[cid]["cat"]:
-                                continue
-                            vec = m.ffn_effect(l, g, ffn_mean=ffn_mean, idx=perm[l, g * G:(g + 1) * G])
-                        lg = E.mm(vec[None])[0]
-                        comps[cid]["promotes"] = [tok.piece(i) for i in torch.topk(lg, 6).indices.tolist()]
-                        comps[cid]["suppresses"] = [tok.piece(i) for i in torch.topk(-lg, 4).indices.tolist()]
-                    job.progress = 0.85 + 0.13 * (l + 1) / L
-            self.stats = {"mix_p99": mix_p99, "ffn_p99": ffn_p99, "mix_mu": mix_mu, "ffn_mu": ffn_mu, "ffn_mean": ffn_mean,
-                          "mix_mean": (mix_sum / max(n_tok, 1)).cpu().numpy().astype(np.float32), "ffn_perm": perm,
-                          "neuron_cat": neuron_cat.astype(np.int8), "neuron_strength": strength.astype(np.float16),
-                          "resid_norm": (resid_norm / max(n_norm, 1)).astype(np.float32)}
-            for c in resid_cat:
-                self.stats[f"resid_{c}"] = (resid_cat[c] / max(resid_n[c], 1)).astype(np.float32)
-            np.savez(self.proj_dir() / "stats.npz", **self.stats)
-            n_lab = sum(1 for v in comps.values() if v["cat"])
-            self.labels = {"components": comps, "created": time.time(), "corpus_tokens": int(n_tok), "n_labeled": n_lab,
-                           "n_total": len(comps), "clustered": True,
-                           "method": "per-neuron selectivity clustering + corpus selectivity + attention tests"}
-            (self.proj_dir() / "labels.json").write_text(json.dumps(self.labels))
-            self.traces.clear()  # old traces used the previous FFN grouping
-            job.result = {"n_labeled": n_lab, "n_total": len(comps)}
-            job.progress, job.msg, job.done = 1.0, f"Labeled {n_lab}/{len(comps)} components", True
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            job.error, job.done = str(e), True
+                for i in range(C):
+                    cid = comp_id(l, kind, i)
+                    entry = self._component(cmm[l, i], zall[l, i], allv[l, :, i], p99[l, i], mu[l, i], tok_ctx, passages)
+                    if kind == "ffn" and moe:
+                        entry["expert"] = {"usage": round(float((allv[l, :, i] > 0).mean()), 3),
+                                           "mean_weight": round(float(allv[l, :, i].mean()), 4)}
+                    elif kind == "ffn":
+                        idx = perm[l, i * G:(i + 1) * G]
+                        nc = neuron_cat[l, idx]
+                        vals_c, counts = np.unique(nc, return_counts=True)
+                        entry["neurons"] = {"first": idx[:12].tolist(), "n": int(G),
+                                            "mix": {("general" if v == K else CAT_KEYS[v]): int(c2) for v, c2 in zip(vals_c, counts)}}
+                    self._circuit(entry, circuit.get(cid))
+                    comps[cid] = entry
+        job.msg = "Computing output effects"
+        ffn_mean = (ffn_sum / max(n_tok, 1)).cpu().numpy().astype(np.float32)
+        with self.gpu:
+            E = getattr(m, "out_w", m.W["token_embd.weight"])
+            for l in range(L):
+                for g in range(NF):
+                    cid = comp_id(l, "ffn", g)
+                    if moe:
+                        if float(exp_w[l, g]) <= 0:
+                            continue
+                        vec = m.ffn_effect(l, g, mean_in=exp_in[l, g] / exp_w[l, g])
+                    else:
+                        if not comps[cid]["cat"]:
+                            continue
+                        vec = m.ffn_effect(l, g, ffn_mean=ffn_mean, idx=perm[l, g * G:(g + 1) * G])
+                    lg = E.mm(vec[None])[0]
+                    comps[cid]["promotes"] = [tok.piece(i) for i in torch.topk(lg, 6).indices.tolist()]
+                    comps[cid]["suppresses"] = [tok.piece(i) for i in torch.topk(-lg, 4).indices.tolist()]
+                job.step(0.85 + 0.13 * (l + 1) / L)
+        self.stats = {"mix_p99": mix_p99, "ffn_p99": ffn_p99, "mix_mu": mix_mu, "ffn_mu": ffn_mu, "ffn_mean": ffn_mean,
+                      "mix_mean": (mix_sum / max(n_tok, 1)).cpu().numpy().astype(np.float32), "ffn_perm": perm,
+                      "neuron_cat": neuron_cat.astype(np.int8), "neuron_strength": strength.astype(np.float16),
+                      "resid_norm": (resid_norm / max(n_norm, 1)).astype(np.float32)}
+        for c in resid_cat:
+            self.stats[f"resid_{c}"] = (resid_cat[c] / max(resid_n[c], 1)).astype(np.float32)
+        res = self._keep_labels(comps, n_tok, "per-neuron selectivity clustering + corpus selectivity + attention tests")
+        job.msg = f"Labeled {res['n_labeled']}/{res['n_total']} components"
+        return res
 
     def group_neurons(self, l: int, g: int):
+        if self.big:              # an expert is its own group; a dense layer's clusters are neighbouring neurons
+            G = 1 if self.ffn_units(l)[1] == "expert" else self.model.FF // DENSE_GROUPS
+            return list(range(g * G, (g + 1) * G))
         G = self.model.ffn_group
         if self.stats is not None and "ffn_perm" in self.stats:
             return self.stats["ffn_perm"][l, g * G:(g + 1) * G].tolist()
@@ -840,12 +1519,89 @@ class Engine:
         return lab
 
     # ================================================================ skills
+    def _probe_ids(self, prompt: str) -> list[int]:
+        tok = self.tok
+        if prompt.startswith("@chat "):          # a chat turn, rendered in this model's own chat format
+            return tok.encode(tok.chat_prompt(prompt[6:]))
+        return tok.doc(prompt) if prompt else (tok.doc("") or tok.encode("\n"))
+
+    def _probe_texts(self, keys: list[str]) -> tuple[dict, list]:
+        """The skill questions as the texts to run and the numbers to read off them: ({token ids: {position: row}},
+        [(skill, right option, [[(row, token), …] for each option])]). Options that begin alike share their text."""
+        texts, items, rows = {}, [], 0
+        for k in keys:
+            for prompt, options, correct in PROBES[k]["items"]:
+                p_ids, want = self._probe_ids(prompt), []
+                for opt in options:
+                    o_ids, picks = self.tok.encode(opt), []
+                    at = texts.setdefault(tuple(p_ids + o_ids[:-1]), {})
+                    for j, t in enumerate(o_ids):
+                        if len(p_ids) - 1 + j not in at:
+                            at[len(p_ids) - 1 + j], rows = rows, rows + 1
+                        picks.append((at[len(p_ids) - 1 + j], t))
+                    want.append(picks)
+                items.append((k, correct, want))
+        return texts, items
+
+    def _batch_tokens(self) -> int:
+        """The most tokens one pass through a big model can take along here."""
+        return self.model.batch_tokens()
+
+    def _score_big(self, sets: list, keys: list[str], job=None, frac=(0, 1)) -> list[dict]:
+        """score_skills for each of several sets of interventions, in as few passes over the weights as there is memory for:
+        all options of all questions, under all sets, go through the layers together. What the output matrix reads is
+        kept only where an option's token is predicted, and turned into probabilities a few hundred rows at a time."""
+        m = self.model
+        texts, items = self._probe_texts(keys)
+        need: dict[int, set] = {}
+        for _, _, want in items:
+            for row, t in (x for picks in want for x in picks):
+                need.setdefault(row, set()).add(t)
+        todo = [(i, list(ids), where) for i in range(len(sets)) for ids, where in texts.items()]
+        passes, room = [[]], 0
+        for x in todo:
+            if passes[-1] and room + len(x[1]) > self._batch_tokens():
+                passes, room = passes + [[]], 0
+            passes[-1].append(x)
+            room += len(x[1])
+        done, calls = 0, (m.L + 1) * len(todo)
+        lp: list[dict] = [{} for _ in sets]
+
+        def see(i, where, got):
+            def streams(l, x):
+                nonlocal done
+                done += 1
+                if job is not None:
+                    job.step(frac[0] + (frac[1] - frac[0]) * 0.97 * done / calls)
+                if l == m.L - 1:
+                    got.append(([(i, row) for row in where.values()], m.readout(x[torch.tensor(list(where), device=x.device)])))
+            return {"streams": streams}
+        with self.gpu, torch.no_grad():
+            for part in passes:
+                got: list = []
+                m.forward_many([ids for _, ids, _ in part], ivs=[sets[i] or [] for i, _, _ in part], logits_for="none",
+                               hooks=[see(i, where, got) for i, _, where in part])
+                rows, read = [x for at, _ in got for x in at], torch.cat([h for _, h in got])
+                for a in range(0, len(rows), 256):
+                    lg = m.unembed_read(read[a:a + 256]).log_softmax(-1)
+                    pick = [(r, t) for r, (_, row) in enumerate(rows[a:a + 256]) for t in need.get(row, ())]
+                    at, tok = (torch.tensor(c, device=lg.device) for c in zip(*pick))
+                    for (r, t), v in zip(pick, lg[at, tok].tolist()):
+                        lp[rows[a + r][0]][(rows[a + r][1], t)] = v
+        out = []
+        for one in lp:
+            res: dict = {k: {"acc": [], "margin": []} for k in keys}
+            for k, correct, want in items:
+                lps = [sum(one[x] for x in picks) for picks in want]
+                res[k]["acc"].append(int(np.argmax(lps) == correct))
+                res[k]["margin"].append(lps[correct] - max(v for i, v in enumerate(lps) if i != correct))
+            out.append({k: {"acc": float(np.mean(v["acc"])), "margin": float(np.mean(v["margin"])), "n": len(v["acc"])}
+                        for k, v in res.items()})
+        return out
+
     def _score_item(self, prompt, options, correct, ivs):
         m, tok = self.model, self.tok
-        if prompt.startswith("@chat "):          # a chat turn, rendered in this model's own chat format
-            p_ids = tok.encode(tok.chat_prompt(prompt[6:]))
-        else:
-            p_ids = tok.doc(prompt) if prompt else (tok.doc("") or tok.encode("\n"))
+        p_ids = self._probe_ids(prompt)
         st = m.new_state()
         last, _ = m.forward(p_ids, st, ivs=ivs, logits_for="last")
         lps = []
@@ -863,6 +1619,8 @@ class Engine:
 
     def score_skills(self, ivs, keys=None, job=None, frac=(0, 1)):
         keys = keys or list(PROBES)
+        if self.big:
+            return self._score_big([ivs], keys, job, frac)[0]
         res = {}
         total = sum(len(PROBES[k]["items"]) for k in keys)
         done = 0
@@ -875,57 +1633,64 @@ class Engine:
                 marg.append(mg)
                 done += 1
                 if job:
-                    job.progress = frac[0] + (frac[1] - frac[0]) * done / total
+                    job.step(frac[0] + (frac[1] - frac[0]) * done / total)
             res[k] = {"acc": float(np.mean(acc)), "margin": float(np.mean(marg)), "n": len(acc)}
         return res
 
     def start_skills(self, mode: str = "profile", skill: str | None = None, components: list | None = None):
         self.require()
-        job = Job(f"skills:{mode}")
-        self.jobs[job.id] = job
+        if mode not in ("profile", "sweep", "verify"):
+            raise RuntimeError(f"Unknown skill test “{mode}”")
+        if mode == "sweep" and skill not in PROBES:
+            raise RuntimeError("Pick a skill to sweep the layers for")
 
-        def run():
-            try:
-                if mode == "profile":
-                    job.msg = "Scoring baseline"
-                    base = self.score_skills([], job=job, frac=(0, 0.5))
-                    fz = self.project.get("frozen", {})
-                    job.msg = "Scoring with current freezes"
-                    patched = self.score_skills(self.interventions(), job=job, frac=(0.5, 1)) if fz else base
-                    out = {k: {**PROBES[k], "items": None, "n": len(PROBES[k]["items"]),
-                               "base": base[k], "patched": patched[k]} for k in PROBES}
-                    for v in out.values():
-                        v.pop("items")
-                    self.skill_results = {**(self.skill_results or {}), "profile": out, "frozen": fz, "created": time.time()}
-                elif mode == "sweep":
-                    m = self.model
-                    job.msg = f"Layer sweep for {skill}"
-                    base = self.score_skills([], [skill])[skill]["margin"]
+        def both(job, ivs, first, second):
+            """The scores without and with interventions: in one pass of a big model, in two of one in memory."""
+            if self.big:
+                job.msg = f"{first} and {second[0].lower()}{second[1:]}" if ivs else first
+                got = self._score_big([[], ivs] if ivs else [[]], list(PROBES), job)
+                return got[0], got[-1]
+            job.msg = first
+            base = self.score_skills([], job=job, frac=(0, 0.5 if ivs else 1))
+            job.msg = second
+            return base, self.score_skills(ivs, job=job, frac=(0.5, 1)) if ivs else base
+
+        def run(job):
+            if mode == "profile":
+                fz = self.project.get("frozen", {})
+                base, patched = both(job, self.interventions() if fz else [], "Scoring baseline", "Scoring with current freezes")
+                out = {k: {**PROBES[k], "items": None, "n": len(PROBES[k]["items"]),
+                           "base": base[k], "patched": patched[k]} for k in PROBES}
+                for v in out.values():
+                    v.pop("items")
+                self.skill_results = {**(self.skill_results or {}), "profile": out, "frozen": fz, "created": time.time()}
+            elif mode == "sweep":
+                m = self.model
+                job.msg = f"Layer sweep for {skill}"
+                if self.big:                         # the model with every layer left out in turn, side by side
+                    got = self._score_big([[]] + [[Intervention(l, "layer")] for l in range(m.L)], [skill], job)
+                    base = got[0][skill]["margin"]
+                    drops = [base - r[skill]["margin"] for r in got[1:]]
+                else:
+                    base = self.score_skills([], [skill], job, (0, 1 / (m.L + 1)))[skill]["margin"]
                     drops = []
                     for l in range(m.L):
-                        r = self.score_skills([Intervention(l, "layer")], [skill])[skill]
-                        drops.append(base - r["margin"])
-                        job.progress = (l + 1) / m.L
                         job.msg = f"Ablating layer {l + 1}/{m.L}"
-                    sw = (self.skill_results or {}).get("sweeps", {})
-                    sw[skill] = {"drop": drops, "base_margin": base}
-                    self.skill_results = {**(self.skill_results or {}), "sweeps": sw}
-                elif mode == "verify":
-                    job.msg = "Ablating selected components"
-                    fz = {c: "zero" for c in components or []}
-                    base = self.score_skills([], job=job, frac=(0, 0.5))
-                    abl = self.score_skills(self.interventions(fz), job=job, frac=(0.5, 1))
-                    job.result = {"components": components, "base": base, "ablated": abl}
-                (self.proj_dir() / "skills.json").write_text(json.dumps(self.skill_results or {}))
-                if job.result is None:
-                    job.result = self.skill_results
-                job.progress, job.done, job.msg = 1.0, True, "Done"
-            except Exception as e:
-                import traceback
-                traceback.print_exc()
-                job.error, job.done = str(e), True
-        threading.Thread(target=run, daemon=True).start()
-        return job.as_dict()
+                        r = self.score_skills([Intervention(l, "layer")], [skill], job,
+                                              ((l + 1) / (m.L + 1), (l + 2) / (m.L + 1)))[skill]
+                        drops.append(base - r["margin"])
+                sw = (self.skill_results or {}).get("sweeps", {})
+                sw[skill] = {"drop": drops, "base_margin": base}
+                self.skill_results = {**(self.skill_results or {}), "sweeps": sw}
+            result = None
+            if mode == "verify":
+                base, abl = both(job, self.interventions({c: "zero" for c in components or []}), "Scoring the whole model",
+                                 "Ablating selected components")
+                result = {"components": components, "base": base, "ablated": abl}
+            (self.proj_dir() / "skills.json").write_text(json.dumps(self.skill_results or {}))
+            job.msg = "Done"
+            return result if result is not None else self.skill_results
+        return self.run_job(f"skills:{mode}", run, self._expect("skills", mode=mode, skill=skill))
 
     def skill_components(self, skill: str, n: int = 12):
         if not self.labels:
@@ -975,27 +1740,39 @@ class Engine:
         m = self.require()
         l, kind, idx = parse_comp(cid)
         p = f"blk.{l}."
-        if kind == "ffn" and m.moe:   # one expert: its slice of every expert tensor plus its router row
-            return [(p + "ffn_gate_exps.weight", 0, idx, idx + 1), (p + "ffn_up_exps.weight", 0, idx, idx + 1),
-                    (p + "ffn_down_exps.weight", 0, idx, idx + 1), (p + "ffn_gate_inp.weight", 0, idx, idx + 1)]
+        if kind == "ffn" and self.ffn_units(l)[1] == "expert":   # its slice of every expert tensor plus its router row
+            return [(p + n, 0, idx, idx + 1) for n in ("ffn_gate_up_exps.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight",
+                    "ffn_down_exps.weight", "ffn_gate_inp.weight", "exp_probs_b.bias") if p + n in self.gf.tensors]
         if kind == "ffn":
             nn = np.array(self.group_neurons(l, idx))
             return [(p + "ffn_gate.weight", 0, nn, None), (p + "ffn_up.weight", 0, nn, None), (p + "ffn_down.weight", 1, nn, None)]
-        if not isinstance(m, Qwen35):
+        if hasattr(m, "mixer_slices"):
+            return m.mixer_slices(l, idx)
+        if not self.big:
             return [(p + "attn_q.weight", 0, idx * m.HD, (idx + 1) * m.HD),
                     (p + "attn_output.weight", 1, idx * m.HD, (idx + 1) * m.HD)]
-        if m.is_attn(l):
-            return [(p + "attn_q.weight", 0, idx * 2 * m.HD, (idx + 1) * 2 * m.HD),
-                    (p + "attn_output.weight", 1, idx * m.HD, (idx + 1) * m.HD)]
-        dk, Kd = m.ssm_state, m.key_dim
-        sl = []
-        for g in m.dn_kgroups[idx]:   # the component's key groups: their q and k rows
-            sl += [(p + "attn_qkv.weight", 0, g * dk, (g + 1) * dk), (p + "attn_qkv.weight", 0, Kd + g * dk, Kd + (g + 1) * dk)]
-        for j in m.dn_heads[idx]:     # its value heads: v rows, output-gate rows, output columns
-            sl += [(p + "attn_qkv.weight", 0, 2 * Kd + j * dk, 2 * Kd + (j + 1) * dk),
-                   (p + "attn_gate.weight", 0, j * dk, (j + 1) * dk),
-                   (p + "ssm_out.weight", 1, j * dk, (j + 1) * dk)]
-        return sl
+        has = lambda n: p + n in self.gf.tensors                                                      # noqa: E731
+        rows = lambda n, i, w, at=0: (p + n, 0, at + i * w, at + (i + 1) * w)                         # noqa: E731
+        cols = lambda n, i, w: (p + n, 1, i * w, (i + 1) * w)                                         # noqa: E731
+        kind_l = m.layer_type(l)
+        if kind_l == "mla":            # what the head asks for, its own key and value expansions, and what it writes
+            return [rows("attn_q_b.weight", idx, m.HDK), (p + "attn_k_b.weight", 0, idx, idx + 1),
+                    (p + "attn_v_b.weight", 0, idx, idx + 1), cols("attn_output.weight", idx, m.HD)]
+        if kind_l == "kda":            # q, k and v rows, how fast its memory fades, its output gate, and what it writes
+            return [rows(f"{n}.weight", idx, m.kd) for n in ("attn_q", "attn_k", "attn_v", "ssm_f_b", "ssm_g_b")] + [
+                cols("attn_output.weight", idx, m.kd)]
+        if kind_l == "attn":           # its queries and their gate (one block of rows per head), and what it writes
+            return [rows("attn_qkv.weight" if has("attn_qkv.weight") else "attn_q.weight", idx, 2 * m.HD),
+                    cols("attn_output.weight", idx, m.HD)]
+        d, Kd, Hv = m.ssm_state, m.key_dim, m.ssm_vheads
+        qkv = "attn_qkv_gate.weight" if has("attn_qkv_gate.weight") else "attn_qkv.weight"
+        gate, at = (qkv, 2 * Kd + Hv * d) if qkv == "attn_qkv_gate.weight" else ("attn_gate.weight", 0)
+        # its key heads' q and k rows, unless another component reads them too: changing those would change that one as well
+        others = {g for c, gs in enumerate(m.dn_kgroups) if c != idx for g in gs}
+        out = [rows(qkv, g, d, first) for g in m.dn_kgroups[idx] if g not in others for first in (0, Kd)]
+        for j in m.dn_heads[idx]:                                                                     # its value heads
+            out += [rows(qkv, j, d, 2 * Kd), rows(gate, j, d, at), cols("ssm_out.weight", j, d)]
+        return out
 
     def save_module(self, name: str, components: list[str], source: str = ""):
         self.project["modules"][name] = {"components": components, "source": source, "created": time.time()}
@@ -1006,53 +1783,92 @@ class Engine:
         m = self.require()
         mod = self.project["modules"].get(module)
         out = []
-        for t in list_ollama_models():
+        for t in self.models():
+            if t.get("source") == "file" and (t.get("arch") != self.gf.arch() or t.get("missing_parts") or t.get("error")):
+                continue                     # of the files outside Ollama, only this family's: there can be hundreds
             same_arch = t.get("arch") == self.gf.arch()
-            same_shape = same_arch and t.get("d_model") == m.D and t.get("layers") == m.L
+            same_shape = (same_arch and t.get("d_model") == m.D and t.get("layers") == self.gf.hp("block_count")
+                          and (t.get("experts") or 0) == (self.gf.hp("expert_count") or 0))
             out.append({"name": t["name"], "arch": t.get("arch"), "layers": t.get("layers"), "d_model": t.get("d_model"),
-                        "experts": t.get("experts"),
+                        "experts": t.get("experts"), "path": t.get("path"), "source": t.get("source"),
                         "methods": {
                             "patch": "ok" if same_shape else "no",
-                            "amplify": "ok" if t["name"] == self.model_name else "no",
+                            "amplify": "ok" if t["loaded"] else "no",
                             "steer": "ok" if same_shape else ("approx" if same_arch else "no"),
                             "distill": "planned",
                         }})
         return {"module": mod, "targets": out}
 
-    def build_module_model(self, module: str, target: str, method: str, k: float, out_name: str):
-        """Write a new GGUF (+ Ollama model) with a module's weight slices patched in from the loaded
-        model ('patch') or scaled by k in place ('amplify')."""
-        m = self.require()
+    def build_module_model(self, module: str, target: str, method: str, k: float, out_name: str, register: bool | None = None,
+                           job: Job | None = None):
+        """Write a new GGUF with a module's weight slices patched in from the loaded model ('patch') or scaled by k in place
+        ('amplify'), and make it an Ollama model (`register`; by default when the target is one and isn't a big model:
+        Ollama would copy its many GB once more)."""
+        self.require()
+        if module not in self.project["modules"]:
+            raise RuntimeError(f"There is no module “{module}”")
         mod = self.project["modules"][module]
-        tinfo = next((t for t in list_ollama_models() if t["name"] == target), None)
-        if not tinfo or not tinfo.get("path"):
-            raise RuntimeError("Target model not found in Ollama")
-        dst = GGUFFile.open(tinfo["path"])
-        replaced = {}
+        found = [t for t in self.models() if t.get("path") and target in (t["name"], t["path"])]
+        if not found:
+            raise RuntimeError("Target model not found")
+        tinfo = found[0]
+        if tinfo.get("missing_parts"):
+            raise RuntimeError(self.why_not(tinfo, 0))
+        dst = open_parts(tinfo.get("parts") or [tinfo["path"]])
+        where: dict[str, list] = {}
         for cid in mod["components"]:
             for (tn, axis, a, b) in self.module_slices(cid):
-                if tn not in replaced:
-                    replaced[tn] = dst.load(tn).copy()
-                src = self.current_array(tn)
-                ix = a if b is None else slice(a, b)
-                sl = (ix, slice(None)) if axis == 0 else (slice(None), ix)
-                if method == "amplify":
-                    replaced[tn][sl] = src[sl] * k
-                else:
-                    replaced[tn][sl] = src[sl]
-        out_dir = self.proj_dir() / "exports"
-        out_dir.mkdir(exist_ok=True)
-        path = str(out_dir / f"{slug(out_name)}.gguf")
-        write_edited_gguf(dst, path, replaced)
-        msg = ollama_create(out_name, path, tinfo.get("renderer"), tinfo.get("parser"), tinfo.get("parameters", ""),
-                            tinfo.get("template"), tinfo.get("system"))
-        return {"path": path, "ollama": out_name, "log": msg, "tensors": len(replaced)}
+                if method == "amplify" and tn.endswith("exp_probs_b.bias"):
+                    continue                        # how often an expert is picked isn't how much it does
+                where.setdefault(tn, []).append((axis, a if b is None else slice(a, b)))
+        for tn in where:
+            if tn not in dst.tensors:
+                raise RuntimeError(f"{tinfo['name']} has no tensor {tn}: it isn't built like the loaded model")
+            if list(dst.tensors[tn].shape) != list(self.gf.tensors[tn].shape):
+                raise RuntimeError(f"{tn} has another shape in {tinfo['name']}: {list(dst.tensors[tn].shape)} there, "
+                                   f"{list(self.gf.tensors[tn].shape)} here")
+        scale = k if method == "amplify" else 1.0
+
+        def whole(tn):
+            new, src = dst.load(tn).copy(), self.current_array(tn)
+            for axis, ix in where[tn]:
+                sl = (ix, slice(None)) if axis == 0 and new.ndim > 1 else (ix,) if axis == 0 else (slice(None), ix)
+                new[sl] = src[sl] * scale
+            return new
+        replaced = {}
+        for tn, sls in where.items():
+            if isinstance(self._weight(tn), Experts):       # one expert at a time, when its turn to be written comes
+                replaced[tn] = {e: (lambda tn=tn, e=e: self._weight(tn).full(e) * scale) for _, sl in sls
+                                for e in range(sl.start, sl.stop)}
+            else:
+                replaced[tn] = lambda tn=tn: whole(tn)
+        path = self._export_path(out_name)
+        wrote = self._write_copy(dst, path, replaced, job)
+        res = {"path": path, "tensors": len(replaced), "bytes": wrote["bytes"], "serve": serve_command(path)}
+        if register if register is not None else (tinfo.get("source") == "ollama" and tinfo.get("arch") not in BIG):
+            res["ollama"] = out_name
+            res["log"] = ollama_create(out_name, path, tinfo.get("renderer"), tinfo.get("parser"), tinfo.get("parameters") or "",
+                                       tinfo.get("template"), tinfo.get("system"))
+        return res
 
     # ================================================================ weights
+    # A big model's weights stay in their file. An edit is kept as float32 next to it, per matrix, and in a stack of
+    # experts per expert (Matrix.set, Experts.set), so what is edited is all that takes memory.
+    def _weight(self, name: str):
+        """The handle of a tensor the model runs with, without the strand that may be live on it (None: not used)."""
+        W = self.model.W.get(name)
+        return W.base if hasattr(W, "base") and hasattr(W, "delta") else W
+
     def original_array(self, name: str) -> np.ndarray:
+        if self.big and len(self.gf.tensors[name].shape) == 3 and "_exps." in name:
+            raise RuntimeError(f"{name} is read one expert at a time")
         return self.gf.load(name)
 
     def current_array(self, name: str) -> np.ndarray:
+        if self.big:
+            W = self._weight(name)
+            a = self.original_array(name) if W is None else W.numpy() if isinstance(W, Matrix) else W.cpu().numpy()
+            return a.reshape(tuple(reversed(self.gf.tensors[name].shape)))
         if name in self.edit_cache:
             return self.edit_cache[name]
         if self.view_cache and self.view_cache[0] == name:
@@ -1090,20 +1906,84 @@ class Engine:
         elif op == "mean":
             arr[region] = v.mean()
 
+    def _with_edits(self, name: str, arr: np.ndarray, edits: list[dict]) -> np.ndarray:
+        """`arr`, the tensor's own weights, changed by its edits, one after the other."""
+        for e in edits:
+            if e.get("op") == "strand":   # a strand merged into the weights (strand_jobs.apply)
+                from .strand_jobs import delta_array
+                try:
+                    arr += delta_array(self, e).astype(arr.dtype)
+                except Exception as ex:  # noqa: BLE001 — its files are gone: the rest of the model still loads
+                    print(f"strand {e.get('strand')} merged into {name} can't be read ({ex}); left out", flush=True)
+            else:
+                self.apply_op(arr, e)
+        return arr
+
+    def _touched(self, name: str, e: dict) -> list[int]:
+        """The experts an edit of a stack of experts [in, out, E] changes. Its rows are counted over the whole stack."""
+        _, out, E = self.gf.tensors[name].shape
+        if e.get("idx") is not None:
+            return sorted({int(i) // out for i in e["idx"]}) if e.get("axis", "x") != "x" else list(range(E))
+        return list(range(max(0, int(e["y0"])) // out, min(E - 1, int(e["y1"]) // out) + 1))
+
+    def _for_expert(self, name: str, e: dict, i: int) -> dict:
+        """The part of such an edit that falls on expert i, with rows counted within it."""
+        out = self.gf.tensors[name].shape[1]
+        d = {**e, "seed": int(e.get("seed", 0)) + 7919 * i}               # other noise for each
+        if e.get("idx") is None:
+            return {**d, "y0": max(0, int(e["y0"]) - i * out), "y1": min(out - 1, int(e["y1"]) - i * out)}
+        return d if e.get("axis", "x") == "x" else {**d, "idx": [int(r) % out for r in e["idx"] if int(r) // out == i]}
+
+    def _edits_room(self) -> tuple[int, int]:
+        """(bytes the edits take in memory, bytes they may take): a fifth of what the model's weights may, or 1 GB."""
+        shapes = {n: self.gf.tensors[n].shape for n in {e["tensor"] for e in self.project["edits"]} if n in self.gf.tensors}
+        need = 0
+        for n, sh in shapes.items():
+            if isinstance(self._weight(n), Experts):
+                need += 4 * sh[0] * sh[1] * len({i for e in self.project["edits"] if e["tensor"] == n for i in self._touched(n, e)})
+            else:
+                need += 4 * math.prod(sh)
+        return need, int(max(1e9, 0.2 * self.plan["budget"]))
+
+    def _reapply_big(self, name: str):
+        """Bring one tensor of a big model in line with the project's edits, reading only what they touch."""
+        m, W = self.model, self._weight(name)
+        edits = [e for e in self.project["edits"] if e["tensor"] == name]
+        if W is None:
+            raise RuntimeError(f"Periscope doesn't run {name}, so changing it would do nothing.")
+        with self.gpu, torch.no_grad():
+            if isinstance(W, Experts):
+                mine: dict[int, list] = {}
+                for e in edits:
+                    for i in self._touched(name, e):
+                        mine.setdefault(i, []).append(self._for_expert(name, e, i))
+                for i in [i for i in W.edited if i not in mine]:
+                    del W.edited[i]
+                for i, es in mine.items():
+                    W.set(self._with_edits(name, np.array(m.store.read(name, i).cpu().numpy()), es), e=i)
+            elif isinstance(W, Matrix):
+                if edits:
+                    W.set(self._with_edits(name, np.array(m.store.read(name).cpu().numpy()), edits))
+                else:
+                    W.reset()
+            else:
+                arr = self._with_edits(name, self.original_array(name).copy(), edits)
+                W.copy_(torch.from_numpy(arr).reshape(W.shape).to(W.device))
+
     def reapply_edits(self, names):
         m = self.require()
+        if self.big:
+            need, room = self._edits_room()
+            if need > room:
+                raise RuntimeError(f"These edits would take {need / 1e9:.1f} GB of memory next to the model, and {room / 1e9:.1f} "
+                                   "GB is the most that leaves it room to run. Change fewer experts at a time (each band "
+                                   "of rows of a stack of experts is one expert).")
+            for name in names:
+                self._reapply_big(name)
+            m.store.budget = max(memory.FLOOR, self.plan["budget"] - need)
+            return
         for name in names:
-            arr = self.original_array(name).copy()
-            for e in self.project["edits"]:
-                if e["tensor"] == name:
-                    if e.get("op") == "strand":   # a strand merged into the weights (strand_jobs.apply)
-                        from .strand_jobs import delta_array
-                        try:
-                            arr += delta_array(self, e).astype(arr.dtype)
-                        except Exception as ex:  # noqa: BLE001 — its files are gone: the rest of the model still loads
-                            print(f"strand {e.get('strand')} merged into {name} can't be read ({ex}); left out", flush=True)
-                    else:
-                        self.apply_op(arr, e)
+            arr = self._with_edits(name, self.original_array(name).copy(), [e for e in self.project["edits"] if e["tensor"] == name])
             has = any(e["tensor"] == name for e in self.project["edits"])
             if has:
                 self.edit_cache[name] = arr
@@ -1116,15 +1996,61 @@ class Engine:
                 else:
                     W.copy_(torch.from_numpy(arr).to(W.device))
 
+    def _checked_edit(self, e: dict) -> dict:
+        """An edit of a big model with its region checked. With "expert", rows (y0, y1, or idx along y) count within that
+        expert, and without a region it is all of it; stored, rows always count over the whole stack."""
+        name, sh = e["tensor"], self.gf.tensors[e["tensor"]].shape
+        W = self._weight(name)
+        if W is None:
+            raise RuntimeError(f"Periscope doesn't run {name}, so changing it would do nothing.")
+        if name in ("token_embd.weight", "output.weight") or name.startswith("per_layer_token_embd"):
+            raise RuntimeError("The word tables can't be edited yet: they have hundreds of thousands of rows.")
+        if e.get("op") not in ("zero", "scale", "prune", "noise", "mean"):
+            raise RuntimeError(f"Unknown edit “{e.get('op')}”: zero, scale, prune, noise or mean")
+        cols, rows = int(sh[0]), int(math.prod(sh[1:]))
+        ex = e.pop("expert", None)
+        if ex is not None and isinstance(W, Experts):
+            out, ex = int(sh[1]), int(ex)
+            if not 0 <= ex < sh[2]:
+                raise RuntimeError(f"{name} has {sh[2]} experts; there is no number {ex}")
+            along = e.get("idx") is not None and e.get("axis", "x") != "x"
+            if e.get("idx") is not None and not along:
+                raise RuntimeError("Whole columns belong to every expert: give rows, or a rectangle, to change one expert")
+            if along and max(map(int, e["idx"])) < out:
+                e["idx"] = [int(i) + ex * out for i in e["idx"]]
+            elif not along:
+                e = {"x0": 0, "x1": cols - 1, "y0": 0, "y1": out - 1, **e}
+                if int(e["y1"]) < out:
+                    e["y0"], e["y1"] = int(e["y0"]) + ex * out, int(e["y1"]) + ex * out
+            if self._touched(name, e) != [ex]:
+                raise RuntimeError(f"These rows aren't all expert {ex}'s: its rows are {ex * out} to {(ex + 1) * out - 1}")
+        if e.get("idx") is not None:
+            top = cols if e.get("axis", "x") == "x" or len(sh) == 1 else rows
+            if not e["idx"] or min(map(int, e["idx"])) < 0 or max(map(int, e["idx"])) >= top:
+                raise RuntimeError(f"{name} has {'columns' if top == cols else 'rows'} 0 to {top - 1}")
+        else:
+            need = ("x0", "x1") if len(sh) == 1 else ("x0", "x1", "y0", "y1")
+            if any(k not in e for k in need):
+                raise RuntimeError("Say which weights to change: x0, x1, y0 and y1, or idx and axis")
+            if not (0 <= int(e["x0"]) <= int(e["x1"]) < cols and (len(sh) == 1 or 0 <= int(e["y0"]) <= int(e["y1"]) < rows)):
+                raise RuntimeError(f"{name} has columns 0 to {cols - 1} and rows 0 to {rows - 1}")
+        return e
+
     def add_edit(self, e: dict):
         self.require()
         if e["tensor"] not in self.gf.tensors:
             raise RuntimeError("Unknown tensor")
         if e["tensor"] == "token_embd.weight":
             raise RuntimeError("Editing the 248k-row embedding table isn't supported yet")
+        if self.big:
+            e = self._checked_edit(dict(e))
         e = {**e, "id": uuid.uuid4().hex[:6], "created": time.time()}
         self.project["edits"].append(e)
-        self.reapply_edits({e["tensor"]})
+        try:
+            self.reapply_edits({e["tensor"]})
+        except Exception:
+            self.project["edits"].remove(e)            # it changed nothing: it doesn't fit, or can't be done
+            raise
         self.save_project()
         return self.project["edits"]
 
@@ -1141,18 +2067,65 @@ class Engine:
         self.save_project()
         return keep
 
-    def tensor_view(self, name: str, W: int = 640, H: int = 280):
+    def _rows_of(self, name: str, rows: np.ndarray, edited: bool = True) -> np.ndarray:
+        """Some rows of a big model's tensor, counted over all its axes but the last: only those are read."""
+        W, S = self._weight(name), self.model.store
+        a = S.rows(name, rows).cpu().numpy()
+        if edited and isinstance(W, Experts) and W.edited:
+            out = W.shape[1]
+            for i in np.flatnonzero(np.isin(rows // out, list(W.edited))):
+                a[i] = W.edited[int(rows[i]) // out][int(rows[i]) % out].cpu().numpy()
+        elif edited and isinstance(W, Matrix) and W.edited is not None:
+            a = W.edited.reshape(-1, W.shape[-1])[torch.from_numpy(rows).to(W.edited.device)].cpu().numpy()
+        return a
+
+    def _view_big(self, name: str, expert: int | None, H: int) -> tuple[np.ndarray, np.ndarray, int, bool]:
+        """(current weights, original weights, rows there are, whether it is edited) for tensor_view: all of a matrix, or of
+        one expert, and evenly spread rows of what is too big to read for a picture (a stack of experts, a word table)."""
+        W, sh = self._weight(name), self.gf.tensors[name].shape
+        cols, rows, S = int(sh[0]), int(math.prod(sh[1:])), self.model.store
+        stack = len(sh) == 3 and "_exps." in name       # (also in the blocks of the draft head, which Periscope doesn't run)
+        if expert is not None:
+            if not stack:
+                raise RuntimeError(f"{name} holds no experts")
+            if not 0 <= expert < sh[2]:
+                raise RuntimeError(f"{name} has {sh[2]} experts; there is no number {expert}")
+            orig = S.read(name, expert).cpu().numpy()
+            edited = expert in getattr(W, "edited", ())
+            return (W.full(expert).cpu().numpy() if edited else orig), orig, int(sh[1]), edited
+        if rows * cols > VIEW_ROOM:
+            n = max(H, VIEW_ROOM // 4 // cols)
+            pick = (np.arange(n, dtype=np.int64) * rows + rows // 2) // n
+            orig, edited = self._rows_of(name, pick, False), bool(getattr(W, "edited", None) is not None and len(W.edited))
+            return (self._rows_of(name, pick) if edited else orig), orig, rows, edited
+        edited = any(e["tensor"] == name for e in self.project["edits"])
+        if stack:                                  # a small model's: all of it, expert by expert
+            orig = np.concatenate([S.read(name, i).cpu().numpy() for i in range(sh[2])])
+            return (np.concatenate([W.full(i).cpu().numpy() for i in range(sh[2])]) if edited else orig), orig, rows, edited
+        orig = self.original_array(name).reshape(-1, cols)
+        return (self.current_array(name).reshape(-1, cols) if edited else orig), orig, rows, edited
+
+    def tensor_view(self, name: str, W: int = 640, H: int = 280, expert: int | None = None):
         self.require()
-        info = self.gf.tensors[name]
-        if name == "token_embd.weight":
+        if name not in self.gf.tensors:
+            raise RuntimeError(f"No tensor {name}")
+        info, total = self.gf.tensors[name], None
+        if self.big:
+            cur, orig, total, edited = self._view_big(name, expert, H)
+        elif name == "token_embd.weight":
             Wq = self.model.W[name]
             V = Wq.q.shape[0]
             rows_idx = torch.arange(0, V, max(1, V // 4000), device=Wq.q.device)
             cur = Wq.full(rows_idx).cpu().numpy()
         else:
             cur = self.current_array(name)
-        edited = name in self.edit_cache
-        orig = self.original_array(name) if edited else cur
+        if not self.big:
+            edited = name in self.edit_cache
+            orig = self.original_array(name) if edited else cur
+        if expert is not None and not self.big and cur.ndim == 3:
+            if not 0 <= expert < len(cur):
+                raise RuntimeError(f"{name} has {len(cur)} experts; there is no number {expert}")
+            cur, orig = cur[expert], orig[expert]
         if cur.ndim == 3:
             cur, orig = cur.reshape(-1, cur.shape[-1]), orig.reshape(-1, orig.shape[-1])
         if cur.ndim == 1:
@@ -1186,8 +2159,9 @@ class Engine:
         hist_o = np.histogram(np.clip(osamp, lo, hi), bins=90, range=(lo, hi))[0]
         return {
             "name": name, "dtype": info.dtype, "shape": info.shape, "n": info.n, "edited": edited,
-            "vshape": [int(cur2.shape[1]), int(cur2.shape[0])] if cur.ndim > 1 else [int(cur.shape[-1])],
-            "experts": int(info.shape[2]) if len(info.shape) == 3 else 0,
+            "vshape": [int(info.shape[0]), total or int(cur2.shape[0])] if len(info.shape) > 1 else [int(cur.shape[-1])],
+            "experts": int(info.shape[2]) if len(info.shape) == 3 and (not self.big or "_exps." in name) else 0,
+            **({"expert": expert} if expert is not None else {}), **({"sampled": len(cur2)} if total and total > len(cur2) else {}),
             "grid": {"w": int(w), "h": int(h), "cur": b64f16(g_cur), "orig": b64f16(g_orig)},
             "stats": {"mean": float(samp.mean()), "std": float(samp.std()), "min": float(samp.min()),
                       "max": float(samp.max()), "zeros": float((np.abs(samp) < 1e-8).mean())},
@@ -1195,25 +2169,133 @@ class Engine:
             "sd": sd,
         }
 
-    def tensor_value(self, name, x, y):
+    def tensor_value(self, name, x, y, expert: int | None = None):
+        if self.big:
+            sh = self.gf.tensors[name].shape
+            W, row = self._weight(name), int(y) + (int(expert) * int(sh[1]) if expert is not None else 0)
+            if len(sh) == 1:
+                return float(W.reshape(-1)[int(x)] if isinstance(W, torch.Tensor) else self.original_array(name)[int(x)])
+            if not (0 <= int(x) < sh[0] and 0 <= row < math.prod(sh[1:])):
+                raise RuntimeError(f"{name} has no row {row}, column {x}")
+            if isinstance(W, torch.Tensor):
+                return float(W.reshape(-1, sh[0])[row, int(x)])
+            return float(self._rows_of(name, np.array([row]))[0, int(x)])
         a = self.current_array(name)
         if a.ndim == 3:
-            a = a.reshape(-1, a.shape[-1])
+            a = a[int(expert)] if expert is not None else a.reshape(-1, a.shape[-1])
         return float(a[x]) if a.ndim == 1 else float(a[y, x])
 
-    def export(self, out_name: str, register: bool = True):
-        self.require()
-        replaced = {n: a for n, a in self.edit_cache.items()}
-        if not replaced:
-            raise RuntimeError("No weight edits to export")
+    # ================================================================ export
+    def _export_path(self, name: str) -> str:
+        if not slug(name or ""):
+            raise RuntimeError("Give the new model a name")
         out_dir = self.proj_dir() / "exports"
         out_dir.mkdir(exist_ok=True)
-        path = str(out_dir / f"{slug(out_name)}.gguf")
-        write_edited_gguf(self.gf, path, replaced)
-        res = {"path": path, "tensors": list(replaced)}
+        path = out_dir / f"{slug(name)}.gguf"
+        if any(os.path.realpath(p) == os.path.realpath(path) for p in self.gf.paths):
+            raise RuntimeError("That is the file of the model that is open. Pick another name.")
+        return str(path)
+
+    def _write_copy(self, src, path: str, replaced: dict, job: Job | None = None) -> dict:
+        """write_edited_gguf, with its size checked against the free space first and its progress shown."""
+        need = edited_gguf_size(src, replaced)
+        free = room_for(path, need, f"The new file ({Path(path).name})")
+
+        def progress(done, total):
+            if job is not None:
+                job.step(done / total, f"Writing {done / 1e9:.1f} of {total / 1e9:.1f} GB ({free / 1e9:.0f} GB were free)")
+        return write_edited_gguf(src, path, replaced, progress)
+
+    def _replaced(self) -> dict:
+        """The edited weights as write_edited_gguf takes them."""
+        if not self.big:
+            return dict(self.edit_cache)
+        out = {}
+        for name in dict.fromkeys(e["tensor"] for e in self.project["edits"]):
+            W = self._weight(name)
+            if isinstance(W, Experts):
+                out[name] = {e: (lambda W=W, e=e: W.full(e)) for e in W.edited}
+            else:
+                out[name] = lambda name=name: self.current_array(name)
+        return out
+
+    def export_size(self, form: str = "full") -> dict:
+        """{"bytes": of the file `export` would write, "free": on its drive}. (An adapter: at most a few hundred MB.)"""
+        self.require()
+        free = shutil.disk_usage(self.proj_dir()).free
+        if form == "adapter":
+            n = sum(4 * int(e["rank"]) * sum(self.gf.tensors[e["tensor"]].shape) for e in self.project["edits"] if e.get("op") == "strand")
+            return {"bytes": n, "free": free}
+        return {"bytes": edited_gguf_size(self.gf, self._replaced()), "free": free}
+
+    def start_export(self, out_name: str, form: str | None = None, register: bool = False) -> dict:
+        """`export` in the background, after what can be checked now was: a whole copy of a big model takes minutes."""
+        self.require()
+        form = form or self.export_form()
+        if form == "full":
+            path = self._export_path(out_name)
+            room_for(path, self.export_size()["bytes"], f"The new file ({Path(path).name})")
+        self._exportable(form)
+        size = self.export_size(form)["bytes"]
+        job = self.run_job("export", lambda job: self.export(out_name, register, form, job), 2 * size / 1.5e9)
+        if not self.jobs[job["id"]].msg:
+            job["msg"] = f"Writing {size / 1e9:.1f} GB" if form == "full" else "Writing the adapter"
+        return {**job, "form": form, "bytes": size}
+
+    def export_form(self) -> str:
+        """"adapter" when all that changed is a strand: a file of a few MB next to a model of tens of GB. Else "full"."""
+        hand = any(e.get("op") != "strand" for e in self.project["edits"])
+        return "adapter" if self.big and not hand and (self.project["edits"] or self.strand_live) else "full"
+
+    def _exportable(self, form: str):
+        edits = self.project["edits"]
+        if form not in ("adapter", "full"):
+            raise RuntimeError(f"Unknown form “{form}”: adapter or full")
+        if form == "adapter" and any(e.get("op") != "strand" for e in edits):
+            raise RuntimeError("An adapter can only hold a strand (a learned change), and there are edits made by hand here. "
+                               "Save a full copy instead, or undo them.")
+        if form == "adapter" and not edits and not self.strand_live:
+            raise RuntimeError("There is no strand to save as an adapter: build or apply one first.")
+        if form == "full" and not edits:
+            raise RuntimeError("No weight edits to export" + (
+                ". A strand that is live is not one yet: merge it into the weights first, or save it as an adapter."
+                if self.strand_live else ""))
+
+    def _export_adapter(self, out_name: str) -> dict:
+        """What strands changed, as a LoRA file for llama.cpp (big/adapter.py): the merged ones together, or the live one."""
+        from .big import adapter
+        from .strand_jobs import _stores
+        folder, store = self.proj_dir() / "exports" / slug(out_name), _stores(self)[0]
+        merged: dict[tuple, dict] = {(e["strand"], e["key"]): e for e in self.project["edits"]}
+        live = self.strand_live
+        if not merged:
+            return adapter.export_strand(self, live["id"], folder, out_name)
+        parts = []
+        for (sid, key), e in merged.items():
+            names = {x["tensor"] for x in self.project["edits"] if (x["strand"], x["key"]) == (sid, key)}
+            deltas = {n: ab for n, ab in store.load_delta(sid, key).items() if n in names}
+            parts.append((deltas, float(e["alpha"]) / int(e["rank"]) * float(e.get("k", 1.0))))
+        deltas, alpha = adapter.combine(parts)
+        names = [f"Strand “{e.get('name')}” ({sid})" + (f", strength {e['k']:g}" if e.get("k", 1) != 1 else "") + "."
+                 for (sid, _), e in merged.items()]
+        return adapter.write_bundle(folder, self.gf, deltas, alpha, name=out_name, facts=names, base=self.gf.path)
+
+    def export(self, out_name: str, register: bool = True, form: str | None = None, job: Job | None = None):
+        self.require()
+        form = form or self.export_form()
+        self._exportable(form)
+        if form == "adapter":
+            if not self.big:
+                raise RuntimeError("An adapter is for the big models; this one is saved as a whole new file.")
+            res = self._export_adapter(out_name)
+            return {**res, "form": "adapter", "bytes": res.get("size"), "serve": res["command"]}
+        path = self._export_path(out_name)
+        replaced = self._replaced()
+        wrote = self._write_copy(self.gf, path, replaced, job)
+        res = {"path": path, "tensors": list(replaced), "form": "full", "bytes": wrote["bytes"], "serve": serve_command(path)}
         if register:
             info = self.model_info or {}
             res["ollama"] = out_name
-            res["log"] = ollama_create(out_name, path, info.get("renderer"), info.get("parser"), info.get("parameters", ""),
+            res["log"] = ollama_create(out_name, path, info.get("renderer"), info.get("parser"), info.get("parameters") or "",
                                        info.get("template"), info.get("system"))
         return res

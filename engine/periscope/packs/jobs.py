@@ -1458,7 +1458,7 @@ def compile_pack(E, pack: Pack, cfg: dict | None = None, score: bool = True, jud
         folder = Path(res["path"])
         if score and pack.probes():
             _say(log, "scoring the base model and the compiled one against the pack")
-            with cl.local_server(E) as url:
+            with cl.local_server(E, job=job) as url:
                 card = cl.score_compiled(pack, url, E.model_name, fingerprint=res.get("fingerprint"), judge=judge,
                                          limit=limit, log=lambda s: _say(log, s))
             _bind_scorecard(folder, card)
@@ -1550,8 +1550,9 @@ def compiled_verdict(pack: Pack, model_name: str) -> dict | None:
 
 def promote(E, pack: Pack, out_name: str, register: bool = True, force: bool = False, log=None) -> dict:
     """Make a compiled pack a permanent part of the model loaded in `E`: merge its strand into the weights and
-    write a new GGUF (registered with Ollama as `out_name` unless `register=False`). The original file is never
-    changed. See compile_lora.promote.
+    write a new GGUF (registered with Ollama as `out_name` unless `register=False`). For a big model (Qwen4,
+    GLM-5.3-Flash) an adapter is written instead, for llama-server --lora, and Ollama isn't used. The original file is
+    never changed. See compile_lora.promote.
 
     If the last scorecard of the pack's compile on this model said it isn't worth keeping, this refuses unless
     `force` (the scorecard, not the training loss, decides). A compile that was never scored is promoted, and the
@@ -1563,6 +1564,7 @@ def promote(E, pack: Pack, out_name: str, register: bool = True, force: bool = F
         out_name = out_name[len("ollama:"):]
     if not out_name:
         raise ValueError("Name the new model (e.g. qwen3.5-godot).")
+    register = register and not getattr(getattr(E, "model", None), "big", False)       # an adapter isn't Ollama's
     if register and _shutil.which("ollama") is None:
         raise RuntimeError("Ollama isn't installed (or not on PATH), so the new model can't be registered with it. "
                            "Install Ollama, or write just the GGUF (--no-register / \"register\": false).")
@@ -1575,7 +1577,8 @@ def promote(E, pack: Pack, out_name: str, register: bool = True, force: bool = F
                                f"keeping (" + "; ".join(verdict.get("reasons") or []) + "). Promote it anyway with "
                                "--force (\"force\": true).")
         notes = [] if verdict is not None else [f"this compile on {E.model_name} was never scored against the pack"]
-        _say(log, f"merging {pack.slug}'s strand into {E.model_name} and writing {out_name}")
+        _say(log, f"writing {pack.slug}'s strand for {E.model_name} as the adapter {out_name}" if
+             getattr(E.model, "big", False) else f"merging {pack.slug}'s strand into {E.model_name} and writing {out_name}")
         res = cl.promote(E, pack, out_name, register=register)
     _say(log, f"wrote {res.get('path')}" + (f" and registered it with Ollama as {out_name}" if register else ""))
     return {"pack": pack.slug, "model": E.model_name, "name": out_name, "verdict": verdict, "notes": notes, **res}
@@ -2127,8 +2130,9 @@ def teach_godot(pack: Pack, task_id: str, generator, n: int = 4, temperature: fl
 
 def variants_listing(store: PackStore | None = None) -> list[dict]:
     """variant.list_variants, each entry with what the app's Workshop screen reads added: "model" ({name, path} of
-    the base file), "model_path", "verdict" (the newest build's) and "outputs" (the newest build's files: gguf,
-    ollama, modelfile, llama_server, note; empty when it made none)."""
+    the base file), "model_path", "verdict" (the newest build's), "kept" (for a local-lora variant: whether that build
+    kept its adapter; for an external-lora one, see variant.list_variants) and "outputs" (the newest build's files: gguf,
+    adapter, ollama, modelfile, llama_server, note; empty when it made none)."""
     from . import variant as V
     out = []
     for v in V.list_variants(store):
@@ -2136,7 +2140,8 @@ def variants_listing(store: PackStore | None = None) -> list[dict]:
         last = v.get("last") if isinstance(v.get("last"), dict) else {}
         out.append({**v, "model": {"name": base.get("name"), "path": base.get("path")}, "model_path": base.get("path"),
                     "verdict": last.get("verdict"),
-                    "outputs": {k: last[k] for k in ("gguf", "ollama", "modelfile", "llama_server", "note")
+                    "kept": bool(last.get("promoted")) if last.get("method") == V.LOCAL else v.get("kept"),
+                    "outputs": {k: last[k] for k in ("gguf", "adapter", "ollama", "modelfile", "llama_server", "note")
                                 if last.get(k)}})
     return out
 
@@ -2901,6 +2906,38 @@ class PackJob:
         self.log: list[str] = []
         self.log_dropped = 0
         self._lock = threading.Lock()
+        self.stopping = self.stopped = False
+        self.expect = None          # seconds it should take, when an estimate was made (see engine.Job)
+        self._t0 = time.monotonic()
+
+    def stop(self):
+        """Ask the work to end at its next `check()` (STOPPABLE kinds; RuntimeError for another: it ends by itself)."""
+        if self.kind not in STOPPABLE:
+            raise RuntimeError("This job can't be stopped; it ends by itself.")
+        if not self.done:
+            self.stopping, self.msg = True, "Stopping"
+
+    def check(self):
+        """Raise engine.Stopped if the person stopped the job. The work calls it as often as it can be interrupted."""
+        if self.stopping:
+            from ..engine import Stopped
+            raise Stopped()
+
+    def step(self, progress: float | None = None, msg: str | None = None):
+        """Note how far the work is, unless it was stopped (as engine.Job.step)."""
+        self.check()
+        if progress is not None:
+            self.progress = min(0.999, progress)
+        if msg is not None:
+            self.msg = msg
+
+    @property
+    def eta(self) -> float | None:
+        """Seconds left, by the rule of the engine's own jobs."""
+        if self.done or (self.expect is None and self.progress < 0.02):
+            return 0.0 if self.done else None
+        from ..engine import Job
+        return Job.eta.fget(self)
 
     def line(self, text: str):
         """Record a line of progress (it also becomes `msg`, what the app shows)."""
@@ -2912,15 +2949,18 @@ class PackJob:
                 del self.log[:-LOG_LINES]
 
     def as_dict(self) -> dict:
+        eta = self.eta
         with self._lock:
             return {"id": self.id, "kind": self.kind, "pack": self.pack, "progress": self.progress, "msg": self.msg,
-                    "done": self.done, "error": self.error, "result": self.result, "started": self.started,
+                    "done": self.done, "error": self.error, "result": self.result, "eta": eta, "stopped": self.stopped,
+                    "stoppable": self.kind in STOPPABLE, "started": self.started,
                     "finished": self.finished, "log": list(self.log), "log_dropped": self.log_dropped}
 
 
 _PACK_LOCKS: dict[str, threading.Lock] = {}
 _PACK_LOCKS_GUARD = threading.Lock()
 MODEL_KINDS = ("pack-compile", "pack-promote")   # job kinds that use the engine's loaded model
+STOPPABLE = ("pack-compile", "variant-build", "variant-rebuild")     # they train: hours on a big model, so they can be stopped
 # Job kinds that are heavy in another way: a benchmark runs hundreds of Godot checks, an adapter evaluation switches a
 # model server's adapter and runs the benchmark twice. They take the same one-at-a-time lock as compile and promote
 # (`model_lock`), so the machine does one such thing at a time and an evaluation never shares a server with another.
@@ -3012,6 +3052,10 @@ def start(E, kind: str, fn, pack: Pack | None = None, uses_model: bool | None = 
             job.progress = 1.0
             job.line(f"{kind} finished")
         except Exception as e:  # noqa: BLE001 — a job's failure is reported, never raised into the server
+            if job.stopping and type(e).__name__ == "Stopped":
+                job.stopped = True
+                job.line(f"{kind} stopped")
+                return
             if not _expected_failure(e):
                 traceback.print_exc()
             plain_key = isinstance(e, KeyError) and type(e).__str__ is KeyError.__str__ and e.args

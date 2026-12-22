@@ -1,5 +1,6 @@
 """Variants: a model file plus knowledge packs, planned, built, recorded as a recipe and rebuilt on a newer base —
-checked on tiny random models (and metadata-only GGUFs that claim to be Qwen4 and GLM-5.3-Flash).
+checked on tiny random models, tiny Qwen4 and GLM-5.3-Flash models included, and on files with the real shapes of
+those two and none of their numbers.
 
     cd engine && .venv/bin/python -m unittest tests/variant_test.py -v
 """
@@ -18,6 +19,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -27,12 +29,17 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
+import big_store_test as shapes_of  # noqa: E402
+from periscope import gguf_io  # noqa: E402
 from periscope import strands as st  # noqa: E402
+from periscope.big import quants as Q  # noqa: E402
 from periscope.engine import Engine  # noqa: E402
 from periscope.packs import PackStore, Teacher  # noqa: E402
 from periscope.packs import cli as packs_cli  # noqa: E402
 from periscope.packs import jobs  # noqa: E402
 from periscope.packs import variant as V  # noqa: E402
+from big_glm_test import write_tiny_glm  # noqa: E402
+from big_qwen4_test import write_tiny_qwen4  # noqa: E402
 from stub_openai import StubOpenAI  # noqa: E402
 from tiny_model import write_tiny_gemma  # noqa: E402
 
@@ -57,6 +64,47 @@ def write_meta_only(path: str, arch: str, name: str, size_label: str, file_type:
     w.write_tensors_to_file(progress=False)
     w.close()
     return path
+
+
+def write_real_shapes(path: str, shapes, name: str, parts: int = 1, size_label: str = "", file_type: int = 15) -> list[str]:
+    """A GGUF (or `parts` of one: path must then end in .gguf) with the metadata and tensor shapes of a real model and none
+    of its numbers: the holes of a sparse file, a few kB on disk whatever its size says. `shapes`: big_store_test.Shapes.
+    Enough to inspect, fingerprint and plan; never loaded."""
+    arch, items = shapes.meta["general.architecture"], []
+    for n, t in shapes.tensors.items():
+        kind = Q.GT[t.dtype]
+        kind = Q.GT.Q8_0 if t.shape[0] % Q.SIZES[kind][0] else kind
+        block, size = Q.SIZES[kind]
+        items.append((n, t.shape, kind, int(np.prod(t.shape, dtype=np.int64)) // block * size))
+    out, each = [], -(-len(items) // parts)
+    for i in range(parts):
+        p = path if parts == 1 else path.replace(".gguf", f"-{i + 1:05d}-of-{parts:05d}.gguf")
+        w = gguf_io._Writer(p, arch=arch)
+        if i == 0:
+            w.add_name(name)
+            w.add_uint32("general.file_type", file_type)       # 15 = Q4_K_M
+            if size_label:
+                w.add_string("general.size_label", size_label)
+            w.add_uint32(f"{arch}.context_length", 262144)
+            w.add_uint32(f"{arch}.embedding_length", shapes.tensors["token_embd.weight"].shape[0])
+            for k, v in shapes.meta.items():
+                if k != "general.architecture":
+                    w.add_uint32(k, v)
+        if parts > 1:
+            w.add_uint16("split.no", i)
+            w.add_uint16("split.count", parts)
+            w.add_int32("split.tensors.count", len(items))
+        for n, shape, kind, nbytes in (mine := items[i * each:(i + 1) * each]):
+            block, size = Q.SIZES[kind]
+            w.add_tensor_info(n, (*reversed(shape[1:]), shape[0] // block * size), np.dtype(np.uint8), nbytes, raw_dtype=kind)
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_ti_data_to_file()
+        f, align = w.fout[0], w.data_alignment
+        f.truncate(sum(-(-x // align) * align for x in (f.tell(), *(m[3] for m in mine))))
+        f.close()
+        out.append(p)
+    return out
 
 
 def write_safetensors_folder(folder: Path) -> Path:
@@ -100,9 +148,14 @@ class VariantTest(unittest.TestCase):
         cls.data = cls.tmp / "data"
         cls.model_a = write_tiny_gemma(str(cls.tmp / "tiny-a.gguf"), seed=0, name="tiny-a")
         cls.model_b = write_tiny_gemma(str(cls.tmp / "tiny-b.gguf"), seed=1, name="tiny-b")   # same shape, other weights
-        cls.qwen4 = write_meta_only(str(cls.tmp / "Qwen4-35B-A3B-Q8_0.gguf"), "qwen4exp", "Qwen4 35B A3B", "35B-A3B")
-        cls.glm = write_meta_only(str(cls.tmp / "GLM-5.3-Flash-Q8_0.gguf"), "glm5-next", "GLM 5.3 Flash", "320B-A18B")
+        cls.qwen4 = write_real_shapes(str(cls.tmp / "Qwen4-35B-A3B-Q4_K_M.gguf"), shapes_of.qwen4(), "Qwen4 35B A3B",
+                                      size_label="35B-A3B")[0]
+        cls.glm = write_real_shapes(str(cls.tmp / "GLM-5.3-Flash-Q4_K_M.gguf"), shapes_of.glm("Q4_K"), "GLM 5.3 Flash")[0]
         cls.E = Engine(str(cls.data))
+        # A tiny random model doesn't know when to stop: without this every wrong answer takes 512 words.
+        p = mock.patch("periscope.packs.evaluate.ANSWER_MAX_TOKENS", 24)
+        p.start()
+        cls.addClassCleanup(p.stop)
 
     @classmethod
     def tearDownClass(cls):
@@ -117,9 +170,9 @@ class VariantTest(unittest.TestCase):
         return PackStore([self.tmp / name])
 
     @staticmethod
-    def taste(store: PackStore, tests: bool = True):
+    def taste(store: PackStore, tests: bool = True, name: str = "Taste"):
         """The pack compile_lora_test.py teaches: "say the word" -> pineapple."""
-        pack = store.create("Taste")
+        pack = store.create(name)
         pack.add_behaviours([{"turns": [["user", "say the word"]], "accepted": "pineapple", "rejected": "banana",
                               "feedback": "no, the other fruit"}], by="vision")
         fact = pack.add_facts([{"subject": "the word", "relation": "is", "object": "pineapple",
@@ -153,108 +206,130 @@ class VariantTest(unittest.TestCase):
         self.assertEqual(info["name"], "tiny-a")
         self.assertEqual(info["context_length"], 2048)
 
-    def test_inspect_known_families_get_retrieval_or_an_external_lora(self):
+    def test_inspect_the_two_big_families(self):
+        """Both are trained here (local-lora) whatever this computer's memory, and every figure is counted from the file's
+        own shapes, not from the size in its name."""
         q = V.inspect_model(self.qwen4, memory=PLENTY)
-        self.assertEqual(q["arch"], "qwen4exp")
-        self.assertFalse(q["supported"]["compile"])
+        self.assertEqual((q["arch"], q["family"], q["big"]), ("qwen4exp", "Qwen4", True))
+        self.assertEqual(q["supported"], {"compile": True, "how": "local-lora", "reason": None, "reasons": []})
         self.assertTrue(q["retrieval"])
-        reason = q["supported"]["reason"]
-        for word in ("Qwen4", "qwen4exp", "later phase", "retrieval", "Spark Swapper", "external-lora",
-                     "on your Spark", "--lora", "lora eval --toggle-lora"):
-            self.assertIn(word, reason)
-        self.assertNotIn("Use retrieval now", reason, "not retrieval only any more")
-        self.assertEqual(q["methods"], ["retrieval", "external-lora"])
+        self.assertEqual(q["methods"], ["local-lora", "retrieval", "external-lora"])
         self.assertEqual(q["external_lora"]["model"], "qwen4")
         for words in ("DGX Spark with Unsloth on the GGUF you serve", "never run yet", "16-bit LoRA on rented GPUs",
                       "~130 GB", "~56B parameters counting its per-layer n-gram embedding table"):
             self.assertIn(words, q["external_lora"]["train_where"])
-        self.assertNotIn("73 GB", q["external_lora"]["train_where"], "a 16-bit LoRA of Qwen4 doesn't fit one Spark")
         self.assertIn("--lora", q["external_lora"]["serve_where"])
-        self.assertIn("llama-server --lora", q["serve"])
-        self.assertEqual(len(q["supported"]["reasons"]), 1, "with plenty of memory, only the family reason")
-        # The 35B-A3B label counts the main weights only: the true size (lora_recipe.QWEN4_SIZE, from Hugging Face's
-        # Qwen4 post) is what every figure uses, and the label is shown as a label.
-        from periscope.packs import lora_recipe as lr
-        z = lr.QWEN4_SIZE
-        self.assertEqual((q["params"], q["active_params"]), (int(z["total_b"] * 1e9), int(z["active_b"] * 1e9)))
+        shapes = shapes_of.qwen4()
+        table = shapes.tensors["per_layer_token_embd.weight"].n
+        self.assertEqual(q["params"], sum(t.n for t in shapes.tensors.values()))
+        experts = sum(t.n for n, t in shapes.tensors.items() if "_exps" in n)
+        self.assertEqual(q["active_params"], q["memory_plan"]["sizes"]["weights_always"] + experts * 10 // 256)
         self.assertEqual(q["size_label"], "35B-A3B")
-        self.assertIn("per-layer n-gram embedding table", q["params_note"])
-        self.assertEqual(q["memory_needed"], int(z["total_b"] * 1e9 * V.MEM_PER_WEIGHT))
-        self.assertIn(f"Qwen4, {z['total_b']}B parameters, {z['active_b']}B active, size label 35B-A3B, which counts "
-                      f"the main weights only", V._model_words(q))
-        self.assertNotIn("3B active", V._model_words(q).replace("3.8B active", ""))
-        tight = V.inspect_model(self.qwen4, memory=17 * 10 ** 9)
-        self.assertIn(f"about {z['total_b'] * V.MEM_PER_WEIGHT:.0f} GB for this model",
-                      tight["supported"]["reasons"][-1], "the 'too big' reason is sized from ~56B, not the label's 35B")
-        self.assertEqual(q["quant"], "Q8_0")
+        self.assertIn("27B in its per-layer n-gram table", q["params_note"])
+        self.assertEqual((q["memory_plan"]["table"], q["memory_plan"]["layers"], q["memory_plan"]["width"]), (table, 40, 2048))
+        self.assertIn("Qwen4, 62B parameters, 3.4B active", V._model_words(q))
+        self.assertEqual(q["quant"], "Q4_K_M")
         self.assertTrue(q["fingerprint"].startswith("qwen4exp:"))
-        self.assertIn("llama-server", q["serve_command"])
+        self.assertIn(f"llama-server -m {self.qwen4}", q["serve_command"])
+        self.assertEqual(q["size"], os.path.getsize(self.qwen4))
+        self.assertGreater(q["size"], 30e9)
 
-        g = V.inspect_model(self.glm, memory=128 * 10 ** 9)
-        self.assertFalse(g["supported"]["compile"])
-        for word in ("GLM-5.3-Flash", "320B", "18B active", "352 GB", "TensorFold", "exllamav3", "no training path",
-                     "Retrieval, or a LoRA trained on rented GPUs", "EXL3"):
-            self.assertIn(word, g["supported"]["reason"])
-        self.assertNotIn("Retrieval only", g["supported"]["reason"])
-        self.assertEqual(g["methods"], ["retrieval", "external-lora"])
+        g = V.inspect_model(self.glm, memory=128 * 2 ** 30)
+        self.assertEqual((g["family"], g["methods"]), ("GLM-5.3-Flash", ["local-lora", "retrieval", "external-lora"]))
+        self.assertTrue(g["supported"]["compile"])
+        self.assertAlmostEqual(g["params"] / 1e9, 320.6, delta=0.1)
+        self.assertAlmostEqual(g["active_params"] / 1e9, 17, delta=1)           # the unused MTP block left out
         self.assertEqual(g["external_lora"]["model"], "glm")
         for word in ("rented GPUs", "8x H200/B200", "Hugging Face Jobs", "~640 GB"):
             self.assertIn(word, g["external_lora"]["train_where"])
-        self.assertIn("variant.sh use", g["serve"])
         self.assertIn("one Spark serves one checkpoint", g["external_lora"]["eval"])
-        self.assertTrue(any("too big" in r and "128 GB" in r for r in g["supported"]["reasons"]), g["supported"])
-        self.assertEqual(g["family"], "GLM-5.3-Flash")
-        self.assertIsNone(g["serve_command"], "no made-up command for TensorFold")
-        # A smaller model of the same architecture isn't described as GLM-5.3-Flash's 320B, nor labelled as it.
-        small = V.inspect_model(write_meta_only(str(self.tmp / "GLM-5.3-Air-Q4_K_M.gguf"), "glm5-next", "GLM 5.3 Air",
-                                                "12B-A2B"), memory=128 * 10 ** 9)
-        self.assertFalse(small["supported"]["compile"])
-        self.assertEqual(len(small["supported"]["reasons"]), 1, small["supported"])
-        self.assertIn("glm5-next", small["supported"]["reason"])
-        self.assertNotIn("320B", small["supported"]["reason"])
-        self.assertNotIn("352 GB", small["supported"]["reason"])
-        self.assertNotIn("Retrieval only", small["supported"]["reason"])
+        # A smaller model of the same architecture isn't described as GLM-5.3-Flash, and its LoRA box is sized from its
+        # own parameter count (2 bytes a weight in bf16).
+        small = V.inspect_model(write_tiny_glm(str(self.tmp / "GLM-5.3-Air-F16.gguf")), memory=128 * 2 ** 30)
         self.assertEqual(small["family"], "GLM (glm5-next architecture)")
-        # Its LoRA box is sized from its own parameter count (2 bytes a weight in bf16), not GLM-5.3-Flash's.
-        self.assertIn("about 24 GB of bf16 weights", small["external_lora"]["train_where"])
+        self.assertEqual(small["methods"], ["local-lora", "retrieval", "external-lora"])
+        self.assertIn("0.6 MB of bf16 weights", small["external_lora"]["train_where"])
         self.assertNotIn("8x H200", small["external_lora"]["train_where"])
 
-        # A supported family that's too big: Engine.why_not's own words.
+        # A family that is held in memory whole and is too big: Engine.why_not's own words.
         big = V.inspect_model(self.model_a, memory=1000)
         self.assertFalse(big["supported"]["compile"])
         self.assertIn("Too big", big["supported"]["reason"])
+        # Nothing in a file that only says it is one of them.
+        for arch, name in (("qwen4exp", "Qwen4"), ("glm5-next", "GLM")):
+            hollow = V.inspect_model(write_meta_only(str(self.tmp / f"hollow-{arch}.gguf"), arch, "hollow", "35B-A3B"))
+            self.assertEqual(hollow["methods"], ["retrieval", "external-lora"])
+            self.assertIn(f"says it is a {name}", hollow["supported"]["reason"])
+            self.assertIn("holds none of its layers", hollow["supported"]["reason"])
 
-    def test_glm_sizes_agree_and_follow_the_parameter_count(self):
-        """Every size figure for a glm5-next model comes from its own parameter count by one formula (a byte a weight
-        at 8-bit plus a tenth: V.MEM_PER_WEIGHT): the family's wording, the "too big" reason, memory_needed and the
-        plan's one-line method all say the same number (they used to say 314 GB and 352 GB for the same model), and
-        a 1B model of that architecture isn't labelled GLM-5.3-Flash."""
-        for label, params, active in (("320B-A18B", 320e9, 18e9), ("355B-A32B", 355e9, 32e9)):
-            with self.subTest(label=label):
-                path = write_meta_only(str(self.tmp / f"glm-{label}.gguf"), "glm5-next", "GLM 5.3 Flash", label)
-                g = V.inspect_model(path, memory=17 * 10 ** 9)
-                self.assertEqual(g["memory_needed"], int(params * V.MEM_PER_WEIGHT))
-                gb = f"{g['memory_needed'] / 1e9:.0f} GB"                          # 352 GB, 390 GB
-                first, too_big = g["supported"]["reasons"]
-                self.assertIn(f"is a {params / 1e9:.0f}B-parameter mixture of experts with {active / 1e9:.0f}B active: "
-                              f"about {gb} at 8-bit ({V.MEM_NOTE})", first)
-                self.assertIn(f"about {gb} for this model", too_big)
-                self.assertIn("this machine has 17 GB", too_big)
-                self.assertEqual(set(re.findall(r"(\d+) GB", first + too_big)) - {"0", "17"}, {gb.split()[0]},
-                                 "one figure for the model's size")
-                self.assertEqual(g["family"], "GLM-5.3-Flash")
-                store = self.store(f"packs-glm-{label}")
-                self.taste(store)
-                summary = V.plan(path, ["taste"], store, target_url=dead_url(), data=self.data,
-                                 memory=17 * 10 ** 9)["summary"]
-                self.assertIn(f"Method: retrieval (GLM-5.3-Flash ('glm5-next', {params / 1e9:.0f}B parameters, "
-                              f"~{gb} at 8-bit)", summary)
-        tiny = V.inspect_model(write_meta_only(str(self.tmp / "glm5next-tiny.gguf"), "glm5-next", "glm5 tiny", "1B"),
-                               memory=17 * 10 ** 9)
-        self.assertEqual(tiny["family"], "GLM (glm5-next architecture)")
-        self.assertNotIn("GLM-5.3-Flash", " ".join(tiny["supported"]["reasons"]))
-        self.assertEqual(tiny["memory_needed"], int(1e9 * V.MEM_PER_WEIGHT))
-        self.assertIn("GLM (glm5-next architecture), 1B parameters", V._model_words(tiny))
+    def test_every_mac_gets_an_estimate_and_a_recommendation(self):
+        """16 to 128 GB, both models: trained here on all of them, more memory never slower, the time and the reason in the
+        words people read; retrieval first only where the middle of the estimate is more than a day."""
+        with mock.patch.object(V, "_device", return_value="mps"):
+            for path in (self.qwen4, self.glm):
+                last = None
+                for gb in (16, 24, 32, 48, 64, 96, 128):
+                    info = V.inspect_model(path, memory=gb * 2 ** 30)
+                    self.assertEqual(info["supported"]["how"], "local-lora", (path, gb))
+                    self.assertLess(info["memory_needed"], 8e9)
+                    est = V.local_estimate(info, examples=100, probes=60, godot=True, folder=self.tmp)
+                    (low, high), mp = est["seconds"], info["memory_plan"]
+                    self.assertTrue(600 < low < high < 8 * 86400, (path, gb, est["seconds"]))
+                    self.assertTrue(0 < mp["pass_seconds"][0] < mp["pass_seconds"][1] < 400, mp["pass_seconds"])
+                    self.assertEqual((est["parts"]["training"]["steps"], est["parts"]["training"]["batch"]), (40, 8))
+                    self.assertEqual(est["parts"]["questions"], {**est["parts"]["questions"], "asked": 24, "answers": 96})
+                    self.assertEqual(est["parts"]["godot"]["tasks"], 4)
+                    self.assertAlmostEqual(sum(p["seconds"][0] for p in est["parts"].values()), low)
+                    self.assertFalse(est["measured"])
+                    for words in ("40 training steps of 8 examples", "24 held-out questions asked four ways", "4 Godot tasks before and after",
+                                  "an estimate"):
+                        self.assertIn(words, est["text"])
+                    self.assertLess(est["disk"]["adapter"], 200e6)
+                    self.assertEqual(est["disk"]["full"], info["size"])
+                    self.assertGreater(est["disk"]["free"], 0)
+                    if last:
+                        self.assertLessEqual(high, last * 1.001)
+                    last = high
+                    r = V.recommend(info, est)
+                    self.assertEqual(r["method"], "retrieval" if (low * high) ** 0.5 > V.TOO_LONG else "local-lora")
+                    self.assertIn(f"{gb} GB of memory", r["why"])
+                    self.assertEqual(r["numbers"]["seconds"], est["seconds"])
+                    self.assertEqual({o["method"] for o in r["others"]} | {r["method"]},
+                                     {"local-lora", "retrieval", "external-lora"})
+            mine = V.recommend(V.inspect_model(self.qwen4, memory=48 * 2 ** 30))
+            self.assertEqual(mine["method"], "local-lora")
+            self.assertIn("all 20 GB of weights it works with fit in 48 GB", mine["why"])
+            tight = V.inspect_model(self.glm, memory=16 * 2 ** 30)
+            self.assertEqual(V.recommend(tight)["method"], "local-lora")
+            tight = V.recommend(tight, V.local_estimate(tight, examples=2000))        # days: 300 steps of it
+            self.assertEqual(tight["method"], "retrieval")
+            self.assertIn("read from the drive on every pass", tight["why"])
+            # The speed measured on the open model replaces the guess.
+            info = V.inspect_model(self.qwen4, memory=48 * 2 ** 30)
+            asked = []
+            here = SimpleNamespace(speed={"tokens_per_second": 1.0, "pass_seconds": 10.0},
+                                   estimate=lambda op, tokens, steps: asked.append((op, tokens)) or
+                                   {"seconds": [3.0 * tokens * steps, 6.0 * tokens * steps]})
+            slow = V.local_estimate(info, engine=here)
+            self.assertTrue(slow["measured"])
+            self.assertEqual((slow["pass_seconds"], slow["tokens_per_second"]), ([1000.0, 2000.0], [0.5, 1.0]))
+            self.assertEqual(slow["parts"]["training"]["seconds"], [3 * 50 * 1200.0, 3 * 50 * 2400.0])
+            self.assertEqual({op for op, _ in asked}, {"train"})
+            self.assertIn("from its measured speed", slow["text"])
+            self.assertEqual(V.local_estimate(info, cfg={"steps": 90})["parts"]["training"]["steps"], 90)
+            self.assertEqual(V.local_estimate(info, examples=2000)["parts"]["training"]["steps"], 300)
+            every = V.local_estimate(info, probes=60, judge={"questions": 0, "godot_tasks": 0}, godot=True)["parts"]
+            self.assertEqual((every["questions"]["asked"], every["godot"]["tasks"]), (60, 0))
+        self.assertEqual(V.recommend(V.inspect_model(self.model_a))["method"], "compile")
+        for bad in ({"questions": -1}, {"questions": 2.5}, {"godot_tasks": True}, {"tasks": 3}, [1]):
+            with self.assertRaises(ValueError):
+                V._check_judge(bad)
+        self.assertEqual(V._check_judge({"questions": 5}), {"questions": 5, "godot_tasks": 4})
+        for seconds, words in ((0.2, "1 second"), (45, "45 seconds"), (95, "1.6 minutes"), (5400, "1.5 hours"),
+                               (200000, "2.3 days"), (12 * 3600, "12 hours")):
+            self.assertEqual(V._duration(seconds), words)
+        self.assertEqual(V._between((1200, 9000)), "20 minutes to 2.5 hours")
+        self.assertEqual(V._between((7200, 36000)), "2 to 10 hours")
 
     def test_qwen4_and_recipe_figures_agree_with_lora_recipe(self):
         """The sizes and folders the plan's text names are lora_recipe's own (QWEN4_SIZE, RECIPES_DIR, HOME_ONLY), so
@@ -282,10 +357,26 @@ class VariantTest(unittest.TestCase):
         self.assertEqual(second["path"], a, "llama.cpp loads a split model from its first part only")
         self.assertIn(f"-m {a} ", second["serve_command"])
         self.assertEqual(second["fingerprint"], info["fingerprint"])
-        self.assertFalse(info["supported"]["compile"])
-        self.assertIn("split", info["supported"]["reason"])
-        self.assertIn("llama-gguf-split", info["supported"]["reason"])
+        self.assertEqual(info["supported"]["how"], "compile", "a split model needs no merging")
+        self.assertEqual(info["params"], 16, "counted over both parts")
         self.assertTrue(info["fingerprint"], "all parts are fingerprinted together")
+        # The two big families the same way: any part, one fingerprint, sizes over all parts.
+        for shapes, name in ((shapes_of.qwen4(), "Qwen4-35B-A3B-UD-Q4_K_XL"), (shapes_of.glm("IQ2_XXS"), "GLM-5.3-Flash-UD-IQ2_XXS")):
+            parts = write_real_shapes(str(self.tmp / f"{name}.gguf"), shapes, name, parts=3)
+            seen = [V.inspect_model(p, memory=48 * 2 ** 30) for p in parts]
+            self.assertEqual([i["path"] for i in seen], [parts[0]] * 3)
+            self.assertEqual(len({i["fingerprint"] for i in seen}), 1)
+            for i in seen:
+                self.assertEqual(i["methods"][0], "local-lora")
+                self.assertEqual(i["params"], sum(t.n for t in shapes.tensors.values()))
+                self.assertEqual(i["size"], sum(os.path.getsize(p) for p in parts))
+                self.assertEqual([f["path"] for f in i["files"]], parts)
+            os.remove(parts[1])
+            for p in (parts[0], parts[2]):
+                i = V.inspect_model(p, memory=48 * 2 ** 30)
+                self.assertEqual(i["methods"], ["retrieval", "external-lora"])
+                self.assertIn(os.path.basename(parts[1]), i["supported"]["reason"])
+                self.assertIsNone(i["memory_plan"])
 
         lonely = write_meta_only(str(self.tmp / "lonely-00001-of-00003.gguf"), "qwen4exp", "lonely", "35B-A3B")
         info = V.inspect_model(lonely, memory=PLENTY)
@@ -416,11 +507,11 @@ class VariantTest(unittest.TestCase):
         store = self.store("packs-plan-retrieval")
         self.taste(store)
         dead = dead_url()
-        p = V.plan(self.qwen4, ["taste"], store, target_url=dead, target_model="qwen4-35b", data=self.data,
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", target_url=dead, target_model="qwen4-35b", data=self.data,
                    memory=PLENTY)
         self.assertEqual(p["method"], "retrieval")
-        self.assertEqual(p["methods"], ["retrieval", "external-lora"])
-        self.assertIn("later phase", p["why"])
+        self.assertEqual(p["methods"], ["local-lora", "retrieval", "external-lora"])
+        self.assertIn("Periscope could train this model here (local-lora)", p["why"])
         # Retrieval's steps, then the external-lora path (listed so you can see it before choosing it).
         self.assertEqual([s["id"] for s in p["steps"]],
                          ["inspect", "serve", "vision", "score-taste", "record", "lora-export", "lora-recipe",
@@ -439,18 +530,20 @@ class VariantTest(unittest.TestCase):
         self.assertTrue(any("start the model's server" in b for b in score["blocked_by"]))
         self.assertIsNone(p["outputs"]["gguf"])
         self.assertTrue(p["outputs"]["note"].endswith("HOW-TO-USE.md"))
-        self.assertIn("Method: retrieval (Periscope can't train Qwen4 ('qwen4exp') in place yet", p["summary"])
-        self.assertIn("Or a LoRA of your own (--method external-lora)", p["summary"])
+        self.assertIn("Method: retrieval (you chose retrieval", p["summary"])
+        self.assertIn("Or train an adapter here (--method local-lora). About ", p["summary"])
+        self.assertIn("Or a LoRA trained on another machine (--method external-lora)", p["summary"])
+        self.assertIsNotNone(p["local"], "what training here would take is part of every plan of a big model")
         self.assertIn("Nothing of this path has run on Qwen4, a DGX Spark or a real cloud service yet", p["summary"])
         self.assertIn("Next: llama-server", p["summary"], "retrieval's first step, not the LoRA path's")
         self.assertTrue(p["ready"], "retrieval needs nothing it doesn't have")
         with StubOpenAI(StubOpenAI.scripted([])) as srv:
-            p2 = V.plan(self.qwen4, ["taste"], store, target_url=srv.url, data=self.data, memory=PLENTY)
+            p2 = V.plan(self.qwen4, ["taste"], store, method="retrieval", target_url=srv.url, data=self.data, memory=PLENTY)
         self.assertTrue(next(s for s in p2["steps"] if s["id"] == "score-taste")["can_run_now"])
 
-        g = V.plan(self.glm, ["taste"], store, target_url=dead, data=self.data, memory=PLENTY)
+        g = V.plan(self.glm, ["taste"], store, method="retrieval", target_url=dead, data=self.data, memory=PLENTY)
         self.assertEqual(g["method"], "retrieval")
-        self.assertIsNone(next(s for s in g["steps"] if s["id"] == "serve")["command"])
+        self.assertIn(f"llama-server -m {self.glm}", next(s for s in g["steps"] if s["id"] == "serve")["command"])
 
     # ------------------------------------------------------------------------------------------ build and rebuild
 
@@ -618,7 +711,7 @@ class VariantTest(unittest.TestCase):
         pack.set_meta(license="personal-copy", contains_personal_copies=True,
                       personal_copies=[{"title": book, "doc": "godot-4-projects-1a2b3c"}])
         E = Engine(str(self.tmp / "data-retrieval"))
-        p = V.plan(self.qwen4, ["taste"], store, name="qwen4-godot", target_url=dead_url(), data=E.data_dir,
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", name="qwen4-godot", target_url=dead_url(), data=E.data_dir,
                    memory=PLENTY)
         self.assertTrue(p["private"])
         self.assertEqual(p["books"], [book])
@@ -629,9 +722,9 @@ class VariantTest(unittest.TestCase):
         other = store.create("Notes")
         other.add_facts([{"statement": "Godot's 3D forward is -Z."}], by="user")
         other.set_meta(contains_personal_copies=True)
-        self.assertTrue(V.plan(self.qwen4, ["notes"], store, target_url=dead_url(), data=E.data_dir,
+        self.assertTrue(V.plan(self.qwen4, ["notes"], store, method="retrieval", target_url=dead_url(), data=E.data_dir,
                                memory=PLENTY)["private"])
-        self.assertFalse(V.plan(self.qwen4, [store.create("Plain")], store, target_url=dead_url(), data=E.data_dir,
+        self.assertFalse(V.plan(self.qwen4, [store.create("Plain")], store, method="retrieval", target_url=dead_url(), data=E.data_dir,
                                 memory=PLENTY)["private"])
         res = V.build(E, p, "qwen4-godot", store=store)
         self.assertEqual(res["method"], "retrieval")
@@ -642,11 +735,13 @@ class VariantTest(unittest.TestCase):
         note = Path(res["note"]).read_text()
         self.assertIn("Vision", note)
         self.assertIn(f"python -m periscope.packs --packs {store.home} score taste", note)
-        self.assertIn("later phase", note)
+        self.assertIn("## Train it here as well", note)
+        self.assertIn("--method local-lora", note)
+        self.assertNotIn("later phase", note)
         self.assertIn("Private", note)
         self.assertIn(book, note)
-        self.assertIn(f"python -m periscope.packs.variant --packs {store.home} rebuild qwen4-godot --model "
-                      f"/path/to/model.gguf --data {E.data_dir}", note)
+        self.assertIn(f"python -m periscope.packs.variant --packs {store.home} rebuild qwen4-godot --method local-lora "
+                      f"--data {E.data_dir}", note)
         rec = V.get_variant(store, "qwen4-godot")
         self.assertEqual(rec["method"], "retrieval")
         self.assertTrue(rec["private"])
@@ -788,8 +883,14 @@ class VariantTest(unittest.TestCase):
             V.plan(self.model_a, ["taste"], store, method="external-lora", data=self.data, memory=PLENTY, check=False)
         self.assertIn("no external-lora path", str(cm.exception))
         with self.assertRaises(V.VariantError) as cm:
-            V.plan(self.qwen4, ["taste"], store, method="compile", data=self.data, memory=PLENTY, check=False)
-        self.assertIn("can't be compiled", str(cm.exception))
+            V.plan(self.model_a, ["taste"], store, method="local-lora", data=self.data, memory=PLENTY, check=False)
+        self.assertIn("use compile", str(cm.exception))
+        with self.assertRaises(V.VariantError) as cm:
+            V.plan(write_safetensors_folder(self.tmp / "hf-none"), ["taste"], store, method="compile", data=self.data,
+                   memory=PLENTY, check=False)
+        self.assertIn("can't be trained here", str(cm.exception))
+        same = V.plan(self.qwen4, ["taste"], store, method="compile", data=self.data, memory=PLENTY, check=False)
+        self.assertEqual(same["method"], "local-lora", "“train it here” makes an adapter for a big model")
         with self.assertRaises(ValueError):
             V.plan(self.qwen4, ["taste"], store, method="lora", data=self.data, memory=PLENTY, check=False)
         # Retrieval chosen for a model Periscope could compile: the record step's command says so, or it would compile.
@@ -919,7 +1020,7 @@ class VariantTest(unittest.TestCase):
             self.assertIn("My Godot Book", by[sid]["warning"])
             self.assertIn("--allow-private-data", by[sid]["why"])
         self.assertNotIn("--allow-private-data", " ".join(V._commands(pv)))
-        self.assertTrue(any("One Spark can't train GLM-5.3-Flash" in w for w in pv["warnings"]), pv["warnings"])
+        self.assertTrue(any("My Godot Book" in w and "--method local-lora" in w for w in pv["warnings"]), pv["warnings"])
 
     def test_build_external_lora_writes_the_recipe_and_next_steps(self):
         store = self.store("packs-ext-build")
@@ -1079,7 +1180,7 @@ class VariantTest(unittest.TestCase):
         self.assertEqual((rec["lora"]["route"], rec["lora"]["base_hf"]), ("gguf", "/models/Qwen4"))
         # An identical copy of the base keeps the checkpoint and the route.
         copy = str(self.tmp / "Qwen4-copy-rebuild.gguf")
-        shutil.copyfile(self.qwen4, copy)
+        os.link(self.qwen4, copy)
         res = V.rebuild(None, "q-lora", copy, store=store)
         self.assertEqual((res["lora"]["route"], res["lora"]["base_hf"]), ("gguf", "/models/Qwen4"))
         # Onto GLM-5.3-Flash: still external-lora, with GLM's route; Qwen4's checkpoint and route are dropped, said so.
@@ -1155,7 +1256,7 @@ class VariantTest(unittest.TestCase):
         with self.assertRaises(V.VariantError) as cm:
             V.record_eval("q-eval", {"format": "adapter-eval/1"}, store=store)
         self.assertIn("no verdict", str(cm.exception))
-        V.build(None, V.plan(self.qwen4, ["taste"], store, name="q-plain", data=self.data, memory=PLENTY,
+        V.build(None, V.plan(self.qwen4, ["taste"], store, method="retrieval", name="q-plain", data=self.data, memory=PLENTY,
                              check=False), store=store)
         with self.assertRaises(V.VariantError) as cm:
             V.record_eval("q-plain", path, store=store)
@@ -1224,7 +1325,7 @@ class VariantTest(unittest.TestCase):
                            "expect": ["-Z"], "reject": [], "control": False}], [])
         home = self.tmp / "home-printed"
         (home / "models").mkdir(parents=True)
-        shutil.copyfile(self.qwen4, home / "models" / "Qwen4-35B-A3B-Q8_0.gguf")
+        os.link(self.qwen4, home / "models" / "Qwen4-35B-A3B-Q4_K_M.gguf")
         spark = "http://spark.local:8080/v1"
 
         def cloud_call(command) -> dict:
@@ -1247,21 +1348,21 @@ class VariantTest(unittest.TestCase):
             return cli
 
         with mock.patch.dict(os.environ, {"HOME": str(home)}):
-            p = V.plan("~/models/Qwen4-35B-A3B-Q8_0.gguf", ["taste", "godot-tips"], store, name="q-printed",
+            p = V.plan("~/models/Qwen4-35B-A3B-Q4_K_M.gguf", ["taste", "godot-tips"], store, name="q-printed",
                        data=self.data, memory=PLENTY, check=False, method="external-lora", target_url=spark,
                        target_model="qwen4-35b-a3b", base_hf="~/models/Qwen4-HF")
-            self.assertEqual(p["external_lora"]["base_gguf_shown"], "~/models/Qwen4-35B-A3B-Q8_0.gguf")
+            self.assertEqual(p["external_lora"]["base_gguf_shown"], "~/models/Qwen4-35B-A3B-Q4_K_M.gguf")
             res = V.build(None, p, store=store)
             nxt = {s["id"]: s for s in res["next_steps"]}
             ldir = os.path.realpath(res["lora"]["path"])
             r = json.loads((Path(ldir) / "recipe.json").read_text())
-            self.assertEqual(r["base"]["gguf"], "~/models/Qwen4-35B-A3B-Q8_0.gguf", "kept as given, for the Spark")
-            self.assertIn('SERVED_GGUF="$HOME/models/Qwen4-35B-A3B-Q8_0.gguf"',
+            self.assertEqual(r["base"]["gguf"], "~/models/Qwen4-35B-A3B-Q4_K_M.gguf", "kept as given, for the Spark")
+            self.assertIn('SERVED_GGUF="$HOME/models/Qwen4-35B-A3B-Q4_K_M.gguf"',
                           (Path(ldir) / "recipe.env").read_text())
-            self.assertIn("--gguf ~/models/Qwen4-35B-A3B-Q8_0.gguf --engine unsloth", nxt["lora-train"]["command"])
+            self.assertIn("--gguf ~/models/Qwen4-35B-A3B-Q4_K_M.gguf --engine unsloth", nxt["lora-train"]["command"])
             self.assertNotIn("template", nxt["lora-train"], "a ~/ path needs nothing filled in")
             self.assertEqual(V.get_variant(store, "q-printed")["lora"]["base_gguf_shown"],
-                             "~/models/Qwen4-35B-A3B-Q8_0.gguf")
+                             "~/models/Qwen4-35B-A3B-Q4_K_M.gguf")
             # A remake on the base it has keeps that form.
             again = {s["id"]: s for s in V.rebuild(None, "q-printed", store=store)["next_steps"]}
             self.assertEqual(again["lora-train"]["command"], nxt["lora-train"]["command"])
@@ -1385,7 +1486,7 @@ class VariantTest(unittest.TestCase):
         self.assertTrue(any("user:password@" in w and "--api-key-env" in w for w in p["warnings"]), p["warnings"])
         res = V.build(None, p, store=store)
         V.rebuild(None, "q-secret", store=store, target_url=url)
-        r = V.plan(self.qwen4, ["taste"], store, name="q-secret-r", data=self.data, memory=PLENTY, check=False,
+        r = V.plan(self.qwen4, ["taste"], store, method="retrieval", name="q-secret-r", data=self.data, memory=PLENTY, check=False,
                    target_url=url)
         V.build(None, r, store=store)
         self.assertNotIn("s3cretPW", json.dumps(res, default=str) + json.dumps(r, default=str))
@@ -1441,7 +1542,7 @@ class VariantTest(unittest.TestCase):
         self.assertNotIn("hf download", merge["fill_in"]["BASE_HF_DIR"])
         self.assertIn(f"this machine has at {local}", merge["fill_in"]["BASE_HF_DIR"])
         self.assertNotIn("306 GiB", merge["why"])
-        self.assertIn("about 640 GB", merge["why"], "2 bytes a weight of its 320B")
+        self.assertIn("about 641 GB", merge["why"], "2 bytes a weight of the 320B its file holds")
 
         # A Qwen4 Hugging Face folder, remade on itself: same file, so --base-hf stays and no note says otherwise.
         q = self.tmp / "qwen4-hf"
@@ -1517,7 +1618,7 @@ class VariantTest(unittest.TestCase):
             return next(s for s in p["steps"] if s["id"] == "build-tests-taste")
 
         # No teacher given: the pack's own (hosted) teacher is the one the printed command uses, and it is flagged.
-        p = V.plan(self.qwen4, ["taste"], store, check=False, **kw)
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", check=False, **kw)
         step = tests_step(p)
         self.assertEqual(step["command"], f"python -m periscope.packs --packs {store.home} build-tests taste")
         self.assertFalse(p["teacher"]["taste"]["local"])
@@ -1526,7 +1627,7 @@ class VariantTest(unittest.TestCase):
         self.assertIn(step["warning"], p["warnings"])
         # A local teacher given to the plan: checked, named in the command and the route, and no warning.
         with StubOpenAI(StubOpenAI.scripted([])) as srv:
-            p = V.plan(self.qwen4, ["taste"], store, teacher=Teacher(base_url=srv.url, model="local-qwen"), **kw)
+            p = V.plan(self.qwen4, ["taste"], store, method="retrieval", teacher=Teacher(base_url=srv.url, model="local-qwen"), **kw)
         step = tests_step(p)
         self.assertTrue(step["can_run_now"])
         self.assertTrue(step["command"].endswith(f"build-tests taste --teacher-url {srv.url} --teacher-model local-qwen"))
@@ -1537,46 +1638,46 @@ class VariantTest(unittest.TestCase):
         used = jobs.resolve_teacher(store.get("taste"), packs_cli._teacher_override(args))
         self.assertEqual((used.base_url, used.model), (srv.url, "local-qwen"), "running it uses the checked teacher")
         # Vision's server: local, but the route decides; a hosted route name is outside your machines.
-        p = V.plan(self.qwen4, ["taste"], store, teacher=Teacher.vision(""), check=False, **kw)
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", teacher=Teacher.vision(""), check=False, **kw)
         self.assertIn("Vision's local server", tests_step(p)["warning"])
-        p = V.plan(self.qwen4, ["taste"], store, teacher=Teacher.vision("claude-opus-5-5"), check=False, **kw)
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", teacher=Teacher.vision("claude-opus-5-5"), check=False, **kw)
         self.assertIn("hosted model", tests_step(p)["warning"])
         # A local gateway serving a hosted model answers, so the step can run: the summary's Next line says so.
         with StubOpenAI(StubOpenAI.scripted([])) as srv:
-            p = V.plan(self.qwen4, ["taste"], store, teacher=Teacher(base_url=srv.url, model="claude-opus-5-5"), **kw)
+            p = V.plan(self.qwen4, ["taste"], store, method="retrieval", teacher=Teacher(base_url=srv.url, model="claude-opus-5-5"), **kw)
         self.assertTrue(tests_step(p)["can_run_now"])
         self.assertIn("hosted model", tests_step(p)["warning"])
         self.assertIn("(it sends private facts off your machines: see the warnings)", p["summary"])
         # A pack that isn't from personal copies gets no privacy warning, whatever the teacher.
         plain = store.create("Plain")
         plain.add_facts([{"statement": "Godot 4's 3D forward is -Z."}], by="user")
-        p = V.plan(self.qwen4, ["plain"], store, teacher=Teacher(base_url=hosted, model="gpt-5"), check=False, **kw)
+        p = V.plan(self.qwen4, ["plain"], store, method="retrieval", teacher=Teacher(base_url=hosted, model="gpt-5"), check=False, **kw)
         self.assertNotIn("warning", next(s for s in p["steps"] if s["id"] == "build-tests-plain"))
 
         # Scoring a retrieval model sends the facts to the model's server: flagged when that server is hosted.
         def score_step(p):
             return next(s for s in p["steps"] if s["id"] == "score-taste")
-        p = V.plan(self.qwen4, ["taste"], store, check=False, data=self.data, memory=PLENTY,
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", check=False, data=self.data, memory=PLENTY,
                    target_url="https://api.together.xyz/v1", target_model="qwen4")
         self.assertIn("api.together.xyz", score_step(p)["warning"])
         self.assertIn("retrieval condition", score_step(p)["warning"])
         self.assertIn(score_step(p)["warning"], p["warnings"])
-        p = V.plan(self.qwen4, ["taste"], store, check=False, data=self.data, memory=PLENTY,
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", check=False, data=self.data, memory=PLENTY,
                    target_url="http://192.168.1.20:8080/v1")
         self.assertNotIn("warning", score_step(p))
-        p = V.plan(self.qwen4, ["taste"], store, check=False, data=self.data, memory=PLENTY,
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", check=False, data=self.data, memory=PLENTY,
                    target_url="http://127.0.0.1:8337/v1", target_model="qwen4-spark")
         self.assertIn("Vision's local server", score_step(p)["warning"])
 
         # Another data folder than the command line's: its Teacher setting may differ, so the command names the
         # teacher the plan resolved, and the build command names the folder.
         other = self.tmp / "data-privacy-other"
-        p = V.plan(self.qwen4, ["taste"], store, check=False, target_url=dead_url(), data=other, memory=PLENTY)
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", check=False, target_url=dead_url(), data=other, memory=PLENTY)
         self.assertIn(f"--teacher-url {hosted} --teacher-model gpt-5", tests_step(p)["command"])
         self.assertTrue(next(s for s in p["steps"] if s["id"] == "record")["command"].endswith(f"--data {other}"))
 
         # explain() sends the plan (book titles, paths) to the teacher: not to a hosted one for a private plan.
-        p = V.plan(self.qwen4, ["taste"], store, check=False, **kw)
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", check=False, **kw)
         self.assertTrue(p["private"])
         with StubOpenAI(lambda body: "Run the steps.") as srv:
             rep = {}
@@ -1735,7 +1836,7 @@ class VariantTest(unittest.TestCase):
         store = self.store("packs-target")
         self.taste(store)
         spark = "http://spark.local:8080/v1"
-        p = V.plan(self.qwen4, ["taste"], store, name="qwen4-spark", target_url=spark, target_model="qwen4-35b-a3b",
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", name="qwen4-spark", target_url=spark, target_model="qwen4-35b-a3b",
                    data=self.data, memory=PLENTY, check=False)
         record = next(s for s in p["steps"] if s["id"] == "record")
         self.assertIn(f"--target-url {spark} --target-model qwen4-35b-a3b", record["command"])
@@ -1749,14 +1850,14 @@ class VariantTest(unittest.TestCase):
         V.build(None, rec, store=store)
         self.assertIn(wanted, Path(res["note"]).read_text())
         copy = str(self.tmp / "Qwen4-copy.gguf")
-        shutil.copyfile(self.qwen4, copy)
+        os.link(self.qwen4, copy)
         res2 = V.rebuild(None, "qwen4-spark", copy, store=store)
         self.assertEqual(res2["lineage"]["lineage"], "identical")
         self.assertIn(wanted, Path(res2["note"]).read_text())
         # Onto another model: the server stays, the old served name doesn't (it would score the wrong model).
         res3 = V.rebuild(None, "qwen4-spark", self.glm, store=store)
         note = Path(res3["note"]).read_text()
-        self.assertIn(f"--target-url {spark} --model GLM-5.3-Flash-Q8_0", note)
+        self.assertIn(f"--target-url {spark} --model GLM-5.3-Flash-Q4_K_M", note)
         self.assertNotIn("qwen4-35b-a3b", note)
         self.assertTrue(any("named the old base" in n for n in res3["notes"]), res3["notes"])
         res4 = V.rebuild(None, "qwen4-spark", self.glm, store=store, target_model="glm-5.3-flash")
@@ -1778,7 +1879,7 @@ class VariantTest(unittest.TestCase):
         other = store.create("Other")
         other.add_facts([{"statement": "Godot's 3D forward is -Z."}], by="user")
         for n, pk in zip(names[:2] + names[4:], ["taste", "other", "taste", "other"]):
-            V.build(None, V.plan(self.qwen4, [pk], store, name=n, data=self.data, memory=PLENTY, check=False),
+            V.build(None, V.plan(self.qwen4, [pk], store, method="retrieval", name=n, data=self.data, memory=PLENTY, check=False),
                     store=store)
         self.assertEqual(len(V.list_variants(store)), 4)
         for n, pk in zip(names[:2] + names[4:], ["taste", "other", "taste", "other"]):
@@ -1788,9 +1889,9 @@ class VariantTest(unittest.TestCase):
         self.assertEqual(V.get_variant(store, V.variant_slug("Годот"))["name"], "Годот", "by slug too")
 
         # Names that slugify alike: the second is refused (or takes the folder over when asked to).
-        V.build(None, V.plan(self.qwen4, ["taste"], store, name="qwen-godot", data=self.data, memory=PLENTY,
+        V.build(None, V.plan(self.qwen4, ["taste"], store, method="retrieval", name="qwen-godot", data=self.data, memory=PLENTY,
                              check=False), store=store)
-        p = V.plan(self.qwen4, ["other"], store, name="Qwen Godot", data=self.data, memory=PLENTY, check=False)
+        p = V.plan(self.qwen4, ["other"], store, method="retrieval", name="Qwen Godot", data=self.data, memory=PLENTY, check=False)
         self.assertEqual(p["slug"], "qwen-godot")
         self.assertFalse(p["ready"])
         self.assertTrue(any("already holds another variant" in m["what"] for m in p["missing"]))
@@ -1810,7 +1911,7 @@ class VariantTest(unittest.TestCase):
         r = json.loads((legacy / "variant.json").read_text())
         r.update(name="Ελληνικά", slug="pack")
         (legacy / "variant.json").write_text(json.dumps(r))
-        self.assertEqual(V.plan(self.qwen4, ["other"], store, name="Ελληνικά", data=self.data, memory=PLENTY,
+        self.assertEqual(V.plan(self.qwen4, ["other"], store, method="retrieval", name="Ελληνικά", data=self.data, memory=PLENTY,
                                 check=False)["slug"], "pack")
         self.assertEqual(V.get_variant(store, "Ελληνικά")["slug"], "pack")
         with self.assertRaises(KeyError):
@@ -1818,14 +1919,14 @@ class VariantTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             V.get_variant(store, "..")
         with self.assertRaises(V.VariantError):
-            V.plan(self.qwen4, ["taste"], store, name="two\nlines", data=self.data, memory=PLENTY, check=False)
+            V.plan(self.qwen4, ["taste"], store, method="retrieval", name="two\nlines", data=self.data, memory=PLENTY, check=False)
 
     # ------------------------------------------------------------------------------------------ explain, CLI, HTTP
 
     def test_explain(self):
         store = self.store("packs-explain")
         self.taste(store, tests=False)
-        p = V.plan(self.qwen4, ["taste"], store, name="qwen4-godot", target_url=dead_url(), teacher=False,
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", name="qwen4-godot", target_url=dead_url(), teacher=False,
                    data=self.data, memory=PLENTY)
         self.assertEqual(V.explain(p), p["summary"])
         cmds = V._commands(p)
@@ -1866,7 +1967,7 @@ class VariantTest(unittest.TestCase):
         pack = self.taste(store, tests=False)
         pack.set_meta(license="personal-copy", contains_personal_copies=True,
                       personal_copies=[{"title": "My Godot Book", "doc": "my-godot-book"}])
-        p = V.plan(self.qwen4, ["taste"], store, teacher=False, data=self.data, memory=PLENTY, check=False)
+        p = V.plan(self.qwen4, ["taste"], store, method="retrieval", teacher=False, data=self.data, memory=PLENTY, check=False)
         self.assertTrue(p["private"])
 
         def says(private):
@@ -1900,6 +2001,147 @@ class VariantTest(unittest.TestCase):
                 V.explain(p, t, rep)
             self.assertEqual((rep["source"], rep["refused"], rep["warning"]), ("teacher", False, None))
 
+    # ------------------------------------------------------------------------------------------ the big models, trained here
+
+    @contextlib.contextmanager
+    def short(self, helped: bool | None = None):
+        """Answers of 8 tokens at most, and (with `helped`) a scorecard that says so: a tiny random model needs a hundred
+        steps to learn one word, which tests/big_train_test.py and compile_lora_test.py check on their own."""
+        from periscope.packs import compile_lora as cl
+        real = cl.verdict
+
+        def verdict(card, *a):
+            said = real(card, *a)
+            return said if helped is None else {**said, "promote": helped, "reasons": ["as the test says"]}
+        with mock.patch("periscope.packs.evaluate.ANSWER_MAX_TOKENS", 8), mock.patch.object(cl, "verdict", verdict):
+            yield
+
+    @contextlib.contextmanager
+    def godot(self, *, base: int, trained: int):
+        """Stands in for a real Godot: of the tasks asked, the base model passes `base` and the trained one `trained`."""
+        asked = []
+
+        def run(url, model, tasks, **kw):
+            n = trained if model.endswith("@compiled") else base
+            asked.append((model, len(tasks), kw["conditions"], kw["n"]))
+            return {"tasks": {t: {"closed": {"samples": [{"ok": i < n}]}} for i, t in enumerate(tasks)}}
+        with mock.patch.object(V, "_godot_there", return_value=True), \
+                mock.patch("periscope.packs.godot_bench.run", side_effect=run):
+            yield asked
+
+    def test_an_adapter_for_a_big_model_in_parts(self):
+        """The whole path on a tiny Qwen4 split into files: plan (named by its last part), train, test, DON'T KEEP because
+        Godot disagrees, then KEEP without training again, an adapter llama-server loads, and the model file untouched."""
+        d = self.tmp / "tiny-qwen4"
+        d.mkdir()
+        write_tiny_qwen4(d / "tiny-qwen4.gguf", split=60)
+        parts = sorted(d.glob("*.gguf"))
+        self.assertGreater(len(parts), 1)
+        before = [p.read_bytes() for p in parts]
+        store = self.store("packs-big")
+        self.taste(store, name="Godot taste")
+        E = Engine(str(self.tmp / "data-big"))
+        cfg = {"steps": 3, "lr": 5e-3, "rank": 8}
+        with self.short(helped=True), self.godot(base=1, trained=0) as asked:
+            p = V.plan(str(parts[-1]), ["godot-taste"], store, name="my tiny", cfg=cfg, teacher=False, data=E.data_dir,
+                       judge={"questions": 0, "godot_tasks": 2}, engine=E)
+            self.assertEqual((p["method"], p["ready"], p["missing"]), ("local-lora", True, []))
+            self.assertEqual(p["base"]["path"], str(parts[0]), "the first part, whichever was named")
+            self.assertEqual(p["judge"], {"questions": 0, "godot_tasks": 2})
+            self.assertEqual(p["local"]["parts"]["training"]["steps"], 3)
+            self.assertEqual(p["local"]["parts"]["godot"]["tasks"], 2)
+            self.assertIn("Disk: at most", p["summary"])
+            self.assertTrue(p["outputs"]["adapter"].endswith("my-tiny.lora.gguf"), p["outputs"])
+            lines = []
+            res = V.build(E, p, store=store, log=lines.append)
+        self.assertEqual((res["method"], res["trained"], res["reused"]), ("local-lora", True, False))
+        self.assertFalse(res["promoted"], "fewer Godot tasks passed than before")
+        self.assertIn("Godot tasks passed: 1 of 2 before, 0 of 2 after: it got worse at Godot", res["verdict"]["reasons"])
+        self.assertEqual([a[1:] for a in asked], [(2, ("closed",), 1)] * 2)
+        self.assertIsNone(res["output"]["adapter"])
+        self.assertIn("DON'T KEEP", V._result_text(res))
+        self.assertTrue(any("from its measured speed" in x for x in lines), lines)
+        self.assertFalse(st.live(E.model), "the model is as it was")
+        self.assertFalse(list((Path(E.data_dir) / "projects").rglob("*.lora.gguf")))
+
+        with self.short(helped=True), self.godot(base=1, trained=2):
+            res = V.build(E, V.plan(str(parts[0]), ["godot-taste"], store, name="my tiny", cfg=cfg, teacher=False,
+                                    data=E.data_dir, judge={"questions": 0, "godot_tasks": 2}), store=store)
+        self.assertEqual((res["trained"], res["reused"], res["promoted"]), (False, True, True))
+        out = res["output"]
+        adapter = Path(out["adapter"])
+        self.assertEqual(str(adapter), p["outputs"]["adapter"], "where the plan said")
+        self.assertLess(adapter.stat().st_size, p["local"]["disk"]["adapter"])
+        with gguf_io.GGUFSet.open(str(adapter)) as g:
+            self.assertEqual((g.field("general.type"), g.field("adapter.type")), ("adapter", "lora"))
+            self.assertTrue(g.tensors and all(n.endswith((".lora_a", ".lora_b")) for n in g.tensors))
+        self.assertIsNone(out["gguf"])
+        self.assertIsNone(out["ollama"])
+        sh = Path(out["llama_server"]).read_text()
+        self.assertIn(f"exec llama-server -m {parts[0]} --lora {adapter}", sh)
+        self.assertIn("--reasoning off", sh, "tested with thinking off, so the script says how to serve it that way")
+        self.assertTrue(any("thinking on wasn't tested" in n for n in res["notes"]), res["notes"])
+        text = V._result_text(res)
+        self.assertIn("reused the last strand; KEEP", text)
+        self.assertIn(f"adapter: {adapter}", text)
+        self.assertEqual([p_.read_bytes() for p_ in parts], before, "the model is never written to")
+
+        rec = V.get_variant(store, "my-tiny")
+        self.assertEqual((rec["method"], rec["judge"]), ("local-lora", {"questions": 0, "godot_tasks": 2}))
+        self.assertEqual([o["promoted"] for o in rec["outputs"]], [False, True])
+        row = next(v for v in jobs.variants_listing(store) if v["slug"] == "my-tiny")
+        self.assertEqual((row["method"], row["kept"], row["last"]["adapter"]), ("local-lora", True, str(adapter)))
+
+        # A newer base of the same shape: trained afresh with the recipe's own settings.
+        new = write_tiny_qwen4(d / "tiny-qwen4.1.gguf", seed=1)
+        with self.short(), self.godot(base=0, trained=0):
+            res = V.rebuild(E, "my-tiny", new, store=store, cfg={**cfg, "steps": 1})
+        self.assertEqual((res["method"], res["lineage"]["lineage"], res["trained"]), ("local-lora", "same-shape", True))
+        self.assertFalse(res["promoted"], "one step teaches nothing")
+        self.assertIn("the Godot tasks were left out: the held-out questions had already decided", res["notes"])
+        self.assertFalse(next(v for v in jobs.variants_listing(store) if v["slug"] == "my-tiny")["kept"])
+
+    def test_a_glm_over_http_stopped_and_kept_by_force(self):
+        """The same as jobs of the app: one that is stopped while it trains, one that didn't help, and force."""
+        glm = write_tiny_glm(str(self.tmp / "tiny-glm.gguf"))
+        store = self.store("packs-glm")
+        self.taste(store)
+        E = Engine(str(self.tmp / "data-glm"))
+        body = {"model": glm, "packs": ["taste"], "name": "tiny-glm", "judge": {"questions": 1, "godot_tasks": 0}}
+        self.assertEqual(V.http_plan(body, store, data=E.data_dir)["method"], "local-lora")
+        with self.assertRaisesRegex(ValueError, '"judge" has no setting'):
+            V.http_plan({**body, "judge": {"answers": 3}}, store)
+
+        job = V.start_build(E, {**body, "cfg": {"steps": 5000}}, store)
+        self.assertTrue(job["stoppable"])
+        seen = None
+        for _ in range(1200):
+            seen = E.jobs[job["id"]].as_dict()
+            if "step" in str(seen["msg"]) or seen["done"]:
+                break
+            time.sleep(0.05)
+        self.assertFalse(seen["done"], seen)
+        self.assertGreater(seen["eta"], 0, "how long it still takes")
+        E.stop_job(job["id"])
+        done = jobs.wait(E, job["id"], timeout=600)
+        self.assertTrue(done.stopped, done.as_dict())
+        self.assertFalse(st.live(E.model), "the model is as it was")
+        self.assertFalse(V.get_variant(store, "tiny-glm")["outputs"] if any(
+            v["slug"] == "tiny-glm" for v in jobs.variants_listing(store)) else [])
+
+        with self.short():
+            job = V.start_build(E, {**body, "cfg": {"steps": 1, "lr": 1e-6}}, store)
+            done = jobs.wait(E, job["id"], timeout=600)
+            self.assertIsNone(done.error, done.error)
+            self.assertEqual((done.result["trained"], done.result["promoted"]), (True, False))
+            job = V.start_build(E, {**body, "cfg": {"steps": 1, "lr": 1e-6}, "force": True}, store)
+            done = jobs.wait(E, job["id"], timeout=600)
+            self.assertIsNone(done.error, done.error)
+        out = done.result["output"]
+        self.assertEqual((done.result["reused"], out["forced"]), (True, True))
+        self.assertTrue(Path(out["adapter"]).is_file())
+        self.assertIn("# Promoted with force", Path(out["llama_server"]).read_text())
+
     def test_cli_and_http(self):
         root = self.tmp / "packs-cli"
         store = PackStore([root])
@@ -1912,12 +2154,21 @@ class VariantTest(unittest.TestCase):
             return code, buf.getvalue(), err.getvalue()
         code, out, _ = run("--json", "inspect", self.glm)
         self.assertEqual(code, 0)
-        self.assertFalse(json.loads(out)["supported"]["compile"])
+        self.assertEqual(json.loads(out)["supported"]["how"], "local-lora")
         code, out, _ = run("inspect", self.qwen4)
         self.assertIn("external-lora: yes, trained on your DGX Spark with Unsloth on the GGUF you serve", out)
+        code, out, err = run("--packs", str(root), "--json", "plan", self.qwen4, "taste", "--questions", "12",
+                             "--godot-tasks", "0")
+        self.assertEqual(code, 0, err)
+        p = json.loads(out)
+        self.assertEqual((p["method"], p["judge"]), ("local-lora", {"questions": 12, "godot_tasks": 0}))
+        build = next(s for s in p["steps"] if s["id"] == "build")["command"]
+        with mock.patch.object(V, "build", side_effect=V.VariantError("not now")) as b:      # as printed, up to the build
+            self.assertEqual(run(*shlex.split(build)[3:])[0], 1, build)
+        self.assertEqual((b.call_args.args[1]["method"], b.call_args.args[1]["judge"]), ("local-lora", p["judge"]))
         spark = "http://spark.local:8080/v1"
         code, out, _ = run("--packs", str(root), "--json", "plan", self.qwen4, "taste", "--name", "qwen4-cli",
-                           "--target-url", spark, "--target-model", "qwen4-35b-a3b")
+                           "--method", "retrieval", "--target-url", spark, "--target-model", "qwen4-35b-a3b")
         self.assertEqual(code, 0)
         p = json.loads(out)
         self.assertEqual(p["method"], "retrieval")
@@ -1961,7 +2212,7 @@ class VariantTest(unittest.TestCase):
         # Over HTTP (the helpers server.py mounts): a plan, and a build run as a job.
         E = Engine(str(self.tmp / "data-http"))
         self.assertEqual(V.http_plan({"model": self.qwen4, "packs": "taste", "name": "qwen4-http"}, store)["method"],
-                         "retrieval")
+                         "local-lora")
         with self.assertRaises(ValueError):
             V.http_plan({"packs": ["taste"]}, store)
         # Fields of the wrong type: a ValueError that says which field and what it should be (the server's 400 text).
@@ -1978,7 +2229,7 @@ class VariantTest(unittest.TestCase):
         ok = V.http_plan({"model": self.qwen4, "packs": ["taste"], "cfg": {"steps": 150.0, "lr": 3e-4}}, store,
                          data=self.data)
         self.assertEqual(ok["cfg"], {"steps": 150, "lr": 3e-4})
-        job = V.start_build(E, {"model": self.qwen4, "packs": ["taste"], "name": "qwen4-http"}, store)
+        job = V.start_build(E, {"model": self.qwen4, "packs": ["taste"], "name": "qwen4-http", "method": "retrieval"}, store)
         done = jobs.wait(E, job["id"], timeout=60)
         self.assertIsNone(done.error, done.error)
         self.assertEqual(done.result["method"], "retrieval")
@@ -1998,8 +2249,8 @@ class VariantTest(unittest.TestCase):
         self.taste(store)
         E = Engine(str(self.tmp / "data-race"))
         n = 8
-        ids = [V.start_build(E, {"model": self.qwen4, "packs": ["taste"], "name": "qwen4-race"}, store)["id"]
-               for _ in range(n)]
+        ids = [V.start_build(E, {"model": self.qwen4, "packs": ["taste"], "name": "qwen4-race", "method": "retrieval"},
+                             store)["id"] for _ in range(n)]
         for i in ids:
             done = jobs.wait(E, i, timeout=120)
             self.assertIsNone(done.error, done.error)

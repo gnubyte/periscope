@@ -22,7 +22,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .common import DENSE_GROUPS, BigModel, rms
+from . import metal
+from .common import DENSE_GROUPS, BigModel, Memory, rms, swiglu
 from .store import Matrix
 
 SPAN = 1024            # tokens of a long prompt that go through a mixer at once: about 1 GB of temporaries
@@ -53,43 +54,19 @@ class HeadMatrix(Matrix):
         return x.float() @ self.full().transpose(1, 2)
 
 
-class State:
-    """What the model remembers between calls. Every tensor in here is replaced, never written into, so a clone only
-    needs its own dictionaries (a real state is ~150 MB before the first word)."""
+class State(Memory):
+    """What the model remembers between calls (a real state is ~150 MB before the first word)."""
+    LAYERS = ("kv", "conv", "ssm", "pool", "tail")
 
-    def __init__(self, pos=0, kv=None, conv=None, ssm=None, pool=None, tail=None):
-        self.pos = pos
-        self.kv = kv or {}       # MLA layer -> compressed past [S, rank]
-        self.conv = conv or {}   # KDA layer -> last (kernel - 1) q|k|v inputs of the causal convolutions
-        self.ssm = ssm or {}     # KDA layer -> memory [H, dk, dk]
-        self.pool = pool or {}   # layer with an indexer -> keys of the finished pools [N, di]
-        self.tail = tail or {}   # layer with an indexer -> (keys, gates) of the tokens in the unfinished pool
-        self.sel = None          # this call's selection, handed from a full indexer layer to the shared ones
-
-    def clone(self):
-        return State(self.pos, dict(self.kv), dict(self.conv), dict(self.ssm), dict(self.pool), dict(self.tail))
-
-    def only(self, l):
-        """What one layer needs of it: its own entries and the current selection."""
-        st = State(self.pos, *({l: d[l]} if l in d else {} for d in self._layers()))
-        st.sel = self.sel
-        return st
-
-    def take(self, st):
-        """Bring back what a layer made of its `only`."""
-        for mine, new in zip(self._layers(), st._layers()):
-            mine.update(new)
-        self.sel = st.sel
-
-    def _layers(self):
-        return self.kv, self.conv, self.ssm, self.pool, self.tail
-
-
-def swiglu(limit: float):
-    """SiLU(gate) * up; with a limit, the gate is capped and `up` clamped before the activation."""
-    if limit <= 1e-6:
-        return lambda g, u: F.silu(g) * u
-    return lambda g, u: F.silu(g.clamp(max=limit)) * u.clamp(-limit, limit)
+    def __init__(self):
+        self.pos = 0
+        self.kv: dict = {}       # MLA layer -> compressed past [S, rank]
+        self.conv: dict = {}     # KDA layer -> last (kernel - 1) q|k|v inputs of the causal convolutions
+        self.ssm: dict = {}      # KDA layer -> memory [H, dk, dk]
+        self.pool: dict = {}     # layer with an indexer -> keys of the finished pools [N, di]
+        self.tail: dict = {}     # layer with an indexer -> (keys, gates) of the tokens in the unfinished pool
+        self.sel: dict | None = None     # this call's selections, by the start of each run of tokens, handed from a full
+                                         # indexer layer to the shared ones
 
 
 def _per_layer(v, n, default):
@@ -203,8 +180,10 @@ class Glm5Next(BigModel):
         self.hc = int(need("hyper_connection.count"))
         self.hc_iters = int(need("hyper_connection.sinkhorn_iterations"))
         self.hc_eps = float(need("hyper_connection.epsilon"))
-        # The Sinkhorn steps are ~120 tiny operations on [T, 4, 4], twice per layer: too small for a GPU.
+        # The Sinkhorn steps are ~120 tiny operations on [T, 4, 4], twice per layer: too small for a GPU. A Mac's does them
+        # in one kernel; where that isn't to be had, and with gradients, they are done on the CPU.
         self.hc_device = torch.device("cpu") if self.device.type == "mps" else self.device
+        self.hc_kernel = self._balance_works() if self.device.type == "mps" and self.store.metal and self.hc <= 8 else None
         # FFN
         self.dense_lead = int(hp("leading_dense_block_count", 0) or 0)
         self.n_exp, self.top_k = int(need("expert_count")), int(need("expert_used_count"))
@@ -249,8 +228,6 @@ class Glm5Next(BigModel):
             else:
                 W[name] = S.vector(name)
         self.out_w = W.get("output.weight", W["token_embd.weight"])
-        self._ahead = [[n for n, w in W.items() if n.startswith(f"blk.{l}.") and isinstance(w, Matrix)]
-                       for l in range(self.L)]
         self.log(f"opened {len(W)} tensors in {time.time() - t0:.1f}s on {self.device}")
 
     # ------------------------------------------------------------------ description
@@ -283,11 +260,11 @@ class Glm5Next(BigModel):
     def new_state(self):
         return State()
 
-    # ------------------------------------------------------------------ streams
-    def start(self, ids, st):
-        st.sel = None
-        return self.embed(ids)[:, None].expand(-1, self.hc, -1)
+    @property
+    def span(self):
+        return SPAN
 
+    # ------------------------------------------------------------------ streams
     def readout(self, x):
         return rms(self.mean(x), self.W["output_norm.weight"], self.eps)
 
@@ -295,26 +272,39 @@ class Glm5Next(BigModel):
         """mHC weights of one block from the streams x [T, hc, D]: `pre` [T, hc] weighs the streams into the block's
         input, `post` [T, hc] says how much of its output each stream gets, `comb` [T, from, to] mixes the streams."""
         T, n = x.shape[0], self.hc
-        if T > SPAN:
-            return tuple(torch.cat(p) for p in zip(*(self.hc_weights(l, block, part) for part in x.split(SPAN))))
         f = x.reshape(T, -1)
         f = f * torch.rsqrt(f.pow(2).mean(-1, keepdim=True) + self.eps)
         m = f @ self.w(l, f"hc_{block}_fn.weight").T
         s, b = self.w(l, f"hc_{block}_scale.weight"), self.w(l, f"hc_{block}_base.weight")
         pre = torch.sigmoid(m[:, :n] * s[0] + b[:n]) + self.hc_eps
         post = 2 * torch.sigmoid(m[:, n:2 * n] * s[1] + b[n:2 * n])
-        c = (m[:, 2 * n:] * s[2] + b[2 * n:]).view(T, n, n).to(self.hc_device).softmax(-1) + self.hc_eps
+        c = (m[:, 2 * n:] * s[2] + b[2 * n:]).view(T, n, n)
+        if self.hc_kernel and not c.requires_grad:
+            return pre, post, self.hc_kernel(c, self.hc_iters, self.hc_eps)
+        return pre, post, self.balance(c.to(self.hc_device)).to(x.device)
+
+    def balance(self, c):
+        """The streams' mixing weights from their logits [T, n, n]: rows and columns made to sum to 1 in turn."""
+        c = c.softmax(-1) + self.hc_eps
         c = c / (c.sum(1, keepdim=True) + self.hc_eps)
         for _ in range(self.hc_iters - 1):
             c = c / (c.sum(2, keepdim=True) + self.hc_eps)
             c = c / (c.sum(1, keepdim=True) + self.hc_eps)
-        return pre, post, c.to(x.device)
+        return c
+
+    def _balance_works(self):
+        """The kernel for `balance`, if this Mac runs it and gets the CPU's numbers."""
+        try:
+            x = torch.linspace(-6, 6, 5 * self.hc * self.hc).sin().view(5, self.hc, self.hc) * 4
+            if bool(((metal.balance(x.to(self.device), self.hc_iters, self.hc_eps).cpu() - self.balance(x)).abs() < 1e-5).all()):
+                return metal.balance
+        except Exception as e:   # noqa: BLE001 - whatever is wrong with it, there is another way
+            self.log(f"[big] no Metal kernel for the streams' weights ({e.__class__.__name__}); the CPU does them (slower)")
+        return None
 
     # ------------------------------------------------------------------ mixers: h [T, D] -> o [T, heads, dim]
     def kda(self, l, h, st):
         T, H, d, c = h.shape[0], self.H, self.kd, self.kernel - 1
-        if T > SPAN:
-            return torch.cat([self.kda(l, part, st) for part in h.split(SPAN)])
         x = torch.cat([self.w(l, f"attn_{n}.weight").mm(h) for n in "qkv"], 1)    # [T, 3 * H * d]
         cw = torch.cat([self.w(l, f"ssm_conv1d_{n}.weight") for n in "qkv"])
         prev = st.conv.get(l)
@@ -348,16 +338,10 @@ class Glm5Next(BigModel):
         past = st.kv.get(l)
         st.kv[l] = c = c if past is None else torch.cat([past, c])                # [S, rank]
         if self.idx_full[l]:
-            st.sel = self.select(l, h, qr, st)
+            st.sel = {**(st.sel or {} if st.at else {}), st.at: self.select(l, h, qr, st)}
         if cache_only:
             return None, None
-        at, os, atts = c.shape[0] - T, [], []
-        for a in range(0, T, SPAN):
-            sel = None if st.sel is None else [t[a:a + SPAN] for t in st.sel]
-            o, att = self.attend(l, qr[a:a + SPAN], c, at + a, sel, want_att)
-            os.append(o)
-            atts.append(att)
-        return torch.cat(os), torch.cat(atts, 1) if want_att else None
+        return self.attend(l, qr, c, c.shape[0] - T, st.sel[st.at], want_att)
 
     def attend(self, l, qr, c, first, sel, want_att):
         """Attention for a run of tokens, the first of them at position `first`, over the compressed past c [S, rank]:
@@ -416,7 +400,7 @@ class Glm5Next(BigModel):
         N = pooled.shape[0]
         if N <= self.top_pools and self.sel_tail:
             return None
-        seen = torch.arange(st.pos + 1, st.pos + T + 1)                           # tokens up to and including each one
+        seen = torch.arange(st.pos + st.at + 1, st.pos + st.at + T + 1)           # tokens up to and including each one
         ready = (seen // P).to(h.device)[:, None]                                 # pools it has passed
         q = self.w(l, "indexer.attn_q_b.weight").mm(qr).view(T, self.ih, di)
         w = self.w(l, "indexer.proj.weight").mm(h) / math.sqrt(di * self.ih)
@@ -438,7 +422,7 @@ class Glm5Next(BigModel):
 
     # ------------------------------------------------------------------ FFN
     def dense_ffn(self, l, h, ivs):
-        act = swiglu(self.clamp_sh[l])(self.w(l, "ffn_gate.weight").mm(h), self.w(l, "ffn_up.weight").mm(h))
+        act = swiglu(self.w(l, "ffn_gate.weight").mm(h), self.w(l, "ffn_up.weight").mm(h), self.clamp_sh[l])
         G = act.shape[1] // DENSE_GROUPS
         for iv in ivs:
             if iv.kind != "ffn" or iv.idx >= DENSE_GROUPS:
@@ -452,55 +436,24 @@ class Glm5Next(BigModel):
                 act[:, sl] = 0
         return self.w(l, "ffn_down.weight").mm(act), self.dense_comp(act), act
 
-    def route(self, l, h, ivs=()):
-        """Router: dense per-expert weights [T, E] (0 where not picked), the picked experts [T, k] and their weights."""
+    def route(self, l, h, ivs=(), topi=None):
         p = self.gating(self.w(l, "ffn_gate_inp.weight").mm(h))
-        score = p + self.w(l, "exp_probs_b.bias") if self.has(l, "exp_probs_b.bias") else p
-        topi = self.route_ivs(score, ivs).topk(self.top_k, -1).indices
+        if topi is None:
+            with torch.no_grad():
+                score = p + self.w(l, "exp_probs_b.bias") if self.has(l, "exp_probs_b.bias") else p
+                topi = self.route_ivs(score, ivs).topk(self.top_k, -1).indices
         wts = p.gather(1, topi)
         if self.exp_norm:
             wts = wts / wts.sum(-1, keepdim=True).clamp_min(F16_TINY)
         wts = wts * self.exp_scale
         return torch.zeros_like(p).scatter(1, topi, wts), topi, wts
 
-    def expert(self, l, e, x):
-        """What expert e writes for inputs x [n, D], before the router's weight."""
-        g, u = self.w(l, "ffn_gate_exps.weight").mm(e, x), self.w(l, "ffn_up_exps.weight").mm(e, x)
-        return self.w(l, "ffn_down_exps.weight").mm(e, swiglu(self.clamp_exp[l])(g, u))
+    def limit(self, l):
+        return self.clamp_exp[l]
 
-    def run_experts(self, l, h, topi, wts, ivs=(), act=None):
-        """Sum over each token's picked experts, reading only those. Who goes to which expert is worked out on the CPU:
-        one transfer there and one back for the whole call (each makes the GPU finish first)."""
-        act = act or swiglu(self.clamp_exp[l])
-        scale = {iv.idx: iv.k for iv in ivs if iv.kind == "ffn" and iv.mode == "scale"}
-        names = [f"blk.{l}.ffn_{n}_exps.weight" for n in ("gate", "up", "down")]
-        G, U, D = (self.W[n] for n in names)
-        pick = topi.cpu()
-        if h.shape[0] == 1:
-            es = pick[0].tolist()
-            self.store.prefetch([(n, e) for e in es for n in names])
-            x = h.expand(len(es), 1, -1)
-            y = D.mm_many(es, act(G.mm_many(es, x), U.mm_many(es, x)))[:, 0]
-            k = wts[0] * torch.tensor([scale.get(e, 1.0) for e in es], device=h.device) if scale else wts[0]
-            return (k[:, None] * y).sum(0, keepdim=True)
-        es, count = pick.flatten().unique(return_counts=True)
-        order = pick.flatten().argsort(stable=True)                               # the picks, expert by expert
-        order = torch.stack([order // pick.shape[1], order]).to(h.device).split(count.tolist(), 1)
-        out, es, wts = torch.zeros_like(h), es.tolist(), wts.flatten()
-        for i, e in enumerate(es):
-            self.store.prefetch([(n, f) for f in es[i + 1:i + 3] for n in names])
-            rows, slot = order[i]
-            x = h[rows]
-            y = D.mm(e, act(G.mm(e, x), U.mm(e, x))) * (wts[slot] * scale.get(e, 1.0))[:, None]
-            out = out.index_add(0, rows, y) if y.requires_grad else out.index_add_(0, rows, y)
-        return out
-
-    def moe_ffn(self, l, h, ivs):
-        dense, topi, wts = self.route(l, h, ivs)
-        out = self.run_experts(l, h, topi, wts, ivs)
+    def shared(self, l, h):
         g, u = self.w(l, "ffn_gate_shexp.weight").mm(h), self.w(l, "ffn_up_shexp.weight").mm(h)
-        out = out + self.w(l, "ffn_down_shexp.weight").mm(swiglu(self.clamp_sh[l])(g, u))
-        return out, F.pad(dense, (0, self.n_ffn_groups - self.n_exp)), dense
+        return self.w(l, "ffn_down_shexp.weight").mm(swiglu(g, u, self.clamp_sh[l]))
 
     @torch.no_grad()
     def ffn_effect(self, l, g, mean_in=None, ffn_mean=None, idx=None):
@@ -512,59 +465,31 @@ class Glm5Next(BigModel):
         return self.w(l, "ffn_down.weight").mm(x)[0]
 
     # ------------------------------------------------------------------ one layer
-    def step(self, l, x, st, ivs, hooks, bypass=False):
-        """`mo` and `fo` are what the block adds to the mean of the streams: its output times the average `post`.
-
-        With gradients, autograd would keep 2 MB per token of a KDA layer until the way back: 30 GB for 384 tokens. It
-        gets the layer's input instead, and the layer is computed again on the way back. What is read from the file for
-        that is what the gradients need next, so it is read once for both if the layer's experts fit in the budget."""
-        if torch.is_grad_enabled():
-            was, again, seen = st.only(l), False, []
-            look = {k: lambda l, a, k=k: again or seen.append((k, a)) for k in hooks}
-
-            def run(x):
-                nonlocal again
-                now = was.only(l)
-                out = self.layer(l, x, now, ivs, look, bypass)
-                if not again:                                                     # (the second time may stop half-way)
-                    st.take(now)
-                    again = True
-                return out
-            out = checkpoint(run, x, use_reentrant=False, preserve_rng_state=False)
-            for k, a in seen:                     # only now: both runs must do the same, and a hook may compute things
-                hooks[k](l, a)
-            seen.clear()
-        else:
-            out = self.layer(l, x, st, ivs, hooks, bypass)
-        if l == self.last_mla:
-            st.sel = None                                                         # up to 18 KB per token, and stale now
-        return out
-
-    def layer(self, l, x, st, ivs, hooks, bypass):
+    # What a block "wrote" is what it adds to the mean of the streams: its output times the average `post`.
+    def mix(self, l, x, st, ivs, hooks, off=False):
         T = x.shape[0]
-        self.store.prefetch(self._ahead[l] + (self._ahead[l + 1] if l + 1 < self.L else []))
         pre, post, comb = self.hc_weights(l, "attn", x)
         h = rms((pre[..., None] * x).sum(1), self.w(l, "attn_norm.weight"), self.eps)
         if self.mla[l]:
-            o, att = self.attention(l, h, st, "attn" in hooks, bypass)
+            o, att = self.attention(l, h, st, "attn" in hooks, off)
             if "attn" in hooks:
                 hooks["attn"](l, att)
+            if l == self.last_mla:                       # up to 18 KB per token, and stale after this layer
+                st.sel = {a: sel for a, sel in st.sel.items() if a != st.at} or None
         else:
             o = self.kda(l, h, st)
-        if bypass:
-            return x, None, None, None, None
+        if off:
+            return x, None, None
         o = self.apply_mixer_ivs(l, o, ivs)
         if "mixer" in hooks:
             hooks["mixer"](l, o.reshape(T, -1))
-        mo = self.w(l, "attn_output.weight").mm(o.reshape(T, -1))
-        x = post[..., None] * mo[:, None] + comb.transpose(1, 2) @ x
-        mo = mo * post.mean(1, keepdim=True)
+        out = self.w(l, "attn_output.weight").mm(o.reshape(T, -1))
+        return post[..., None] * out[:, None] + comb.transpose(1, 2) @ x, out * post.mean(1, keepdim=True), self.mixer_comp(l, o)
+
+    def enter(self, l, x):
         pre, post, comb = self.hc_weights(l, "ffn", x)
-        h = rms((pre[..., None] * x).sum(1), self.w(l, "ffn_norm.weight"), self.eps)
-        if "ffn_in" in hooks:
-            hooks["ffn_in"](l, h)
-        fo, fcomp, act = (self.dense_ffn if self.is_dense(l) else self.moe_ffn)(l, h, ivs)
-        if "ffn" in hooks:
-            hooks["ffn"](l, act)
-        x = post[..., None] * fo[:, None] + comb.transpose(1, 2) @ x
-        return x, mo, self.mixer_comp(l, o), fo * post.mean(1, keepdim=True), fcomp
+        return rms((pre[..., None] * x).sum(1), self.w(l, "ffn_norm.weight"), self.eps), (post, comb)
+
+    def leave(self, x, back, out):
+        post, comb = back
+        return post[..., None] * out[:, None] + comb.transpose(1, 2) @ x, out * post.mean(1, keepdim=True)

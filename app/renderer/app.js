@@ -47,6 +47,7 @@ const S = {
   steer: null, steerCfg: { cat: 'code', layer: 14, k: 4 },
   tensor: null, tview: null, wmode: 'edited', wsel: null, wgroup: null, models: null, jobs: {},
   strands: null, strandSel: null, strandPick: { captures: new Set(), sources: new Set() }, strandTry: null, strandK: 1,
+  live: null, opening: null, est: {}, wexp: 0,   // an answer arriving, the model being opened, engine estimates by question, the expert shown in Weights
 };
 const PL = window.PLAIN;
 S.plain = localStorage.getItem('periscope.plain') !== '0';
@@ -63,13 +64,22 @@ const P = () => S.struct ? S.struct.project : { symbols: {}, frozen: {}, breakpo
 const LAB = () => (S.struct && S.struct.labels) ? S.struct.labels.components : null;
 const HP = () => S.struct.hp;
 const LT = (l) => S.struct.layers[l].type;
-const isAttn = (l) => LT(l) !== 'deltanet';
+const isAttn = (l) => LT(l) !== 'deltanet' && LT(l) !== 'kda';   // looks back at the text itself, instead of a running memory
 const MOE = () => !!(S.struct && S.struct.moe);
-const TY = { attn: ['A', 'Full attention', 'full look-back layer'], deltanet: ['Δ', 'Gated DeltaNet', 'memory-style layer'], local: ['S', 'Sliding-window attention', 'short look-back layer'], global: ['G', 'Global attention', 'full look-back layer'], moe: ['A', 'Attention + mixture of experts', 'look-back + experts layer'] };
+// Models that run piece by piece from their file (Qwen4, GLM-5.3): slow enough that everything says how long it takes.
+const BIG = () => !!(S.struct && S.struct.big);
+// What a layer's lower half is made of: {n, kind: 'expert' | 'cluster'}. Only big models say it per layer (GLM's first
+// layers have knowledge groups where the others have experts); in the rest every layer is the same.
+const LF = (l) => S.struct.layers[l].ffn || { n: NFFN(), kind: MOE() ? 'expert' : 'cluster' };
+const expL = (l) => LF(l).kind === 'expert';
+const denseLs = () => (MOE() ? S.struct.layers.filter((x, l) => !expL(l)).map((x) => x.l) : []);
+const engramL = () => S.struct.layers.findIndex((x) => x.engram);
+const TY = { attn: ['A', 'Full attention', 'full look-back layer'], deltanet: ['Δ', 'Gated DeltaNet', 'memory-style layer'], local: ['S', 'Sliding-window attention', 'short look-back layer'], global: ['G', 'Global attention', 'full look-back layer'], moe: ['A', 'Attention + mixture of experts', 'look-back + experts layer'], mla: ['M', 'Multi-head latent attention (MLA)', 'full look-back layer'], kda: ['K', 'Kimi Delta Attention (KDA)', 'memory-style layer'] };
+const TY_TERM = { local: 'sliding', deltanet: 'deltanet', kda: 'kda', mla: 'mla' };
 const tyL = (l) => (TY[LT(l)] || TY.attn)[0];
 const tyN = (l) => (TY[LT(l)] || TY.attn)[1];
-const ffnDown = (l) => `blk.${l}.${MOE() ? 'ffn_down_exps' : 'ffn_down'}.weight`;
-function typeLegend() { const seen = [...new Set(S.struct.layers.map((x) => x.type))]; return seen.map((t) => `${TY[t][0]} = ${S.plain ? term(t === 'local' ? 'sliding' : t === 'deltanet' ? 'deltanet' : 'attn', TY[t][2]) : TY[t][1]}`).join(', '); }
+const ffnDown = (l) => `blk.${l}.${MOE() && expL(l) ? 'ffn_down_exps' : 'ffn_down'}.weight`;
+function typeLegend() { const seen = [...new Set(S.struct.layers.map((x) => x.type))]; return seen.map((t) => { const y = TY[t] || TY.attn; return `${y[0]} = ${S.plain ? term(TY_TERM[t] || 'attn', y[2]) : y[1]}`; }).join(', '); }
 const NMIX = () => S.struct.n_mix, NFFN = () => S.struct.n_ffn_groups;
 const compId = (l, kind, i) => `L${l}.${kind === 'mixer' ? 'H' : 'G'}${i}`;
 function parseComp(id) { const m = /^L(\d+)\.([HG])(\d+)$/.exec(id); return m ? { l: +m[1], kind: m[2] === 'H' ? 'mixer' : 'ffn', idx: +m[3] } : null; }
@@ -103,8 +113,10 @@ async function pollStatus() {
   if (st === 'ready' && (!S.struct || S.struct.name !== S.status.model)) {
     S.struct = await api('/structure'); PL.setModel(S.struct);
     S.layer = Math.min(S.layer, S.struct.hp.layers - 1);
-    S.sel = null; S.trace = null; S.traces = []; S.tensor = ffnDown(Math.floor(S.struct.hp.layers / 2)); S.wgroup = null; S.wsel = null;
-    S.home = null;
+    S.sel = null; S.trace = null; S.traces = []; S.tensor = ffnDown(Math.floor(S.struct.hp.layers / 2)); S.wgroup = null; S.wsel = null; S.wexp = 0;
+    S.home = null; S.live = null; S.maxNew = null; S.exportRes = null; S.exportForm = null; S.exporting = false; S.opening = null; S.est = {};
+    if (BIG() || S._wasBig) { S.strands = null; S.steerCfg.layer = BIG() ? Math.round(0.45 * S.struct.hp.layers) : Math.min(14, S.struct.hp.layers - 1); }
+    S._wasBig = BIG();
     $('#overlay').innerHTML = ''; S._pickerHtml = null;
     renderAll();
   } else if (st !== 'ready') {
@@ -112,8 +124,9 @@ async function pollStatus() {
     if (!(S.view === 'workshop' && !$('#overlay .picker'))) renderPicker();
   }
   renderStatus();
-  setTimeout(pollStatus, st === 'loading' ? 700 : 3000);
+  clearTimeout(S._poll); S._poll = setTimeout(pollStatus, st === 'loading' ? 700 : 3000);
 }
+const pollSoon = () => { clearTimeout(S._poll); S._poll = setTimeout(pollStatus, 50); };   // after "Open": show at once that it is opening
 async function renderPicker() {
   const st = S.status;
   if (!S.models || S.models._t < Date.now() - 8000) {
@@ -127,10 +140,15 @@ async function renderPicker() {
   const groups = [...new Set(ms.map(groupOf))].sort((a, b) => ((order.indexOf(a) + 1) || 99) - ((order.indexOf(b) + 1) || 99));
   const tail = (p) => { const parts = String(p || '').split(/[\\/]/); return (parts.length > 3 ? '…/' : '') + parts.slice(-3).join('/'); };
   const gb = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.round(b / 1e6) + ' MB');
+  const nm = (k) => `${k} ${k === 1 ? 'file' : 'files'}`;
+  // A model that runs piece by piece from its files: what it takes on the drive, and the engine's sentence on how it will run here.
+  const size = (m) => { const all = m.size_bytes_total || m.size; return !all ? '' : m.big || m.split ? `${gb(all)} on disk${m.split ? ` in ${nm(m.split)}` : ''}` : gb(all) + ' file'; };
+  const missing = (m) => { const x = m.missing_parts || []; return x.length ? `<span class="why miss"><b>${x.length === 1 ? 'One of its files is' : `${x.length} of its files are`} missing</b> (${x.slice(0, 3).map((n) => `<span class="mono">${esc(tail(n))}</span>`).join(', ')}${x.length > 3 ? ` and ${x.length - 3} more` : ''}). Download ${x.length === 1 ? 'it' : 'them'} from the same place into the same folder, then open the model.</span>` : ''; };
   const row = (m) => `<div class="mrow ${m.supported ? '' : 'off'}"><div><b>${esc(m.name)}</b>${m.family ? ` <span class="fam fam-${m.family.kind}">${esc(m.family.name)} · ${m.family.kind === 'moe' ? 'mixture of experts' : m.family.kind}</span>` : ''}
-      <span>${[m.parameter_size, m.layers ? `${m.layers} layers` : '', m.experts ? `${m.experts} experts per layer` : '', m.quantization, m.format === 'safetensors' ? 'safetensors' : '', m.size ? gb(m.size) + ' file' : ''].filter(Boolean).map(esc).join(' · ')}</span>
+      <span>${[m.parameter_size, m.layers ? `${m.layers} layers` : '', m.experts ? `${m.experts} experts per layer` : '', m.quantization, m.format === 'safetensors' ? 'safetensors' : '', size(m)].filter(Boolean).map(esc).join(' · ')}</span>
       ${m.family && m.supported ? `<span class="fam-plain">${esc(m.family.plain)}</span>` : ''}
-      ${m.why ? `<span class="why">${esc(m.why)}</span>` : ''}
+      ${m.supported && m.plan_text ? `<span class="runs"><b>How it runs here:</b> ${esc(m.plan_text)}</span>` : ''}
+      ${missing(m) || (m.why ? `<span class="why">${esc(m.why)}</span>` : '')}
       ${m.source === 'disk' ? '<span class="dim">Found in Ollama’s model folder (Ollama isn’t listing it right now). You can still open it; saving edited copies back into Ollama needs Ollama to see it.</span>' : ''}
       ${m.source === 'file' ? `<span class="dim mono path" title="${esc(m.path)}">${esc(tail(m.path))}${native ? ` · <a href="#" data-reveal="${esc(m.path)}">show in folder</a>` : ''}</span>` : ''}</div>
       <button class="btn ${m.supported ? 'primary' : ''}" data-load="${esc(m.name)}" ${m.source === 'file' ? `data-path="${esc(m.path)}"` : ''} ${m.supported && !busy ? '' : 'disabled style="opacity:.4"'}>${m.loaded ? 'Loaded' : 'Open'}</button></div>`;
@@ -142,25 +160,28 @@ async function renderPicker() {
     'Your folder': 'Folders you asked Periscope to look in.',
   };
   const known = F.known || [], custom = F.custom || [];
+  // While a model opens: its plan, from the list (or the engine, if it says it)
+  const now = busy && (ms.find((m) => S.opening && (S.opening.path ? m.path === S.opening.path : m.name === S.opening.name)) || null);
+  const nowPlan = busy ? (st.plan && st.plan.text) || st.plan_text || (now && now.plan_text) : null;
   const html = `<div class="overlay"><div class="picker">
-    <h1>Open a model</h1><p class="muted">Pick a model you’ve downloaded with Ollama, Hugging Face, Atomic Chat, LM Studio or Jan, or open any <b>.gguf</b> file on your computer. Periscope reads its weights from disk and runs it itself, with a window into every layer. Nothing is uploaded anywhere.</p>
+    <h1>Open a model</h1><p class="muted">Pick a model you’ve downloaded with Ollama, Hugging Face, Atomic Chat, LM Studio or Jan, or open any <b>.gguf</b> file on your computer. Periscope reads its weights from disk and runs it itself, with a window into every layer. Big mixture-of-experts models (Qwen4 35B-A3B, GLM-5.3-Flash) don’t have to fit in memory: the parts a word needs are read from the drive as it goes. Nothing is uploaded anywhere.</p>
     <div class="ws-door"><div class="grow"><b>Want your own version of a model?</b> The Workshop builds one from a model file and the knowledge you choose (the Godot docs, books you own, answers you liked). You don’t need to open a model first.</div><button class="btn" id="goWorkshop">Open the Workshop →</button></div>
     <div class="ptools">${native
       ? '<button class="btn primary" id="pickFile">Open a model file…</button><button class="btn" id="pickFolder">Add a folder of models…</button>'
       : '<input class="inp" id="pathIn" placeholder="Full path to a .gguf file, or a folder of models" spellcheck="false"><button class="btn primary" id="openPath">Open file</button><button class="btn" id="addPath">Add folder</button>'}</div>
-    ${busy ? `<div class="banner"><span class="spin"></span><div class="grow">${esc(st.msg)}</div><div class="prog"><i style="width:${(st.progress * 100).toFixed(0)}%"></i></div></div>` : ''}
+    ${busy ? `<div class="banner loading"><span class="spin"></span><div class="grow">${now ? `<b class="mono">${esc(now.name)}</b> · ` : ''}${esc(st.msg)}${nowPlan ? `<div class="runs">${esc(nowPlan)}</div>` : ''}</div><div class="prog"><i style="width:${(st.progress * 100).toFixed(0)}%"></i></div></div>` : ''}
     ${st.state === 'error' ? `<div class="banner err">${esc(st.msg)}</div>` : ''}
     ${groups.map((g) => `<div class="pgroup"><div class="pg-h"><b>${esc(g)}</b><span>${GROUP_NOTE[g] || ''}</span></div>${ms.filter((m) => groupOf(m) === g).map(row).join('')}</div>`).join('')}
     ${ms.length ? '' : `<div class="banner">No models found yet. Either open a .gguf file you downloaded (for example from Hugging Face), or install Ollama from ollama.com and download a small model in a terminal: <code>ollama pull gemma3:1b</code> (0.8 GB), <code>ollama pull granite3.1-moe:1b</code> (1.4 GB, mixture of experts) or <code>ollama pull qwen3.5:4b</code> (3.4 GB).</div>`}
     <div class="pfoot">
       <div><b>Where Periscope looks:</b> Ollama’s model folder${known.map((k) => `, <span title="${esc(k.path)}">${esc(k.label)}</span>`).join('')}${custom.map((c) => `, <span class="mono" title="${esc(c)}">${esc(tail(c))}</span> <a href="#" data-unfolder="${esc(c)}" title="Stop looking in this folder">✕</a>`).join('')}.</div>
-      <div><b>Downloading from Hugging Face?</b> Periscope opens <b>GGUF</b> files. Many models are also published as GGUF (by ggml-org, bartowski or unsloth): download a single <code>.gguf</code> file, such as a Q4_K_M or Q8_0 one, then open it here. Models that only come as <code>.safetensors</code> need converting first.</div>
+      <div><b>Downloading from Hugging Face?</b> Periscope opens <b>GGUF</b> files. Many models are also published as GGUF (by ggml-org, bartowski or unsloth): download a <code>.gguf</code> file, such as a Q4_K_M or Q8_0 one, then open it here. Big models often come in several files (<code>…-00001-of-00004.gguf</code>): download all of them into one folder and open the first. Models that only come as <code>.safetensors</code> need converting first.</div>
     </div>
   </div></div>`;
   if (S._pickerHtml !== html || !$('#overlay .picker')) { $('#overlay').innerHTML = html; S._pickerHtml = html; }
   const openPath = async (path) => {
     if (!path) return;
-    try { await api('/load', { name: '', path }); S.struct = null; S.models = null; } catch (er) { toast(er.message, true); }
+    try { await api('/load', { name: '', path }); S.struct = null; S.models = null; S.opening = { path }; pollSoon(); } catch (er) { toast(er.message, true); }
   };
   const addFolder = async (path) => {
     if (!path) return;
@@ -180,7 +201,7 @@ async function renderPicker() {
     const rv = e.target.closest('[data-reveal]'); if (rv) return window.periscope.revealPath(rv.dataset.reveal);
     const uf = e.target.closest('[data-unfolder]'); if (uf) { S.folders = await api('/models/folders', { remove: uf.dataset.unfolder }); S.models = null; return renderPicker(); }
     const b = e.target.closest('[data-load]'); if (!b) return;
-    try { await api('/load', b.dataset.path ? { name: b.dataset.load, path: b.dataset.path } : { name: b.dataset.load }); S.struct = null; } catch (er) { toast(er.message, true); }
+    try { await api('/load', b.dataset.path ? { name: b.dataset.load, path: b.dataset.path } : { name: b.dataset.load }); S.struct = null; S.opening = { name: b.dataset.load, path: b.dataset.path }; pollSoon(); } catch (er) { toast(er.message, true); }
   };
   const pi = $('#pathIn'); if (pi) pi.onkeydown = (e) => { if (e.key === 'Enter') openPath(pi.value.trim()); };
 }
@@ -195,40 +216,199 @@ async function jobGet(id) {
   if (!r.ok || !j || typeof j !== 'object' || !('done' in j)) throw new Error((j && (j.error || j.detail)) || `the engine answered ${r.status} ${r.statusText}`);
   return j;
 }
-// onFail (optional) is called when the job can't start, can't be followed, or ends with an error; each case is also
-// shown as a toast.
-async function runJob(startPromise, label, onDone, onFail) {
+// How long something takes, in words: 0.4 s, 12 s, 14 min, 2.3 h.
+const secs = (s) => (s == null || !isFinite(s) ? '' : s < 10 ? `${s < 1 ? s.toFixed(1) : +s.toFixed(1)} s` : s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${Math.round(s / 60)} min` : s < 129600 ? `${(s / 3600).toFixed(s < 35820 ? 1 : 0)} h` : `${(s / 86400).toFixed(1)} days`);
+const etaText = (j) => (j.eta > 0 && !j.done ? `about ${secs(Math.max(1, j.eta))} left` : '');
+// Jobs that take a while on a big model can be stopped (POST /jobs/{id}/stop). A stopped job ends "stopped": true (or
+// with an error saying so); a trace that is stopped keeps the words it has.
+S.stopping = new Set();
+async function stopJob(id) {
+  if (!id || S.stopping.has(id)) return;
+  S.stopping.add(id); paintJobs(); renderStatus();
+  try { await api(`/jobs/${encodeURIComponent(id)}/stop`, {}); }
+  catch (e) { S.stopping.delete(id); paintJobs(); renderStatus(); toast(`It couldn’t be stopped: ${e.message}`, true); }
+}
+// A stop button can be redrawn while the pointer is down on it, which loses its click: the press and the release count too.
+let stopDown = null;
+const stopAt = (e) => { const b = e.target.closest && e.target.closest('[data-jobstop]'); return b ? b.dataset.jobstop : null; };
+document.addEventListener('pointerdown', (e) => { stopDown = stopAt(e); });
+document.addEventListener('pointerup', (e) => { const id = stopAt(e); if (id && id === stopDown) stopJob(id); stopDown = null; });
+document.addEventListener('click', (e) => { const id = stopAt(e); if (id) { e.preventDefault(); stopJob(id); } });
+const stopBtn = (id) => (S.stopping.has(id) ? '<span class="dim">stopping…</span>' : `<button class="btn sm jstop" data-jobstop="${esc(id)}" title="Stop this. What it has finished so far is kept where that is possible.">Stop</button>`);
+// The engine says which jobs can be stopped. Those of small models are over before a button would help, except the Workshop's
+// trainings, which may be for a big model while none (or another) is open.
+const canStop = (j) => j.stoppable !== false && (BIG() || j.eta != null || (j.stoppable && /^(variant-|pack-compile)/.test(j.kind)));
+
+// onFail (optional) is called when the job can't start, can't be followed, is stopped (error.stopped), or ends with an
+// error; each case is also shown as a toast. opt: {onTick(job), every: ms between questions, quiet: no toast at the end}
+async function runJob(startPromise, label, onDone, onFail, opt = {}) {
   let j;
-  try { j = await startPromise; } catch (e) { toast(e.message, true); onFail && onFail(e); return; }
-  if (!j || j.id == null) { const e = new Error(`${label}: the engine didn’t start a job`); toast(e.message, true); onFail && onFail(e); return; }
+  const told = (e, x) => Object.assign(e, { told: true }, x);   // the toast has said it: a caller needn't again
+  try { j = await startPromise; } catch (e) { toast(e.message, true); onFail && onFail(told(e)); return; }
+  if (!j || j.id == null) { const e = new Error(`${label}: the engine didn’t start a job`); toast(e.message, true); onFail && onFail(told(e)); return; }
   S.jobs[j.id] = { ...j, label };
-  renderStatus();
+  renderStatus(); paintJobs();
   let misses = 0;
   const tick = async () => {
     try { j = await jobGet(j.id); misses = 0; }
     catch (e) {
       if (++misses < 3) { setTimeout(tick, 900 * misses); return; }   // a busy or restarting engine: ask again
-      delete S.jobs[j.id]; renderStatus();
+      delete S.jobs[j.id]; renderStatus(); paintJobs();
       const err = new Error(`lost track of the job (${e.message})`);
-      toast(`${label}: ${err.message}`, true); onFail && onFail(err); return;
+      toast(`${label}: ${err.message}`, true); onFail && onFail(told(err)); return;
     }
     S.jobs[j.id] = { ...j, label };
-    renderStatus();
-    if (S.view === 'atlas' || S.view === 'skills' || S.view === 'start' || S.view === 'workshop') { const b = $('#jobBanner'); if (b) b.innerHTML = jobHtml(); }
+    renderStatus(); paintJobs();
     if (S.view === 'workshop') wsTick();
     const hl = $('#hLabel'); if (hl && label === 'Labeling' && !j.done) { hl.disabled = true; hl.innerHTML = `<span class="spin"></span> Mapping ${Math.round(j.progress * 100)}%`; }
-    if (!j.done) return setTimeout(tick, 900);
+    if (opt.onTick) opt.onTick(j);
+    if (!j.done) return setTimeout(tick, opt.every || 900);
+    const asked = S.stopping.delete(j.id);
     delete S.jobs[j.id];
-    renderStatus();
-    if (j.error) { toast(`${label} failed: ${j.error}`, true); onFail && onFail(new Error(j.error)); return; }
-    toast(`${label}: ${j.msg}`);
+    renderStatus(); paintJobs();
+    if (/^variant-/.test(j.kind)) strandsChanged();
+    if (j.stopped || (asked && (j.error || j.result == null))) {
+      if (opt.quiet && j.result != null) { onDone && await onDone(j); return; }
+      toast(`${label}: stopped`); onFail && onFail(told(new Error('stopped'), { stopped: true })); return;
+    }
+    if (j.error) { toast(`${label} failed: ${j.error}`, true); onFail && onFail(told(new Error(j.error))); return; }
+    if (!opt.quiet) toast(`${label}: ${j.msg}`);
     onDone && await onDone(j);
   };
   tick();
 }
-function jobHtml() { const js = Object.values(S.jobs); return js.map((j) => `<span class="spin"></span> ${esc(j.label)} · ${esc(j.msg || 'starting')} <span class="prog" style="display:inline-block;vertical-align:middle"><i style="width:${(j.progress * 100).toFixed(0)}%"></i></span>`).join('<br>'); }
+// Some routes answer at once on a small model and with a job on a big one: either way, the result.
+const isJob = (r) => !!r && typeof r === 'object' && r.id != null && 'done' in r && 'kind' in r;
+function follow(r, label, opt) { return isJob(r) ? new Promise((ok, no) => runJob(Promise.resolve(r), label, (j) => ok(j.result), no, { quiet: true, ...opt })) : Promise.resolve(r); }
+function jobRow(j) {
+  return `<div class="jobrow" data-job="${esc(j.id)}"><span class="spin"></span> <span class="jl">${esc(j.label)} · <span class="jm">${esc(j.msg || 'starting')}</span></span> <span class="prog"><i style="width:${(j.progress * 100).toFixed(0)}%"></i></span> <span class="je dim">${etaText(j)}</span> <span class="js">${canStop(j) ? stopBtn(j.id) : ''}</span></div>`;
+}
+function jobHtml() { return Object.values(S.jobs).map(jobRow).join(''); }
+// The banner's rows are changed in place, so a Stop button keeps the focus and its place under the pointer.
+function paintJobs() {
+  const runs = (l) => Object.values(S.jobs).some((j) => j.label === l);
+  const lb = $('#labelBtn'); if (lb) lb.disabled = runs('Labeling');
+  // A big model takes minutes to hours for these: a second click would line up the same work again.
+  if (BIG()) {
+    if (lb) lb.classList.toggle('busy', lb.disabled);
+    for (const [id, l] of [['#runProfile', 'Skill profile'], ['#strandBuild', 'Building strand']]) {
+      const el = $(id); if (!el) continue;
+      if (runs(l)) { el.disabled = true; el.classList.add('busy'); } else if (el.classList.contains('busy')) { el.disabled = false; el.classList.remove('busy'); }
+    }
+  }
+  const b = $('#jobBanner'); if (!b) return;
+  b.querySelectorAll('[data-job]').forEach((r) => { if (!S.jobs[r.dataset.job]) r.remove(); });
+  for (const j of Object.values(S.jobs)) {
+    const r = [...b.querySelectorAll('[data-job]')].find((x) => x.dataset.job === String(j.id));
+    if (r) paintRow(r, j); else b.insertAdjacentHTML('beforeend', jobRow(j));
+  }
+}
+function paintRow(r, j) {
+  r.querySelector('.jm').textContent = j.msg || 'starting'; r.querySelector('.je').textContent = etaText(j);
+  r.querySelector('.prog i').style.width = `${(j.progress * 100).toFixed(0)}%`;
+  const s = r.querySelector('.js'), want = canStop(j) ? (S.stopping.has(j.id) ? 'off' : 'on') : 'none';
+  if (s.dataset.k !== want) { s.dataset.k = want; if (want !== 'on' || !s.querySelector('button')) s.innerHTML = want === 'none' ? '' : stopBtn(j.id); }
+}
+
+/* ------------------------------------------------------------------ how long things take on a big model */
+// The speed measured when the model opened; before that (or on an older engine), the slow end of the plan's estimate.
+function wordsPerSecond() {
+  const sp = S.struct.speed, pl = S.struct.plan;
+  return sp && sp.tokens_per_second ? { v: sp.tokens_per_second, measured: true } : pl && pl.tokens_per_second ? { v: pl.tokens_per_second[0], hi: pl.tokens_per_second[1], measured: false } : null;
+}
+// Answers are short unless you ask for more when every word takes a while: about a minute's worth, at least 16.
+function answerLen(dflt) {
+  const w = BIG() && wordsPerSecond(); if (!BIG()) return dflt;
+  return Math.min(dflt, w ? [16, 24, 32, 48, 64, 96, 128, 160].filter((n) => n <= Math.max(16, 75 * w.v)).pop() : 32);
+}
+// GET /estimate: {seconds: [low, high], text, measured}. null for small models, and when the engine can't say.
+async function estimate(op, q = {}) {
+  if (!BIG()) return null;
+  const key = `${op}|${Object.entries(q).join('&')}|${S.struct.name}`;
+  if (S.est[key] === undefined) {
+    try { const r = await api(`/estimate?op=${op}${Object.entries(q).map(([k, v]) => `&${k}=${encodeURIComponent(v)}`).join('')}`); S.est[key] = r && Array.isArray(r.seconds) ? r : null; } catch (_) { return null; }
+  }
+  return S.est[key];
+}
+const spanText = ([a, b]) => { const x = secs(a), y = secs(b); return b < 1 ? 'under a second' : x === y ? `about ${x}` : x.split(' ')[1] === y.split(' ')[1] ? `${x.split(' ')[0]} to ${y}` : `${x} to ${y}`; };
+const estLine = (r) => (r ? `${spanText(r.seconds)} <span class="dim">${r.measured ? '(from the speed measured on this computer)' : '(an estimate: nothing has been measured on this computer yet)'}</span>` : '<span class="dim">no estimate from the engine</span>');
+// Several things in a row: [[op, query, how often], ...]. null when the engine can't say one of them.
+async function estSum(op, q) {
+  const list = Array.isArray(op) ? op : [[op, q]], rs = await Promise.all(list.map(([o, x]) => estimate(o, x)));
+  return rs.every(Boolean) ? { seconds: [0, 1].map((i) => rs.reduce((a, r, k) => a + r.seconds[i] * (list[k][2] || 1), 0)), measured: rs.every((r) => r.measured) } : null;
+}
+// Fills an element with "Takes ..." once the engine has answered. `q` may be a function, read when it is asked.
+async function putEst(sel, op, q, lead = 'Takes ') {
+  const el = $(sel); if (!el) return;
+  if (!BIG()) { el.textContent = ''; return; }
+  const sum = await estSum(op, q); if (!el.isConnected) return;
+  el.innerHTML = `${lead}${estLine(sum)}`;
+}
+// Before something that takes more than 20 seconds on a big model: what it does, how long, and a way out.
+async function askTime(title, what, op, q, button = 'Start') {
+  if (!BIG()) return true;
+  const r = await estSum(op, q);
+  if (r && r.seconds[1] <= 20) return true;
+  const back = document.activeElement;
+  return new Promise((ok) => {
+    $('#askTime') && $('#askTime').remove();
+    document.body.insertAdjacentHTML('beforeend', `<div class="ws-modal-bg" id="askTime"><div class="ws-modal" role="dialog" aria-modal="true" aria-labelledby="askTimeT"><h3 id="askTimeT">${esc(title)}</h3><p>${what}</p>
+      <p class="est-big">${r ? `<b>${spanText(r.seconds)}</b><span class="dim">${r.measured ? 'from the speed measured on this computer when the model opened' : 'an estimate: nothing has been measured on this computer yet'}</span>` : '<b>Time unknown</b><span class="dim">the engine has no estimate for this one; on a model this size it can take from minutes to hours</span>'}</p>
+      <p class="muted">You’ll see the time left while it runs, and you can stop it at any moment. The model can’t answer anything else until it’s done.</p>
+      <div class="row" style="justify-content:flex-end;gap:8px"><button class="btn" data-ask="0">Not now</button><button class="btn primary" data-ask="1">${esc(button)}</button></div></div></div>`);
+    const m = $('#askTime'), end = (v) => { document.removeEventListener('keydown', key, true); m.remove(); if (back && back.isConnected) back.focus(); ok(v); };
+    const key = (e) => { if (e.key === 'Escape') { e.stopPropagation(); end(false); } else if (e.key === 'Tab') { const bs = [...m.querySelectorAll('button')], i = bs.indexOf(document.activeElement); e.preventDefault(); bs[(i + (e.shiftKey ? bs.length - 1 : 1)) % bs.length].focus(); } else if (/^[1-9]$/.test(e.key)) e.stopPropagation(); };
+    document.addEventListener('keydown', key, true);
+    m.onclick = (e) => { const b = e.target.closest('[data-ask]'); if (b) end(b.dataset.ask === '1'); else if (e.target === m) end(false); };
+    m.querySelector('[data-ask="1"]').focus();
+  });
+}
+
+/* ------------------------------------------------------------------ an answer that arrives word by word */
+// POST /trace on a big model asks for "stream": the engine answers with a job whose "partial" ({pieces, seconds} of the
+// answer so far) grows, and whose result is the trace. An engine that ignores it sends the whole trace, as for small ones.
+async function traceRun(body, label) {
+  if (!BIG()) return api('/trace', body);
+  const t0 = Date.now(), id = {};
+  S.live = { id, prompt: body.prompt, max: body.max_new, pieces: [], seconds: [], label, t0, job: null }; paintLive();
+  try {
+    const r = await api('/trace', { ...body, stream: true });
+    if (!isJob(r)) return r;
+    S.live.job = r.id; paintLive();
+    return await follow(r, label, { every: 350, onTick: (j) => {
+      const p = j.partial; if (!S.live || S.live.id !== id) return;
+      S.live.msg = j.msg; S.live.eta = j.eta;
+      if (p && Array.isArray(p.pieces)) {
+        const now = (Date.now() - t0) / 1000, seen = S.live.at || (S.live.at = []);
+        for (let i = seen.length; i < p.pieces.length; i++) seen.push(now);
+        S.live.pieces = p.pieces; S.live.seconds = p.pieces.map((_, i) => (p.seconds && p.seconds[i] != null ? p.seconds[i] : seen[i] - (i ? seen[i - 1] : 0)));
+      }
+      paintLive();
+    } });
+  } finally {
+    if (S.live && S.live.id === id) { S.live = null; paintLive(); }
+    const b = $('#runTrace'); if (b) { b.disabled = false; b.innerHTML = '▶ Run trace'; }
+  }
+}
+const wordTime = (a) => { const x = a.slice(1).filter((v) => v > 0).sort((p, q) => p - q); return x.length ? x[x.length >> 1] : a[0]; };
+function liveHtml() {
+  const v = S.live; if (!v) return '';
+  const n = v.pieces.length, each = n ? wordTime(v.seconds) : null;
+  return `<div class="live"><div class="live-h"><span class="spin"></span><div class="grow">${n ? `Word ${n} of at most ${v.max}` : esc(v.msg && v.msg !== 'starting' ? v.msg : 'Reading your prompt')}${each != null ? ` · <b>${secs(each)} a word</b>` : ''}${v.eta > 0 ? ` · up to ${secs(v.eta)} left` : ''}</div><span class="ls">${v.job ? stopBtn(v.job) : ''}</span></div>
+    <div class="live-t">${v.pieces.map((p, i) => `<span class="lw" title="${secs(v.seconds[i])}">${esc(nl(p).trim() || '·')}<i>${secs(v.seconds[i])}</i></span>`).join('')}<span class="lw next"></span></div>
+    ${n ? '' : `<div class="dim live-n">${PT('The first word takes longest: the model has to read your whole prompt before it can write.', 'Prefill: the whole prompt goes through every layer first.')}</div>`}</div>`;
+}
+function paintLive() {
+  const el = $('#live'); if (!el) return;
+  const html = liveHtml(), t = el.querySelector('.live-t'), at = t && t.scrollTop + t.clientHeight >= t.scrollHeight - 8;
+  if (el._h === html) return; el._h = html; el.innerHTML = html;
+  const t2 = el.querySelector('.live-t'); if (t2 && at !== false) t2.scrollTop = t2.scrollHeight;
+}
+// "0.3 tok/s" says little when a word takes seconds
+const paceText = (tr) => (tr.tps < 2 && tr.T > tr.n_prompt ? `${secs(tr.tps > 0 ? 1 / tr.tps : tr.seconds / (tr.T - tr.n_prompt))} a word` : `${tr.tps} tok/s`);
 async function refreshStruct() { S.struct = await api('/structure'); PL.setModel(S.struct); renderAll(); }
-function startLabeling() {
+async function startLabeling() {
+  if (!await askTime('Map what each part does', `Periscope runs about 100 short sample texts through the model and notes which of its ${fmt(S.struct.layers.reduce((a, x, l) => a + NMIX() + LF(l).n, 0))} parts respond to what. You only do this once per model: the names are kept.`, 'label', {}, 'Start mapping')) return;
   runJob(api('/labels/run', {}), 'Labeling', async () => {
     S.trace = null; S.traces = [];
     const again = S.home && S.home.tr ? S.home.prompt : null;  // recordings made before mapping are cleared by the engine
@@ -259,7 +439,7 @@ $('#rail').onclick = (e) => { const b = e.target.closest('button'); if (b) go(b.
 document.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'k') { e.preventDefault(); $('#search').focus(); return; }
   if (e.target.isContentEditable || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
-  if (document.getElementById('wsModal')) return;   // the credentials dialog is open: keys don't switch screens behind it
+  if (document.getElementById('wsModal') || document.getElementById('askTime')) return;   // the credentials dialog is open: keys don't switch screens behind it
   const i = +e.key; if (i >= 1 && i <= VIEWS.length) go(VIEWS[i - 1][0]);
 });
 $('#modelPill').onclick = () => { S.models = null; renderPicker(); $('#overlay').insertAdjacentHTML('beforeend', ''); const o = $('#overlay .overlay'); if (o) o.addEventListener('click', (e) => { if (e.target === o && S.struct) $('#overlay').innerHTML = ''; }); };
@@ -309,7 +489,7 @@ function renderStatus() {
     ${S.struct ? `<span class="acc">❄ ${Object.keys(P().frozen).length} frozen</span><span class="${P().edits.length ? 'wrn' : ''}">✎ ${P().edits.length} weight edit${P().edits.length === 1 ? '' : 's'}</span>` : ''}
     ${S.steer ? '<span class="acc">⇢ steering on</span>' : ''}
     ${S.strands && S.strands.status && S.strands.status.live ? '<span class="acc">≋ strand live</span>' : ''}
-    ${js.map((j) => `<span><span class="spin"></span> ${esc(j.label)} ${(j.progress * 100).toFixed(0)}%</span>`).join('')}
+    ${js.map((j) => `<span><span class="spin"></span> ${esc(j.label)} ${(j.progress * 100).toFixed(0)}%${etaText(j) ? ` · ${etaText(j)}` : ''}${canStop(j) ? ` ${stopBtn(j.id)}` : ''}</span>`).join('')}
     ${S.busy ? `<span><span class="spin"></span> ${esc(S.busy)}</span>` : ''}
     <span class="spacer"></span>
     ${S.struct ? `<span>${L ? `Labels: ${S.struct.labels.n_labeled}/${S.struct.labels.n_total} components` : 'Not labeled yet'}</span>` : ''}`;
@@ -334,10 +514,11 @@ function go(v) {
     vh.insertAdjacentHTML('afterend', guideHtml(v));
     // In plain mode the guide card replaces the technical intro paragraph.
     const vp = vh.querySelector('p');
-    if (S.plain && vp && v !== 'atlas' && PL.GUIDES[v]) vp.textContent = PL.GUIDES[v].title + '.';
+    if (S.plain && vp && v !== 'atlas' && PL.GUIDES[v]) vp.textContent = PL.GUIDES[v].title.replace(/([^?!.])$/, '$1.');
   }
   $('#main').scrollTop = 0;
   fn.mount && fn.mount();
+  if (BIG()) paintJobs();
   renderInspector();
 }
 function renderAll() { renderSidebar(); renderStatus(); go(S.view); }
@@ -388,14 +569,16 @@ function traceAct(id, t) {
   return tr._ffn[(c.l * tr.T + t) * NFFN() + c.idx];
 }
 async function runTrace(prompt, opts = {}) {
-  S.busy = 'Generating with hooks…'; renderStatus();
+  if (S.live) { toast('One answer at a time: stop this one first, or wait for it.', true); return; }
+  if (S.view === 'trace') typedRead();
+  S.busy = BIG() ? null : 'Generating with hooks…'; renderStatus();   // (a big model's words show their own progress)
   const btn = $('#runTrace'); if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Running'; }
   try {
-    const tr = await api('/trace', { prompt, max_new: opts.max_new || 160, think: !!opts.think, frozen: S.applyFreeze ? P().frozen : {}, steer: S.steer ? [S.steer] : [] });
+    const tr = await traceRun({ prompt, max_new: opts.max_new || answerLen(160), think: !!opts.think, frozen: S.applyFreeze ? P().frozen : {}, steer: S.steer ? [S.steer] : [] }, 'Trace');
     S.traces.unshift(tr); if (S.traces.length > 12) S.traces.pop();
     S.tok = tr.n_prompt; setTrace(tr);
     S.bpHits = [];
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { if (!e.told) toast(e.message, true); }
   S.busy = null; renderStatus(); renderSidebar();
 }
 
@@ -404,19 +587,48 @@ const SUGGEST = [['A fact', 'What is the capital of France?'], ['Math', 'What is
   ['Translation', 'Translate "good morning" into French.'], ['Creative', 'Write a haiku about the ocean.']];
 const pct = (p) => (p >= 0.995 ? '>99' : p < 0.01 ? (p > 0 ? '<1' : '0') : Math.round(p * 100)) + '%';
 const q = (s) => `“${esc(String(s).trim() || s)}”`;
-function partKind(id) { const c = parseComp(id); return c.kind === 'mixer' ? (isAttn(c.l) ? 'context reader' : 'memory reader') : MOE() ? 'expert' : 'knowledge group'; }
+function partKind(id) { const c = parseComp(id); return c.kind === 'mixer' ? (isAttn(c.l) ? 'context reader' : 'memory reader') : expL(c.l) ? 'expert' : 'knowledge group'; }
 function partName(id) { const lb = labelOf(id), sym = symName(id); return sym || (lb && lb.cat ? (lb.cat === 'circuit' ? lb.label : CATN[lb.cat]) : null); }
+// An answer of a big model takes long enough to write the next question meanwhile: when it arrives and the screen is drawn
+// again, what you typed since you asked stays, and so does the cursor.
+document.addEventListener('input', (e) => { if (e.target.id && e.target.closest && e.target.closest('#main')) e.target._typed = true; });
+const typedRead = () => $('#main').querySelectorAll('input[id],textarea[id]').forEach((x) => { x._typed = false; });   // it has been sent
+function goKeep(v) {
+  if (!BIG() || S.view !== v) return go(v);
+  const kept = [...$('#main').querySelectorAll('input[id],textarea[id]')].filter((x) => x._typed).map((x) => [x.id, x.type === 'checkbox' ? 'checked' : 'value', x.type === 'checkbox' ? x.checked : x.value]);
+  const a = document.activeElement, on = a && a.id && $('#main').contains(a) ? [a.id, a.selectionStart, a.selectionEnd] : null, y = $('#main').scrollTop;
+  go(v);
+  for (const [id, k, x] of kept) { const el = document.getElementById(id); if (el) { el[k] = x; el._typed = true; } }
+  if (on && kept.length) { const el = document.getElementById(on[0]); if (el) { el.focus({ preventScroll: true }); if (on[1] != null) el.setSelectionRange(on[1], on[2]); $('#main').scrollTop = y; } }
+}
 async function homeAsk(prompt) {
   prompt = (prompt || '').trim(); if (!prompt) return;
+  if (S.live) { toast('One answer at a time: stop this one first, or wait for it.', true); return; }
+  if (S.view === 'start') typedRead();
   S.home = { prompt, busy: 'run' }; if (S.view === 'start') go('start');
   try {
-    const tr = await api('/trace', { prompt, max_new: 60, frozen: {}, steer: [] });
+    const tr = await traceRun({ prompt, max_new: S.maxNew || answerLen(60), frozen: {}, steer: [] }, 'Answer');
     S.traces.unshift(tr); if (S.traces.length > 12) S.traces.pop(); setTrace(tr); renderSidebar();
     S.home = { prompt, tr };
+    if (BIG() && ['start', 'trace', 'debug'].includes(S.view)) goKeep(S.view);
     S.home.story = await api(`/trace/${tr.id}/story`);
-  } catch (e) { toast(e.message, true); S.home = { prompt }; }
-  if (S.view === 'start') { go('start'); const r = $('#hResult'); if (r) r.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+  } catch (e) { if (!e.told) toast(e.message, true); S.home = { prompt, tr: S.home.tr }; }
+  if (S.view === 'start') { goKeep('start'); const r = $('#hResult'); if (r) r.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
 }
+// "Layers 0 to 2 have ... instead": where a mixture of experts has layers without experts (GLM's first three)
+const wsPlanBytes = () => { const z = (S.struct.plan || {}).sizes; return z ? z.file : null; };
+const denseText = (say) => { const d = denseLs(); return d.length ? say(d.length === 1 ? `layer ${d[0]}` : `layers ${d[0]} to ${d[d.length - 1]}`, d.length) : ''; };
+// A big model on this computer: the engine's sentence about it, the speed measured when it opened, what is new inside.
+function planHtml() {
+  if (!BIG()) return '';
+  const st = S.struct, hp = HP(), pl = st.plan || {}, sp = st.speed, ty = new Set(st.layers.map((x) => x.type));
+  const parts = [['streamed', 'weights read from your drive'], hp.streams > 1 && ['streams', `${hp.streams} parallel scratchpads`], ty.has('kda') && ['kda', 'KDA memory layers'], ty.has('mla') && ['mla', 'MLA look-back layers'], ty.has('deltanet') && ['deltanet', 'DeltaNet memory layers'],
+    (hp.sparse_attention_budget || hp.attention_budget) && ['indexer', 'an indexer for long texts'], engramL() >= 0 && ['engram', `an engram in layer ${engramL()}`], denseLs().length && ['dense_layers', `${denseLs().length} dense layers first`]].filter(Boolean);
+  return `<div class="panel bigplan"><div class="panel-h"><span>${PT('How it runs on this computer', 'Memory plan')}</span><span class="r">${pl.sizes && pl.sizes.file ? `${wsGB(pl.sizes.file)} on disk` : ''}</span></div><div class="pb"><p>${esc(pl.text || 'Its weights are read from your drive as words need them.')}</p>
+    ${sp && sp.tokens_per_second ? `<p><b>Measured when it opened: ${sp.tokens_per_second < 2 ? `${secs(1 / sp.tokens_per_second)} a word` : `${sp.tokens_per_second} words a second`}.</b> <span class="muted">Answers stop after ${S.maxNew || answerLen(60)} words here unless you ask for more.</span></p>` : ''}
+    <div class="newparts"><span class="muted">New in this model:</span>${parts.map(([k, t], i) => `<span>${term(k, t)}${i < parts.length - 1 ? ' <i>·</i>' : ''}</span>`).join('')}</div></div></div>`;
+}
+const lenPick = (id, dflt) => { const v = S.maxNew || answerLen(dflt); return `<label class="lenpick">up to <input id="${id}" class="inp" type="number" min="1" max="1000" value="${v}" style="width:62px"> ${PT('words', 'tokens')}</label>`; };
 const start = {
   html() {
     const st = S.struct, hp = HP(), H = S.home || {}, fam = st.family || {};
@@ -427,26 +639,32 @@ const start = {
     <div class="vhead"><div><h1>Look inside ${esc(st.name)}</h1><p>${esc(fam.plain || '')}</p></div>
       <div class="tools"><button class="btn sm" id="togglePrimer">${open ? 'Hide' : 'Show'} the 60-second explainer</button></div></div>
     <div id="jobBanner" class="jobline">${jobHtml()}</div>
+    ${planHtml()}
     <div class="hsteps">${[['Ask it something', 1], ['See how it picked a word', 2], ['Change one part and see what happens', 3]].map(([t, n]) => `<div class="hstep ${step > n ? 'done' : step === n ? 'cur' : ''}"><b>${step > n ? '✓' : n}</b>${t}</div>`).join('<span class="step-ar">→</span>')}</div>
     ${open ? `<div class="panel primer"><div class="panel-h"><span>How a language model works, in 60 seconds</span><span class="r">using ${esc(st.name)}'s real numbers · hover underlined words for more</span></div>
       <div class="pflow">
         <div class="pstep"><div class="pn">1</div><h4>Your text</h4><p>You type a message. The model only ever does one thing: guess the next little piece of text.</p></div><div class="par">→</div>
         <div class="pstep"><div class="pn">2</div><h4>Cut into ${term('token', 'tokens')}</h4><div class="ptoks">${ex.map((p) => `<span>${esc(nl(p))}</span>`).join('')}</div><p>Words, word pieces and symbols. It knows ${term('vocab', fmt(hp.vocab))} of them.</p></div><div class="par">→</div>
         <div class="pstep"><div class="pn">3</div><h4>Turned into numbers</h4><p>Each token becomes a list of ${fmt(hp.d_model)} numbers (its ${term('embedding', 'embedding')}), a rough "meaning".</p></div><div class="par">→</div>
-        <div class="pstep wide"><div class="pn">4</div><h4>Up through ${hp.layers} ${term('layer', 'layers')}</h4><p>Each layer does two things. Its ${st.n_mix} ${term('mixer', 'context readers')} look back at the earlier words, then ${MOE() ? `a ${term('router', 'router')} sends the token to ${st.top_k} of its ${st.experts} ${term('expert', 'experts')}` : `its ${term('ffn', 'knowledge groups')} (${fmt(hp.ffn)} neurons)`} add what they know. Every layer adds its notes to a shared ${term('residual', 'scratchpad')}.</p></div><div class="par">→</div>
+        <div class="pstep wide"><div class="pn">4</div><h4>Up through ${hp.layers} ${term('layer', 'layers')}</h4><p>Each layer does two things. Its ${st.n_mix} ${term('mixer', 'context readers')} look back at the earlier words, then ${MOE() ? `a ${term('router', 'router')} sends the token to ${st.top_k} of its ${st.experts} ${term('expert', 'experts')}${denseText((l) => ` (${l} have ${term('ffn_dense', 'knowledge groups')} instead)`)}, which` : `its ${term('ffn', 'knowledge groups')} (${fmt(hp.ffn)} neurons)`} add what they know. Every layer adds its notes to a shared ${term('residual', 'scratchpad')}.</p></div><div class="par">→</div>
         <div class="pstep"><div class="pn">5</div><h4>Pick the next token</h4><p>The top layer gives every token a ${term('probability', 'probability')}. The most likely one is written, and the whole thing repeats for the next token.</p></div>
       </div>
       <div class="pnote">Periscope lets you watch steps 4 and 5 as they happen, see which parts did the work, and switch parts off to find out what they are for. Nothing here changes the model on disk unless you choose to save a copy.</div></div>` : ''}
-    <div class="panel ask"><div class="panel-h"><span><b class="stepn">1</b> Ask it something</span><span class="r">short questions work best on small models</span></div>
-      <div class="pb"><div class="askrow"><textarea class="prompt" id="hPrompt" rows="2" spellcheck="false">${esc(H.prompt || SUGGEST[0][1])}</textarea><button class="btn primary big" id="hRun">${H.busy === 'run' ? '<span class="spin"></span> Thinking…' : 'Ask ▶'}</button></div>
+    <div class="panel ask"><div class="panel-h"><span><b class="stepn">1</b> Ask it something</span><span class="r">${BIG() ? `<span id="hEst"></span>` : 'short questions work best on small models'}</span></div>
+      <div class="pb"><div class="askrow"><textarea class="prompt" id="hPrompt" rows="2" spellcheck="false">${esc(H.prompt || SUGGEST[0][1])}</textarea><button class="btn primary big" id="hRun" ${H.busy === 'run' && BIG() ? 'disabled' : ''}>${H.busy === 'run' ? '<span class="spin"></span> Thinking…' : 'Ask ▶'}</button></div>
+      ${BIG() ? `<div class="lenrow">Answer ${lenPick('hMax', 60)}<span class="dim">Every word it writes takes about as long as the last one, so short answers come sooner.</span></div>` : ''}
       <div class="chips">${SUGGEST.map(([k, v]) => `<button class="chip" data-sug="${esc(v)}"><b>${k}</b> ${esc(v)}</button>`).join('')}</div></div></div>
+    <div id="live">${H.busy === 'run' ? liveHtml() : ''}</div>
     <div id="hResult">${H.tr ? homeResultHtml() : ''}</div>
     <div class="panel"><div class="panel-h"><span>Where to go next</span><span class="r">the other screens, from simplest to most advanced</span></div><div class="nextgrid">
-      ${[['atlas', 'Atlas', 'The map: every part of the model on one screen, coloured by what it seems to do.'], ['trace', 'Trace', 'The full recording of a run: activity for every word, layer and part.'], ['skills', 'Skills', 'Quizzes that measure what the model is good at, and which layers and parts that skill lives in.'], ['debug', 'Debug', 'Breakpoints and step-through, like a code debugger, over a recorded run.'], ['transplant', 'Transplant', 'Boost a skill, nudge the model toward it, or copy it into another model.'], ['weights', 'Weights', 'Edit the raw numbers and save the result as a new Ollama model.'], ['workshop', 'Workshop', 'Build your own version of a model file: teach it the Godot 4.8 docs, books you own and answers you liked, test it, keep it, and benchmark it at Godot.']].map(([v, n, d]) => `<button class="nextcard" data-go="${v}"><b>${n} →</b><span>${d}</span></button>`).join('')}</div></div>`;
+      ${[['atlas', 'Atlas', 'The map: every part of the model on one screen, coloured by what it seems to do.'], ['trace', 'Trace', 'The full recording of a run: activity for every word, layer and part.'], ['skills', 'Skills', 'Quizzes that measure what the model is good at, and which layers and parts that skill lives in.'], ['debug', 'Debug', 'Breakpoints and step-through, like a code debugger, over a recorded run.'], ['transplant', 'Transplant', 'Boost a skill, nudge the model toward it, or copy it into another model.'], ['weights', 'Weights', BIG() ? 'Look at the raw numbers, one expert at a time, change them, and save your version as a small adapter or a full copy.' : 'Edit the raw numbers and save the result as a new Ollama model.'], ['workshop', 'Workshop', 'Build your own version of a model file: teach it the Godot 4.8 docs, books you own and answers you liked, test it, keep it, and benchmark it at Godot.']].map(([v, n, d]) => `<button class="nextcard" data-go="${v}"><b>${n} →</b><span>${d}</span></button>`).join('')}</div></div>`;
   },
   mount() {
     const run = () => homeAsk($('#hPrompt').value);
     $('#hRun').onclick = run;
+    const hm = $('#hMax'), est = () => putEst('#hEst', 'trace', { tokens: S.maxNew || answerLen(60) }, 'An answer takes ');
+    if (hm) { hm.onchange = () => { S.maxNew = Math.max(1, Math.min(1000, Math.round(+hm.value) || answerLen(60))); hm.value = S.maxNew; est(); }; est(); }
+    if (BIG() && !S.struct.labels) putEst('#hLabelEst', 'label', {}, 'It takes ');
     $('#hPrompt').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); run(); } };
     $('#togglePrimer').onclick = () => { const open = localStorage.getItem('periscope.primer') !== 'closed'; localStorage.setItem('periscope.primer', open ? 'closed' : 'open'); go('start'); };
     $('#main').onclick = async (e) => {
@@ -464,7 +682,7 @@ const start = {
 async function homeStory(j) {
   const H = S.home; if (!H || !H.tr) return;
   try { H.story = await api(`/trace/${H.tr.id}/story?j=${j}`); } catch (e) { toast(e.message, true); return; }
-  const r = $('#hResult'); if (r) r.innerHTML = homeResultHtml();
+  const r = $('#hResult'); if (r) { r.innerHTML = homeResultHtml(); putEst('#hLabelEst', 'label', {}, 'It takes '); }
 }
 function homeResultHtml() {
   const H = S.home, tr = H.tr, s = H.story;
@@ -476,7 +694,7 @@ function homeResultHtml() {
     ans += cand.has(i) ? `<span class="aw ${s && s.j === i ? 'on' : ''}" data-j="${i}">${esc(p)}</span>` : `<span>${esc(p)}</span>`;
   }
   return `
-    <div class="panel"><div class="panel-h"><span><b class="stepn">2</b> Here is what it said</span><span class="r">${tr.T - tr.n_prompt} tokens in ${tr.seconds}s · <a href="#" id="hTrace" style="color:var(--accent2)">open the full recording in Trace</a></span></div>
+    <div class="panel"><div class="panel-h"><span><b class="stepn">2</b> Here is what it said</span><span class="r">${tr.T - tr.n_prompt} tokens in ${BIG() ? secs(tr.seconds) + `, ${paceText(tr)}` : tr.seconds + 's'} · <a href="#" id="hTrace" style="color:var(--accent2)">open the full recording in Trace</a></span></div>
       <div class="pb"><div class="answer">${ans}</div><div class="hint">👆 Click any highlighted word to see how the model came up with it.</div></div></div>
     ${s ? storyHtml(s) : ''}
     ${s ? experimentsHtml(s) : ''}`;
@@ -501,8 +719,8 @@ function storyHtml(s) {
   const comps = s.components.slice(0, 5).map((c) => { const lb = labelOf(c.id), col = lb && lb.cat ? CATC[lb.cat] : '#566'; const name = partName(c.id); return `<div class="prow"><span class="sdot" style="background:${col}"></span><div class="grow" data-part="${c.id}" style="cursor:pointer"><b>${name ? esc(name) : '<span class="dim">no clear specialty</span>'}</b><span>${partKind(c.id)} in layer ${parseComp(c.id).l} · <span class="mono">${c.id}</span>${lb && lb.label && lb.cat !== 'circuit' ? ` · fires on ${esc(lb.label.split(': ')[1] || '')}` : ''}</span></div><button class="btn sm" data-exp="off" data-arg="${c.id}">Turn off &amp; re-ask</button></div>`; }).join('');
   let experts = '';
   if (s.experts) {
-    const strip = s.experts.map((row, l) => { const top = row[0]; if (!top) return ''; const id = compId(l, 'ffn', top.e), lb = labelOf(id), col = lb && lb.cat ? CATC[lb.cat] : '#4a5568'; return `<span class="xchip" data-part="${id}" style="background:${col}${lb && lb.cat ? '55' : ''};border-color:${col}" title="${esc(`Layer ${l}: expert ${top.e} did ${pct(top.w)} of the work${lb && lb.label ? ' · ' + lb.label : ''}. Others: ${row.slice(1).map((r) => r.e).join(', ')}`)}"><i>L${l}</i>${top.e}</span>`; }).join('');
-    experts = `<div class="sub-h">Which ${term('expert', 'experts')} handled it</div><div class="muted" style="font-size:11.5px;margin-bottom:6px">In every layer the router sent this token to ${S.struct.top_k} of ${S.struct.experts} experts. Shown: the one doing the most work in each layer (hover for the rest, click to inspect).</div><div class="xstrip">${strip}</div>`;
+    const strip = s.experts.map((row, l) => { const top = row[0]; if (!top || !expL(l)) return ''; const id = compId(l, 'ffn', top.e), lb = labelOf(id), col = lb && lb.cat ? CATC[lb.cat] : '#4a5568'; return `<span class="xchip" data-part="${id}" style="background:${col}${lb && lb.cat ? '55' : ''};border-color:${col}" title="${esc(`Layer ${l}: expert ${top.e} did ${pct(top.w)} of the work${lb && lb.label ? ' · ' + lb.label : ''}. Others: ${row.slice(1).map((r) => r.e).join(', ')}`)}"><i>L${l}</i>${top.e}</span>`; }).join('');
+    experts = `<div class="sub-h">Which ${term('expert', 'experts')} handled it</div><div class="muted" style="font-size:11.5px;margin-bottom:6px">In every layer${denseText((l) => ` (except ${l}, which have none)`)} the router sent this token to ${S.struct.top_k} of ${S.struct.experts} experts. Shown: the one doing the most work in each layer (hover for the rest, click to inspect).</div><div class="xstrip">${strip}</div>`;
   }
   return `<div class="story-grid">
     <div class="panel"><div class="panel-h"><span>How did it come up with ${q(word)}?</span><span class="r">${term('logit_lens', 'peeking at each layer')}</span></div><div class="pb">
@@ -512,7 +730,7 @@ function storyHtml(s) {
       <div class="dim" style="font-size:10.5px;margin-top:2px">layer → · bar height = probability · hover a bar for details</div>
       <div class="sub-h">What it was guessing along the way</div><div class="guesses">${guesses}</div></div></div>
     <div class="panel"><div class="panel-h"><span>Which parts were busiest</span><span class="r">while choosing ${q(s.token)}</span></div><div class="pb">
-      ${S.struct.labels ? '' : `<div class="banner sm"><div class="grow">Parts don’t have names yet. <b>Map the model</b> first: Periscope reads about 100 sample texts (code, math, facts, other languages…) through it and notes which parts react to which kind of text. Under a minute on small models.</div><button class="btn primary" id="hLabel">Map the model</button></div>`}
+      ${S.struct.labels ? '' : `<div class="banner sm"><div class="grow">Parts don’t have names yet. <b>Map the model</b> first: Periscope reads about 100 sample texts (code, math, facts, other languages…) through it and notes which parts react to which kind of text. ${BIG() ? '<span id="hLabelEst"></span>' : 'Under a minute on small models.'}</div><button class="btn primary" id="hLabel">Map the model</button></div>`}
       <div class="plist">${comps}</div>
       <div class="dim" style="font-size:10.5px;margin-top:6px">“Busiest” means most active compared with its usual level. Click a part to read about it in the right-hand panel.</div>
       ${experts}</div></div>
@@ -520,7 +738,7 @@ function storyHtml(s) {
 }
 function experimentsHtml(s) {
   const H = S.home, L = s.n_layers, top = s.components[0], d = s.decided_at;
-  let bestE = null; if (s.experts) s.experts.forEach((row, l) => { if (l >= L / 2 && row[0] && (!bestE || row[0].w > bestE.w)) bestE = { l, e: row[0].e, w: row[0].w }; });
+  let bestE = null; if (s.experts) s.experts.forEach((row, l) => { if (l >= L / 2 && expL(l) && row[0] && (!bestE || row[0].w > bestE.w)) bestE = { l, e: row[0].e, w: row[0].w }; });
   const labeled = !!S.struct.labels;
   const cards = [
     top && ['off', top.id, '🔌', 'Turn off the busiest part', `Switch off ${partKind(top.id)} <span class="mono">${top.id}</span>${partName(top.id) ? ` (${esc(partName(top.id))})` : ''} and ask again.`],
@@ -568,11 +786,13 @@ async function homeExperiment(kind, arg) {
     const cat = ($('#steerCat') || {}).value || 'code', layer = Math.round(HP().layers * 0.45);
     H.steerCat = cat; steer = [{ cat, layer, k: 4 }]; title = `Nudged toward ${CATN[cat]} at layer ${layer}`;
   }
+  const n = BIG() ? Math.max(1, H.tr.T - H.tr.n_prompt) : 60;
+  if (!await askTime('Ask it again, twice', `Periscope writes the answer once as normal and once with your change (up to ${n} words each), then compares the two.`, [['trace', { tokens: n }, 2]], {}, 'Ask again')) return;
   H.busy = 'exp'; const er = $('#expRes'); if (er) er.innerHTML = '<div class="empty"><span class="spin"></span> Asking again with your change…</div>';
-  try { const r = await api('/compare', { prompt: H.prompt, frozen, steer, max_new: 60 }); H.exp = { ...r, title, keep, kind }; }
-  catch (e) { toast(e.message, true); }
+  try { const r = await follow(await api('/compare', { prompt: H.prompt, frozen, steer, max_new: n, ...(BIG() ? { stream: true } : {}) }), 'Comparing'); if (r) H.exp = { ...r, title, keep, kind }; }
+  catch (e) { if (!e.told) toast(e.message, true); }
   H.busy = null;
-  const box = $('#hResult'); if (box) { box.innerHTML = homeResultHtml(); const x = $('#expRes'); if (x) x.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }
+  const box = $('#hResult'); if (box && S.view === 'start') { box.innerHTML = homeResultHtml(); const x = $('#expRes'); if (x) x.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }
 }
 
 /* =================================================================== ATLAS */
@@ -592,10 +812,10 @@ const atlas = {
     const counts = {}; let unl = 0;
     if (L) for (const v of Object.values(L)) { if (v.cat) counts[v.cat] = (counts[v.cat] || 0) + 1; else unl++; }
     return `
-    <div class="vhead"><div><h1>Model Atlas</h1><p>${S.plain ? `Every part of ${esc(S.struct.name)} on one screen. Columns are its ${term('layer', hp.layers + ' layers')}, run left to right (${typeLegend()}). Top rows: ${NMIX()} ${term('mixer', 'context readers')} per layer. Bottom rows: ${MOE() ? `${NFFN()} ${term('expert', 'experts')} per layer (the ${term('router', 'router')} sends each word to ${S.struct.top_k} of them)` : `${NFFN()} ${term('ffn', 'knowledge groups')} of ${S.struct.ffn_group_size} neurons`}. Colour = ${term('label', 'what it seems to do')}.` : `${esc(S.struct.name)} · ${hp.layers} blocks (${typeLegend()}). Rows are ${NMIX()} mixer heads${S.struct.layers[0].type === 'deltanet' ? ' (DeltaNet key groups / attention query heads)' : ''}, then ${MOE() ? `${NFFN()} experts (top-${S.struct.top_k} routing)` : `${NFFN()} FFN neuron clusters of ${S.struct.ffn_group_size}${L && S.struct.labels.clustered ? ', grouped by function' : ''}`}.`}</p></div>
+    <div class="vhead"><div><h1>Model Atlas</h1><p>${S.plain ? `Every part of ${esc(S.struct.name)} on one screen. Columns are its ${term('layer', hp.layers + ' layers')}, run left to right (${typeLegend()}). Top rows: ${NMIX()} ${term('mixer', 'context readers')} per layer. Bottom rows: ${MOE() ? `${NFFN()} ${term('expert', 'experts')} per layer (the ${term('router', 'router')} sends each word to ${S.struct.top_k} of them)${denseText((x, n) => `; ${x} ${n === 1 ? 'has' : 'have'} ${LF(denseLs()[0]).n} ${term('ffn_dense', 'knowledge groups')} instead, drawn as tall blocks`)}` : `${NFFN()} ${term('ffn', 'knowledge groups')} of ${S.struct.ffn_group_size} neurons`}.${engramL() >= 0 ? ` <span class="egm">◆</span> marks layer ${engramL()}, which also looks words up in the ${term('engram', 'engram')}.` : ''} Colour = ${term('label', 'what it seems to do')}.` : `${esc(S.struct.name)} · ${hp.layers} blocks (${typeLegend()}). Rows are ${NMIX()} mixer heads${S.struct.layers[0].type === 'deltanet' ? BIG() ? ' (DeltaNet value-head groups / attention heads)' : ' (DeltaNet key groups / attention query heads)' : ''}, then ${MOE() ? `${NFFN()} experts (top-${S.struct.top_k} routing)${denseText((x) => `, or ${LF(denseLs()[0]).n} neuron clusters in ${x} (dense)`)}${engramL() >= 0 ? `. ◆ engram (PLE n-gram table) at layer ${engramL()}` : ''}` : `${NFFN()} FFN neuron clusters of ${S.struct.ffn_group_size}${L && S.struct.labels.clustered ? ', grouped by function' : ''}`}.`}</p></div>
       <div class="tools"><div class="seg" id="colorBy">${(S.plain ? [['label', 'What each part does'], ['activation', 'Activity for selected word'], ['edits', 'Your changes']] : [['label', 'Function labels'], ['activation', 'Activation · current trace'], ['edits', 'Freezes & symbols']]).map(([k, n]) => `<button data-k="${k}" class="${S.colorBy === k ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
-    <div id="jobBanner">${jobHtml()}</div>
-    ${L ? '' : `<div class="banner"><div class="grow"><b>Not labeled yet.</b> Labeling runs a built-in corpus through the model, scores every neuron and head for what it responds to, groups FFN neurons into functional clusters, and tests heads for induction / previous-token behaviour. It takes under a minute on small models.</div><button class="btn primary" id="labelBtn">Label components</button></div>`}
+    <div id="jobBanner" class="jobline">${jobHtml()}</div>
+    ${L ? '' : `<div class="banner"><div class="grow"><b>Not labeled yet.</b> Labeling runs a built-in corpus through the model, scores every neuron and head for what it responds to, groups FFN neurons into functional clusters, and tests heads for induction / previous-token behaviour. ${BIG() ? '<span id="lbEst"></span>' : 'It takes under a minute on small models.'}</div><button class="btn primary" id="labelBtn">Label components</button></div>`}
     ${S.colorBy === 'activation' && !S.trace ? '<div class="banner">Run a trace first (Trace view) to color the map by activation.</div>' : ''}
     <div class="legend" id="legend">${CATS.map((c) => `<button class="lg ${S.catOn.has(c) ? '' : 'off'}" data-k="${c}"><i style="background:${CATC[c]}"></i>${CATN[c]}<span>${counts[c] || 0}</span></button>`).join('')}<span class="lg-unl"><i></i>Unlabeled <span class="mono">${L ? unl : '—'}</span></span>
       ${S.colorBy === 'activation' && S.trace ? `<span class="badge acc">token ${esc(JSON.stringify(S.trace.pieces[S.tok]))} · trace “${esc(S.trace.prompt.slice(0, 30))}”</span>` : ''}
@@ -607,7 +827,7 @@ const atlas = {
     <div class="panel" id="blockDetail"></div>`;
   },
   mount() {
-    drawAtlas(); drawBlock();
+    drawAtlas(); drawBlock(); putEst('#lbEst', 'label', {}, 'It takes ');
     $('#colorBy').onclick = (e) => { const b = e.target.closest('button'); if (b) { S.colorBy = b.dataset.k; go('atlas'); } };
     $('#legend').onclick = (e) => {
       if (e.target.id === 'relabel') { startLabeling(); return; }
@@ -615,7 +835,8 @@ const atlas = {
       if (e.altKey || e.metaKey) S.catOn = new Set([k]); else S.catOn.has(k) ? S.catOn.delete(k) : S.catOn.add(k);
       go('atlas');
     };
-    const lb = $('#labelBtn'); if (lb) lb.onclick = startLabeling;
+    const lb = $('#labelBtn'); if (lb) { lb.onclick = startLabeling; paintJobs(); }
+    if (BIG()) return;      // the big map handles its own pointer (bigAtlas)
     const A = $('#atlas');
     A.onmousemove = (e) => { const t = e.target.closest('.ac'); if (t) showTip(e, cellTip(t.dataset.id)); else hideTip(); };
     A.onmouseleave = hideTip;
@@ -624,17 +845,138 @@ const atlas = {
       const h = e.target.closest('.ah'); if (h) select({ type: 'layer', l: +h.dataset.l });
     };
   },
-  onSelect() { drawAtlas(); drawBlock(); },
+  onSelect() { if (BIG()) bigAtlas.mark(); else drawAtlas(); drawBlock(); },
 };
+// What a mixer component is, in one or two words
+const mixKind = (l) => (LT(l) === 'kda' ? 'KDA memory head' : LT(l) === 'mla' ? 'MLA head' : isAttn(l) ? `${tyN(l)} head` : BIG() ? 'DeltaNet head group' : 'DeltaNet key group');
 function cellTip(id) {
   const c = parseComp(id), lb = labelOf(id), sym = symName(id), fz = frozenSpec(id);
-  const kind = c.kind === 'mixer' ? (isAttn(c.l) ? `${tyN(c.l)} head` : 'DeltaNet key group') : MOE() ? `Expert ${c.idx} (1 of ${S.struct.experts}; ${S.struct.top_k} run per word)` : `FFN neuron cluster (${S.struct.ffn_group_size} neurons)`;
+  const kind = c.kind === 'mixer' ? mixKind(c.l) : !expL(c.l) && MOE() ? `Knowledge group ${c.idx} (1 of ${LF(c.l).n} neuron clusters; this layer has no experts)` : MOE() ? `Expert ${c.idx} (1 of ${S.struct.experts}; ${S.struct.top_k} run per word)` : `FFN neuron cluster (${S.struct.ffn_group_size} neurons)`;
   const act = S.trace ? traceAct(id, S.tok) : null;
   return `<b>${id}</b>${sym ? ` <span class="sym" style="color:var(--warn)">${esc(sym)}</span>` : ''}
     <div>${lb && lb.cat ? `<span style="color:${CATC[lb.cat]}">■</span> ${esc(lb.label)} <span class="s">(${(lb.conf * 100) | 0}%)</span>` : '<span class="s">Unlabeled</span>'}</div>
     <div class="s">${kind}${act != null ? ` · act on ${esc(JSON.stringify(S.trace.pieces[S.tok]))} ${act.toFixed(2)}` : ''}</div>${fz ? `<div style="color:var(--accent)">❄ ${fz.mode}${fz.mode === 'scale' || fz.mode === 'amplify' ? ' ×' + fz.k : ''}</div>` : ''}`;
 }
+/* The map of a big model: 40 layers of 512 experts are 21,000 cells, too many for one element each. It is drawn on a
+   canvas instead, in two sizes. "Whole map" folds each layer's cells into a few columns so all of it fits on the
+   screen; "Large cells" gives every expert its own row, and only draws the rows in view (plus some to scroll into).
+   Header, hover frame and selection are ordinary elements on top. */
+const bigAtlas = {
+  zoom: false, order: 'kind', geo: null, drawn: null, cache: null, ms: 0,
+  // category and confidence of every cell, read once per labelled structure
+  data() {
+    const st = S.struct, c = this.cache; if (c && c.st === st) return c;
+    const NM = NMIX(), NF = NFFN(), n = NM + NF, cat = new Uint8Array(st.layers.length * n).fill(255), conf = new Float32Array(cat.length), L = LAB();
+    if (L) for (let l = 0; l < st.layers.length; l++) for (let i = 0; i < n; i++) {
+      const lb = L[i < NM ? compId(l, 'mixer', i) : compId(l, 'ffn', i - NM)];
+      if (lb && lb.cat) { cat[l * n + i] = CATS.indexOf(lb.cat); conf[l * n + i] = lb.conf; }
+    }
+    const byKind = L ? st.layers.map((x, l) => Array.from({ length: LF(l).n }, (_, g) => g).sort((a, b) => cat[l * n + NM + a] - cat[l * n + NM + b] || conf[l * n + NM + b] - conf[l * n + NM + a] || a - b)) : null;
+    const rank = byKind && byKind.map((o) => { const r = new Uint16Array(o.length); o.forEach((g, i) => { r[g] = i; }); return r; });
+    return (this.cache = { st, n, cat, conf, byKind, rank });
+  },
+  sorted() { return this.order === 'kind' && !!LAB(); },
+  html() {
+    const lab = !!LAB(), b = (k, v, t, on) => `<button data-${k}="${v}" class="${on ? 'on' : ''}">${t}</button>`;
+    return `<div class="bam-bar"><div class="seg small" data-seg="zoom">${b('zoom', 0, 'Whole map', !this.zoom)}${b('zoom', 1, 'Large cells', this.zoom)}</div>
+      ${lab ? `<div class="seg small" data-seg="order">${b('order', 'kind', PT('Alike together', 'Sort by function'), this.order === 'kind')}${b('order', 'num', PT('By number', 'Sort by index'), this.order !== 'kind')}</div>` : ''}
+      <span class="dim">${this.zoom ? 'One row per part; scroll down for the rest.' : `Each layer’s ${NFFN()} experts are folded into <span id="bamFold">${this.folds().ef}</span> columns.`} ${lab && this.order === 'kind' ? PT('Within a layer, experts for the same thing are next to each other.', 'Experts are sorted by category within each layer.') : ''} Arrow keys move the selection.</span></div>
+      <div class="bam-head" id="bamHead"></div><div class="bam" id="bam" tabindex="0" role="application" aria-label="Map of ${HP().layers} layers"><canvas></canvas><div class="bam-box sel" id="bamSel"></div><div class="bam-box" id="bamHov"></div></div>`;
+  },
+  // As many columns per layer as leave each cell about 4 pixels wide: 4 in a wide window, down to 2 in a narrow one.
+  folds(cw = 16) { return this.zoom ? { rf: 1, ef: 1, df: 1 } : { rf: NMIX() <= 16 ? 2 : cw < 14 ? 2 : 4, ef: clamp(Math.floor(cw / 3.9), 2, 4), df: 2 }; },
+  layout(W) {
+    const L = HP().layers, thin = W < 600, lab = thin ? 48 : 62, gap = this.zoom || thin ? 2 : 3, cw = (W - lab - gap * L - (thin ? 4 : 0)) / L, { rf, ef, df } = this.folds(cw);
+    const rows = Math.ceil(NFFN() / ef), rh = this.zoom ? 13 : 9, eh = this.zoom ? 13 : clamp(Math.round(620 / rows), 4, 9), rH = Math.ceil(NMIX() / rf) * rh, ey = rH + 12, eH = rows * eh;
+    return (this.geo = { W, L, lab, gap, cw, rf, ef, df, rows, rh, eh, rH, ey, eH, H: ey + eH });
+  },
+  colX(l) { const g = this.geo; return g.lab + g.gap + l * (g.cw + g.gap); },
+  rect(id) {
+    const c = parseComp(id), g = this.geo; if (!c || !g || c.l >= g.L) return null;
+    const x = this.colX(c.l);
+    if (c.kind === 'mixer') { const w = g.cw / g.rf; return [x + (c.idx % g.rf) * w, Math.floor(c.idx / g.rf) * g.rh, w, g.rh]; }
+    if (c.idx >= LF(c.l).n) return null;
+    const p = this.sorted() ? this.data().rank[c.l][c.idx] : c.idx;
+    if (MOE() && !expL(c.l)) { const w = g.cw / g.df, h = g.eH / Math.ceil(LF(c.l).n / g.df); return [x + (p % g.df) * w, g.ey + Math.floor(p / g.df) * h, w, h]; }
+    const w = g.cw / g.ef; return [x + (p % g.ef) * w, g.ey + Math.floor(p / g.ef) * g.eh, w, g.eh];
+  },
+  hit(x, y) {
+    const g = this.geo, l = Math.floor((x - g.lab - g.gap) / (g.cw + g.gap)); if (l < 0 || l >= g.L || y < 0 || y >= g.H) return null;
+    const f = clamp((x - this.colX(l)) / g.cw, 0, 0.9999);
+    if (y < g.rH) { const i = Math.floor(y / g.rh) * g.rf + Math.floor(f * g.rf); return i < NMIX() ? compId(l, 'mixer', i) : null; }
+    if (y < g.ey) return null;
+    const dense = MOE() && !expL(l), n = LF(l).n, k = dense ? g.df : g.ef, h = dense ? g.eH / Math.ceil(n / k) : g.eh, p = Math.floor((y - g.ey) / h) * k + Math.floor(f * k);
+    return p < n ? compId(l, 'ffn', this.sorted() ? this.data().byKind[l][p] : p) : null;
+  },
+  mount() {
+    const el = $('#bam'), W = Math.max(320, el.clientWidth); this.layout(W); const fd = $('#bamFold'); if (fd) fd.textContent = this.geo.ef; this.drawn = null; el.style.height = `${this.geo.H}px`;
+    this.shown = this.sig(); this.head(); this.draw(); this.mark();
+    const at = (e) => { const r = el.getBoundingClientRect(); return this.hit(e.clientX - r.left, e.clientY - r.top); };
+    el.onmousemove = (e) => { const id = at(e); this.box('#bamHov', id); if (id) showTip(e, cellTip(id)); else hideTip(); };
+    el.onmouseleave = () => { this.box('#bamHov', null); hideTip(); };
+    el.onclick = (e) => { const id = at(e); if (id) select({ type: 'cell', id }); };
+    el.onkeydown = (e) => { const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key]; if (d) { e.preventDefault(); this.step(...d); } };
+    $('#bamHead').onclick = (e) => { const h = e.target.closest('.ah'); if (h) select({ type: 'layer', l: +h.dataset.l }); };
+    $('.bam-bar').onclick = (e) => { const b = e.target.closest('button'); if (!b) return; if (b.dataset.zoom != null) this.zoom = b.dataset.zoom === '1'; else this.order = b.dataset.order; const m = $('#main'), y = m.scrollTop; drawAtlas(); m.scrollTop = y; };
+    const m = $('#main'); let raf = 0;
+    m.onscroll = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (S.view === 'atlas' && BIG()) this.draw(); }); };
+  },
+  // Move the selection by a layer, or by one cell up or down in what is drawn.
+  step(dx, dy) {
+    const cur = S.sel && S.sel.type === 'cell' ? this.rect(S.sel.id) : null, g = this.geo;
+    if (!cur) { select({ type: 'cell', id: this.hit(this.colX(S.layer) + 1, g.ey + 1) }); return; }
+    const x = cur[0] + cur[2] / 2 + dx * (g.cw + g.gap); let y = cur[1] + cur[3] / 2 + dy * cur[3]; if (y > g.rH && y < g.ey) y = dy > 0 ? g.ey + 1 : g.rH - 1;
+    const id = this.hit(x, y); if (id) select({ type: 'cell', id });
+  },
+  head() {
+    const g = this.geo, ed = editedLayers(), eg = engramL(), every = g.cw + g.gap < 13 ? 2 : 1;   // no room for each number: every second one
+    $('#bamHead').classList.toggle('thin', every > 1);
+    $('#bamHead').innerHTML = S.struct.layers.map((x, l) => `<div class="ah ${isAttn(l) ? 'attn' : ''} ${MOE() && !expL(l) ? 'dn' : ''} ${S.layer === l ? 'on' : ''}" data-l="${l}" style="left:${this.colX(l).toFixed(2)}px;width:${g.cw.toFixed(2)}px" title="${esc(`Layer ${l}: ${tyN(l)}${MOE() && !expL(l) ? ' · dense, no experts' : ''}${l === eg ? ' · engram' : ''}${ed.has(l) ? ' · has weight edits' : ''}`)}"><b>${tyL(l)}</b>${l % every ? '' : l}${l === eg ? '<i class="egm">◆</i>' : ''}${ed.has(l) ? '<i class="edm">•</i>' : ''}</div>`).join('');
+  },
+  box(sel, id) { const el = $(sel), r = id && this.rect(id); if (!el) return; el.style.display = r ? 'block' : 'none'; if (r) { el.style.left = `${r[0] - 1}px`; el.style.top = `${r[1] - 1}px`; el.style.width = `${r[2] + 1}px`; el.style.height = `${r[3] + 1}px`; } },
+  sig: () => JSON.stringify([P().frozen, P().symbols, P().edits.map((e) => e.id)]),
+  mark() { if (this.shown !== this.sig()) { this.shown = this.sig(); this.head(); this.draw(true); } document.querySelectorAll('#bamHead .ah').forEach((h) => h.classList.toggle('on', +h.dataset.l === S.layer)); this.box('#bamSel', S.sel && S.sel.type === 'cell' ? S.sel.id : null); },
+  draw(force) {
+    const el = $('#bam'); if (!el) return;
+    const g = this.geo, main = $('#main'), t0 = performance.now(), pad = 500;
+    const top = el.getBoundingClientRect().top - main.getBoundingClientRect().top, v0 = Math.max(0, -top), v1 = Math.min(g.H, -top + main.clientHeight);
+    if (v1 <= v0) return;
+    if (!force && this.drawn && this.drawn[0] <= v0 && this.drawn[1] >= v1) return;
+    const y0 = Math.max(0, Math.floor(v0 - pad)), y1 = Math.min(g.H, Math.ceil(v1 + pad)), cv = el.querySelector('canvas'), c = setupCanvas(cv, g.W, y1 - y0);
+    this.drawn = [y0, y1]; cv.style.top = `${y0}px`; c.translate(0, -y0);
+    const { n, cat, conf, byKind } = this.data(), NM = NMIX(), NF = NFFN(), by = S.colorBy, tr = S.trace, off = CATS.map((k) => !S.catOn.has(k)), some = off.some(Boolean), sorted = this.sorted();
+    const pal = CATS.map((k) => Array.from({ length: 16 }, (_, i) => CATC[k] + aHex(0.3 + 0.7 * (i / 15)))), hot = Array.from({ length: 64 }, (_, i) => heat(i / 63));
+    let last = null; const fill = (x, y, w, h, s, a) => { if (s !== last) { c.fillStyle = s; last = s; } c.globalAlpha = a; c.fillRect(x, y, w, h); };
+    const at = (l, i) => {      // [colour, opacity] of cell i of layer l (readers first)
+      if (by === 'activation') { const a = tr ? (i < NM ? tr._mix[(l * tr.T + S.tok) * NM + i] : tr._ffn[(l * tr.T + S.tok) * NF + i - NM]) : 0; return [hot[Math.round(clamp(a || 0) * 63)], 1]; }
+      if (by !== 'label') return ['#161c26', 1];
+      const k = cat[l * n + i]; return k === 255 ? ['#1a212c', some ? 0.35 : 1] : [pal[k][Math.round(clamp(conf[l * n + i]) * 15)], off[k] ? 0.12 : 1];
+    };
+    for (let l = 0; l < g.L; l++) {
+      const x = this.colX(l), dim = P().frozen['layer:' + l] ? 0.15 : 1, dense = MOE() && !expL(l), N = LF(l).n;
+      const block = (cnt, k, h, oy, base, order, gy) => {
+        const w = g.cw / k, gx = w >= 6 ? 1.5 : w >= 4 ? 0.8 : 0.5, r0 = Math.max(0, Math.floor((y0 - oy) / h)), r1 = Math.min(Math.ceil(cnt / k), Math.ceil((y1 - oy) / h));
+        for (let r = r0; r < r1; r++) for (let j = 0; j < k; j++) { const p = r * k + j; if (p >= cnt) break; const [s, a] = at(l, base + (order ? order[p] : p)); fill(x + j * w, oy + r * h, w - gx, h - gy, s, a * dim); }
+      };
+      block(NM, g.rf, g.rh, 0, 0, null, 1.5);
+      if (dense) block(N, g.df, g.eH / Math.ceil(N / g.df), g.ey, NM, sorted ? byKind[l] : null, 2); else block(N, g.ef, g.eh, g.ey, NM, sorted ? byKind[l] : null, g.eh > 5 ? 1.5 : 1);
+    }
+    c.globalAlpha = 1;
+    // what you changed or named: a frame or a dot, in every colouring
+    for (const id of Object.keys(P().frozen)) { const r = this.rect(id); if (r) { if (by === 'edits') { c.fillStyle = '#5ee1c9'; c.fillRect(...r); } c.strokeStyle = '#5ee1c9'; c.lineWidth = 1.5; c.strokeRect(r[0] + 0.5, r[1] + 0.5, r[2] - 1, r[3] - 1); } }
+    for (const id of Object.keys(P().symbols)) { const r = this.rect(id); if (r) { c.fillStyle = by === 'edits' ? '#f2b84b' : '#fff'; c.fillRect(r[0] + r[2] - 3, r[1], 2.5, 2.5); if (by === 'edits') c.fillRect(...r); } }
+    // the row names
+    c.font = '9px "SF Mono", ui-monospace, Menlo, Consolas, monospace'; c.textAlign = 'right'; c.textBaseline = 'middle';
+    const say = (t, y, strong) => { c.fillStyle = strong ? '#8b95a7' : '#5a6476'; c.fillText(t, g.lab - 4, y); };
+    say(S.plain ? 'READERS' : 'HEADS', 6, true); say(S.plain || g.lab < 60 ? 'EXPERTS' : 'EXPERTS e0', g.ey + 6, true);
+    const every = Math.max(1, Math.ceil(26 / g.eh)), er = Math.max(1, Math.ceil(26 / g.rh));
+    for (let r = er; r * g.rh < g.rH - 4; r += er) say('h' + r * g.rf, r * g.rh + g.rh / 2);
+    if (!sorted) for (let r = every; r < g.rows; r += every) { const y = g.ey + r * g.eh + g.eh / 2; if (y > y0 && y < y1) say('e' + r * g.ef, y); }
+    this.ms = performance.now() - t0;
+  },
+};
 function drawAtlas() {
+  if (BIG()) { $('#atlas').className = 'atlas-big'; $('#atlas').style.gridTemplateColumns = ''; $('#atlas').innerHTML = bigAtlas.html(); bigAtlas.mount(); return; }
   const hp = HP(), L = LAB();
   const ed = editedLayers();
   let h = '<div></div>';
@@ -672,7 +1014,20 @@ function drawBlock() {
   const hp = HP();
   const arch = S.struct.arch;
   let mix, ffnPart;
-  if (arch === 'qwen35') {
+  if (BIG()) {
+    // stages with nothing in them (a file that names its tensors another way) are left out, with their arrow
+    const chain = (...xs) => xs.filter((x) => x && x !== '<div class="bstage"></div>').flatMap((x, i) => (i ? [ar, x] : [x]));
+    const hc = hp.streams || 1, inn = (w) => st(op(`${hc} streams → 1`, 'weighed together'), box(`hc_${w}_norm`, w === 'attn' ? 'mix' : 'ffn'), box(`hc_${w}_down_inject`, w === 'attn' ? 'mix' : 'ffn'), box(`hc_${w}_down`, w === 'attn' ? 'mix' : 'ffn'), box(`hc_${w}_up`, w === 'attn' ? 'mix' : 'ffn'), box(`hc_${w}_fn`, w === 'attn' ? 'mix' : 'ffn'));
+    const back = st(op(`⊕ ${hc} streams`)), budget = hp.sparse_attention_budget || hp.attention_budget;
+    const idx = st(...Object.keys(byShort).filter((k) => /^indexer/.test(k) && !/norm/.test(k)).slice(0, 3).map((k) => box(k, 'mix')), Object.keys(byShort).some((k) => /^indexer/.test(k)) || Ld.type === 'mla' ? op('Indexer', `past ${fmt(budget || 2048)} tokens: the best pieces only`) : '');
+    const eng = Ld.engram ? [st(op('◆ Engram', `a table of ${fmt(hp.engram_rows || 0)} rows`), box('ple_key', 'mix'), box('ple_value', 'mix'), box('ple_conv1d', 'mix'))] : [];
+    mix = Ld.type === 'deltanet' ? chain(...eng, inn('attn'), st(box('attn_qkv_gate', 'mix'), box('attn_qkv', 'mix'), box('attn_gate', 'mix')), st(box('ssm_conv1d', 'mix')), st(op('Gated Δ-rule memory', `${hp.ssm_value_heads} heads · ${hp.ssm_state}×${hp.ssm_state} each`), box('ssm_beta_alpha', 'mix'), box('ssm_alpha', 'mix'), box('ssm_beta', 'mix')), st(box('ssm_norm', 'mix')), st(box('ssm_out', 'mix')))
+      : Ld.type === 'kda' ? chain(...eng, inn('attn'), st(box('attn_norm', 'mix')), st(box('attn_q', 'mix'), box('attn_k', 'mix'), box('attn_v', 'mix')), st(box('ssm_conv1d_q', 'mix'), box('ssm_conv1d_k', 'mix'), box('ssm_conv1d_v', 'mix')), st(op('KDA memory', `${hp.heads} heads · ${hp.kda_head_dim}×${hp.kda_head_dim} each`), box('ssm_f_b', 'mix'), box('ssm_g_b', 'mix')), st(box('attn_output', 'mix')))
+      : Ld.type === 'mla' ? chain(...eng, inn('attn'), st(box('attn_norm', 'mix')), st(box('attn_q_a', 'mix'), box('attn_kv_a_mqa', 'mix')), st(box('attn_q_b', 'mix'), box('attn_k_b', 'mix'), box('attn_v_b', 'mix')), idx, st(op('Latent attention', `${hp.heads} heads · ${hp.kv_rank} numbers kept per word`)), st(box('attn_output', 'mix')))
+      : chain(...eng, inn('attn'), st(box('attn_q', 'mix'), box('attn_k', 'mix'), box('attn_v', 'mix')), idx, st(op('Softmax attention', `GQA ${hp.heads} q / ${hp.kv_heads} kv · RoPE ${hp.rope_dim}d`)), st(box('attn_output', 'mix')));
+    ffnPart = expL(l) ? chain(inn('ffn'), st(box('ffn_norm', 'ffn'), box('ffn_gate_inp', 'ffn'), op('Router', `top ${S.struct.top_k} of ${S.struct.experts}`)), st(box('ffn_gate_exps', 'ffn'), box('ffn_up_exps', 'ffn')), st(op('SwiGLU experts', `${S.struct.experts} × ${fmt(hp.expert_ffn || hp.ffn)} neurons`)), st(box('ffn_down_exps', 'ffn')), st(box('ffn_down_shexp', 'ffn'), op('+ shared expert', 'runs for every word')), back)
+      : chain(inn('ffn'), st(box('ffn_norm', 'ffn')), st(box('ffn_gate', 'ffn'), box('ffn_up', 'ffn')), st(op('SwiGLU', `${fmt(hp.ffn)} neurons, no router`)), st(box('ffn_down', 'ffn')), back);
+  } else if (arch === 'qwen35') {
     mix = Ld.type === 'attn'
       ? [st(box('attn_norm', 'mix')), ar, st(box('attn_q', 'mix'), box('attn_k', 'mix'), box('attn_v', 'mix')), ar, st(box('attn_q_norm', 'mix'), box('attn_k_norm', 'mix')), ar, st(op('Softmax attention', `GQA ${hp.heads} q / ${hp.kv_heads} kv · RoPE ${hp.rope_dim}d · gated`)), ar, st(box('attn_output', 'mix'))]
       : [st(box('attn_norm', 'mix')), ar, st(box('attn_qkv', 'mix'), box('attn_gate', 'mix')), ar, st(box('ssm_conv1d', 'mix')), ar, st(op('Gated Δ-rule recurrence', `${hp.ssm_key_heads} key heads · ${hp.ssm_value_heads} v-heads · state ${hp.ssm_state}`), box('ssm_alpha', 'mix'), box('ssm_beta', 'mix')), ar, st(box('ssm_norm', 'mix')), ar, st(box('ssm_out', 'mix'))];
@@ -685,19 +1040,21 @@ function drawBlock() {
     mix = [st(box('attn_norm', 'mix')), ar, st(box('attn_q', 'mix'), box('attn_k', 'mix'), box('attn_v', 'mix')), ar, st(op('Softmax attention', `GQA ${hp.heads} q / ${hp.kv_heads} kv · RoPE ${hp.rope_dim}d`)), ar, st(box('attn_output', 'mix')), ar, st(op(`× ${hp.residual_scale || 1}`))];
     ffnPart = [st(box('ffn_norm', 'ffn')), ar, st(box('ffn_gate_inp', 'ffn'), op('Router', `top ${S.struct.top_k} of ${S.struct.experts}`)), ar, st(box('ffn_gate_exps', 'ffn'), box('ffn_up_exps', 'ffn')), ar, st(op('SwiGLU experts', `${S.struct.experts} × ${fmt(hp.expert_ffn || hp.ffn)} neurons`)), ar, st(box('ffn_down_exps', 'ffn')), ar, st(op(`× ${hp.residual_scale || 1} ⊕ residual`))];
   }
-  const flow = [...mix, ar, st(op('⊕ residual')), ar, ...ffnPart].join('');
+  // a big model's layer is too long for one line: its two halves are drawn one below the other
+  const flow = BIG() ? `<div class="bflow bfw"><span class="bhalf">${PT('1 · look back', 'mixer')}</span>${[...mix, ar, st(op(`⊕ ${hp.streams || 1} streams`))].join('')}</div><div class="bflow bfw bfl2"><span class="bhalf">${expL(l) ? PT('2 · ask experts', 'moe ffn') : PT('2 · look up', 'ffn')}</span>${ffnPart.join('')}</div>`
+    : `<div class="bflow">${[...mix, ar, st(op('⊕ residual')), ar, ...ffnPart].join('')}</div>`;
   const cols = [];
   for (let r = 0; r < NMIX(); r++) cols.push(compId(l, 'mixer', r));
-  for (let g = 0; g < NFFN(); g++) cols.push(compId(l, 'ffn', g));
+  for (let g = 0; g < LF(l).n; g++) cols.push(compId(l, 'ffn', g));
   const nLab = L ? cols.filter((c) => L[c] && L[c].cat).length : 0;
   const cc = {}; if (L) cols.forEach((c) => { const x = L[c]; if (x && x.cat) cc[x.cat] = (cc[x.cat] || 0) + 1; });
   const top = Object.entries(cc).sort((a, b) => b[1] - a[1]).slice(0, 3);
   const bypass = !!P().frozen['layer:' + l];
-  $('#blockDetail').innerHTML = `<div class="bd-head"><div><h2>Layer ${l} · ${S.struct.arch === 'qwen35' ? (Ld.type === 'attn' ? 'Full attention (gated, GQA)' : 'Gated DeltaNet (linear attention)') : tyN(l)}</h2>
+  $('#blockDetail').innerHTML = `<div class="bd-head"><div><h2>Layer ${l} · ${S.struct.arch === 'qwen35' ? (Ld.type === 'attn' ? 'Full attention (gated, GQA)' : 'Gated DeltaNet (linear attention)') : tyN(l)}${BIG() ? `<span class="muted"> · ${expL(l) ? `${LF(l).n} experts` : `dense: ${LF(l).n} knowledge groups`}${Ld.engram ? ' · <span class="egm">◆</span> engram' : ''}</span>` : ''}</h2>
     <div class="meta">${fmt(Ld.params)} params · ${Ld.tensors.length} tensors${L ? ` · ${nLab}/${cols.length} components labeled · ${top.map(([k, n]) => `<span style="color:${CATC[k]}">${CATN[k]}</span> ${n}`).join(', ')}` : ''}</div></div>
     <div class="tools"><button class="btn sm ${bypass ? 'on' : ''}" data-a="skipL">⤳ ${bypass ? 'Un-bypass' : 'Bypass'} layer</button><button class="btn sm" data-a="wL">▦ Open weights</button><button class="btn sm" data-a="skL">◎ Sweep skills</button></div></div>
-    ${S.plain ? `<div class="pb plainsum" style="padding-top:0">${PL.layerBlurb(Ld.type, l, HP().layers)}</div>` : ''}
-    <div class="bflow">${flow}</div>`;
+    ${S.plain ? `<div class="pb plainsum" style="padding-top:0">${PL.layerBlurb(Ld.type, l, HP().layers, { ffn: BIG() ? LF(l) : null, engram: !!Ld.engram, indexer: BIG() && (Ld.type === 'mla' || Ld.type === 'attn') })}</div>` : ''}
+    ${flow}`;
   $('#blockDetail').onclick = async (e) => {
     const t = e.target.closest('.tbox[data-t]'); if (t) { S.tensor = t.dataset.t; S.wsel = null; S.wgroup = null; go('weights'); return; }
     const b = e.target.closest('[data-a]'); if (!b) return;
@@ -714,16 +1071,17 @@ const trace = {
     return `
     <div class="vhead"><div><h1>Trace</h1><p>Run a chat through the model with hooks on every block. See which heads and neuron clusters fire for each token, and what each layer predicts will come next.</p></div>
       <div class="tools">${S.steer ? `<span class="badge acc">steering: ${CATN[S.steer.cat]} @ L${S.steer.layer} ×${S.steer.k} <a href="#" id="unsteer" style="color:inherit">✕</a></span>` : ''}</div></div>
-    <div class="grid2">
+    <div class="grid2 ${BIG() ? 'tr-big' : ''}">
       <div>
         <div class="panel composer">
           <div class="msg"><span class="who">You</span><textarea class="prompt" id="prompt" rows="2" spellcheck="false">${esc(tr ? tr.prompt : 'Write a Python function that checks whether a number is prime.')}</textarea></div>
-          <div class="composer-bar"><label>Max tokens <input class="inp" id="maxNew" type="number" value="160" min="1" max="1024" style="width:70px"></label><label><input type="checkbox" id="think">Thinking</label><label><input type="checkbox" id="applyFz" ${S.applyFreeze ? 'checked' : ''}>Apply <span id="nFz">${Object.keys(P().frozen).length}</span> freezes</label><span class="spacer"></span><button class="btn primary" id="runTrace">▶ Run trace</button></div>
+          <div class="composer-bar"><label>Max tokens <input class="inp" id="maxNew" type="number" value="${BIG() ? S.maxNew || answerLen(160) : 160}" min="1" max="1024" style="width:70px"></label><label><input type="checkbox" id="think">Thinking</label><label><input type="checkbox" id="applyFz" ${S.applyFreeze ? 'checked' : ''}>Apply <span id="nFz">${Object.keys(P().frozen).length}</span> freezes</label><span class="spacer"></span><button class="btn primary" id="runTrace" ${S.live ? 'disabled' : ''}>${S.live ? '<span class="spin"></span> Running' : '▶ Run trace'}</button>${BIG() ? '<span id="trEst" class="est"></span>' : ''}</div>
         </div>
+        <div id="live">${liveHtml()}</div>
         ${tr ? `
-        <div class="panel"><div class="panel-h"><span>Model output · ${tr.T - tr.n_prompt} tokens</span><span class="r">click any token · ${tr.tps} tok/s · <a href="#" id="togglePrompt" style="color:var(--accent2)">${S.showPrompt ? 'hide' : 'show'} prompt</a></span></div><pre class="tokens" id="tokens"></pre></div>
+        <div class="panel"><div class="panel-h"><span>Model output · ${tr.T - tr.n_prompt} tokens</span><span class="r">click any token · ${BIG() ? paceText(tr) : `${tr.tps} tok/s`} · <a href="#" id="togglePrompt" style="color:var(--accent2)">${S.showPrompt ? 'hide' : 'show'} prompt</a></span></div><pre class="tokens" id="tokens"></pre></div>
         <div class="panel"><div class="panel-h"><span>${term('heatmap', N('Activity heatmap · layer × token'))}</span><span class="r">mean normalized activity of all components${Object.keys(tr.frozen || {}).length ? ' · ❄ = layer has frozen parts' : ''}</span></div><div class="hm-wrap" id="hmWrap"><canvas id="hm"></canvas></div></div>
-        ${MOE() ? `<div class="panel"><div class="panel-h"><span>${term('router', PT('Which experts handled', 'Expert routing for'))} <code id="routeTok" style="text-transform:none"></code></span><span class="r">${PT(`each layer sends the word to ${S.struct.top_k} of its ${S.struct.experts} experts · width = share of the work`, `top-${S.struct.top_k} of ${S.struct.experts} · router weight`)}</span></div><div id="route" class="route"></div>
+        ${MOE() ? `<div class="panel"><div class="panel-h"><span>${term('router', PT('Which experts handled', 'Expert routing for'))} <code id="routeTok" style="text-transform:none"></code></span><span class="r">${PT(`each layer${denseText((x) => ` after ${x.replace('layers ', '')}`)} sends the word to ${S.struct.top_k} of its ${S.struct.experts} experts · width = share of the work`, `top-${S.struct.top_k} of ${S.struct.experts} · router weight`)}</span></div><div id="route" class="route"></div>
           <div class="panel-h" style="border-top:1px solid var(--line)"><span>${PT('How often each expert was used across the whole answer', 'Expert usage over generated tokens')}</span><span class="r">${PT('rows = layers, columns = experts · click a square to inspect it', 'layer × expert · fraction of tokens routed')}</span></div><div class="hm-wrap"><canvas id="usage"></canvas></div></div>`
         : `<div class="panel"><div class="panel-h"><span>${term('dense', PT('Experts', 'Expert routing'))}</span><span class="badge">dense model</span></div><div class="moe-note" style="padding-bottom:12px">${esc(S.struct.name)} is a dense model: every word goes through every part, so there is no expert router to show. Open a mixture-of-experts model (for example <code>granite3.1-moe:1b</code>) to see which experts each word is sent to.</div></div>`}`
         : '<div class="banner">Run a trace to capture activations for every token, layer, head and neuron cluster.</div>'}
@@ -735,7 +1093,10 @@ const trace = {
     </div>`;
   },
   mount() {
-    $('#runTrace').onclick = async () => { await runTrace($('#prompt').value, { max_new: +$('#maxNew').value || 160, think: $('#think').checked }); go('trace'); };
+    // a long run may end while you're looking at another screen: it doesn't pull you back
+    $('#runTrace').onclick = async () => { await runTrace($('#prompt').value, { max_new: +$('#maxNew').value || answerLen(160), think: $('#think').checked }); if (S.view === 'trace' || !BIG()) goKeep('trace'); };
+    const est = () => putEst('#trEst', 'trace', { tokens: +$('#maxNew').value || answerLen(160) }, 'About ');
+    if (BIG()) { $('#maxNew').onchange = (e) => { S.maxNew = Math.max(1, Math.min(1024, Math.round(+e.target.value) || answerLen(160))); e.target.value = S.maxNew; est(); }; est(); }
     $('#prompt').onkeydown = (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) $('#runTrace').click(); };
     $('#applyFz').onchange = (e) => { S.applyFreeze = e.target.checked; };
     const us = $('#unsteer'); if (us) us.onclick = (e) => { e.preventDefault(); S.steer = null; go('trace'); renderStatus(); };
@@ -755,6 +1116,7 @@ function drawRoute() {
   $('#routeTok').textContent = JSON.stringify(tr.pieces[S.tok]);
   let h = '';
   for (let l = 0; l < tr.L; l++) {
+    if (!expL(l)) { h += `<div class="rrow"><span class="mono dim">L${l}</span><div class="rchips"><span class="dim norouter">${PT(`no experts here: all ${LF(l).n} knowledge groups work on every word`, 'dense: no router')}</span></div></div>`; continue; }
     h += `<div class="rrow"><span class="mono dim">L${l}</span><div class="rchips">${routeAt(tr, l, t).map(({ e, w }) => { const id = compId(l, 'ffn', e), lb = labelOf(id), col = lb && lb.cat ? CATC[lb.cat] : '#4a5568'; return `<span class="xchip ${S.sel && S.sel.id === id ? 'on' : ''}" data-id="${id}" style="flex:${(w * 100).toFixed(1)} 1 0;background:${col}${lb && lb.cat ? '55' : ''};border-color:${col}" title="${esc(`Expert ${e} · ${(w * 100).toFixed(0)}% of this layer's work${lb && lb.label ? ' · ' + lb.label : ''}`)}">${e}</span>`; }).join('')}</div></div>`;
   }
   el.innerHTML = h + `<div class="dim" style="font-size:10.5px;padding:6px 2px 0">${PT('Each row is a layer. Every chip is one expert this word was sent to; wider = it did more of the work. Colour = the expert’s label (grey = no clear specialty).', 'Chip width ∝ normalized router weight; colour = expert label.')}</div>`;
@@ -764,16 +1126,16 @@ function drawUsage() {
   const tr = S.trace, cv = $('#usage'); if (!cv || !tr || !tr.route) return;
   if (!tr._route) tr._route = f16(tr.route);
   const E = S.struct.experts, L = tr.L, a = tr.n_prompt - 1, b = tr.T - 1, n = Math.max(1, b - a);
-  const W = Math.max(320, cv.parentElement.clientWidth - 24), lw = 30, cw = (W - lw) / E, ch = Math.max(5, Math.min(9, 240 / L));
-  const c = setupCanvas(cv, W, L * ch + 14); c.font = '9px ui-monospace,monospace';
+  const W = Math.max(320, cv.parentElement.clientWidth - 24), lw = 30, cw = Math.max(E > 128 ? 2 : 0, (W - lw) / E), ch = Math.max(5, Math.min(9, 240 / L));   // hundreds of experts: wider than the panel, which scrolls
+  const c = setupCanvas(cv, lw + E * cw, L * ch + 14); c.font = '9px ui-monospace,monospace';
   const U = new Float32Array(L * E);
-  for (let l = 0; l < L; l++) for (let t = a; t < b; t++) for (let e = 0; e < E; e++) if (tr._route[(l * tr.T + t) * E + e] > 0) U[l * E + e] += 1 / n;
-  for (let l = 0; l < L; l++) { c.fillStyle = '#5a6476'; if (l % 4 === 0 || l === L - 1) c.fillText('L' + l, 0, l * ch + ch); for (let e = 0; e < E; e++) { c.fillStyle = heat(U[l * E + e]); c.fillRect(lw + e * cw, l * ch, Math.max(1, cw - .5), ch - .5); } }
+  for (let l = 0; l < L; l++) if (expL(l)) for (let t = a; t < b; t++) for (let e = 0; e < E; e++) if (tr._route[(l * tr.T + t) * E + e] > 0) U[l * E + e] += 1 / n;
+  for (let l = 0; l < L; l++) { c.fillStyle = '#5a6476'; if (l % 4 === 0 || l === L - 1) c.fillText('L' + l, 0, l * ch + ch); if (!expL(l)) { c.fillStyle = '#141a25'; c.fillRect(lw, l * ch, E * cw - .5, ch - .5); continue; } for (let e = 0; e < E; e++) { c.fillStyle = heat(U[l * E + e]); c.fillRect(lw + e * cw, l * ch, Math.max(1, cw - .5), ch - .5); } }
   c.fillStyle = '#8b95a7'; c.fillText('expert →', lw, L * ch + 11);
   const at = (ev) => { const r = cv.getBoundingClientRect(); return { e: Math.floor((ev.clientX - r.left - lw) / cw), l: Math.floor((ev.clientY - r.top) / ch) }; };
-  cv.onmousemove = (ev) => { const p = at(ev); if (p.e >= 0 && p.e < E && p.l >= 0 && p.l < L) { const lb = labelOf(compId(p.l, 'ffn', p.e)); showTip(ev, `<b>L${p.l} · expert ${p.e}</b><div class="s">used for ${(U[p.l * E + p.e] * 100).toFixed(0)}% of the answer’s words${lb && lb.label ? '<br>' + esc(lb.label) : ''}</div>`); } else hideTip(); };
+  cv.onmousemove = (ev) => { const p = at(ev); if (p.e >= 0 && p.e < E && p.l >= 0 && p.l < L && !expL(p.l)) showTip(ev, `<b>L${p.l}</b><div class="s">no experts in this layer: every knowledge group works on every word</div>`); else if (p.e >= 0 && p.e < E && p.l >= 0 && p.l < L) { const lb = labelOf(compId(p.l, 'ffn', p.e)); showTip(ev, `<b>L${p.l} · expert ${p.e}</b><div class="s">used for ${(U[p.l * E + p.e] * 100).toFixed(0)}% of the answer’s words${lb && lb.label ? '<br>' + esc(lb.label) : ''}</div>`); } else hideTip(); };
   cv.onmouseleave = hideTip;
-  cv.onclick = (ev) => { const p = at(ev); if (p.e >= 0 && p.e < E && p.l >= 0 && p.l < L) select({ type: 'cell', id: compId(p.l, 'ffn', p.e) }); };
+  cv.onclick = (ev) => { const p = at(ev); if (p.e >= 0 && p.e < E && p.l >= 0 && p.l < L && expL(p.l)) select({ type: 'cell', id: compId(p.l, 'ffn', p.e) }); };
 }
 function tokRange() { const tr = S.trace; return S.showPrompt ? [0, tr.T] : [Math.min(tr.n_prompt, tr.T - 1), tr.T]; }
 function drawTokens() {
@@ -836,7 +1198,7 @@ const debug = {
     <div class="vhead"><div><h1>Debugger</h1><p>Break on components, freeze or ablate parts, and step through the recorded forward pass layer by layer. Named components act as debug symbols in conditions, e.g. <code>act(${esc(Object.values(p.symbols)[0] || 'L15.H13')}) &gt; 0.8</code>.</p></div></div>
     <div class="panel dbg-bar">
       <button class="btn" data-d="cont">▶ Continue to next hit</button><button class="btn" data-d="tok">⤼ Step token</button><button class="btn" data-d="layer">↧ Step layer</button><button class="btn" data-d="back">↥ Step back</button><button class="btn" data-d="restart">↺ Restart</button>
-      <div class="dbg-status"><span class="pulse"></span>Paused · token ${c.t} <code>${esc(JSON.stringify(tr.pieces[c.t]))}</code> · layer ${c.l} (${tyN(c.l)}) · trace “${esc(tr.prompt.slice(0, 28))}”</div>
+      <div class="dbg-status"><span class="pulse"></span>Paused · token ${c.t} <code>${esc(JSON.stringify(tr.pieces[c.t]))}</code> · layer ${c.l}${BIG() ? `: ${tyN(c.l)}` : ` (${tyN(c.l)})`} · trace “${esc(tr.prompt.slice(0, 28))}”</div>
     </div>
     <div class="dbg-grid">
       <div>
@@ -941,8 +1303,10 @@ function diffHtml() {
     <div class="kpis"><div class="kpi"><b>${d.kl.toFixed(3)} nats</b><span>${term('kl', PT('how different the predictions got', 'KL (patched ‖ baseline)'))}</span></div><div class="kpi"><b>${(d.top1_agree * 100).toFixed(0)}%</b><span>${term('top1', PT('same top choice', 'top-1 agreement'))}</span></div><div class="kpi"><b>${d.changed} / ${d.n}</b><span>tokens changed</span></div></div>`;
 }
 async function runDiff() {
+  const n = answerLen(120);
+  if (!await askTime('Run the diff', `The prompt is answered twice, with and without your changes (up to ${n} words each), and the two answers are compared.`, [['trace', { tokens: n }, 2]], {}, 'Run diff')) return;
   const btn = $('#runDiff'); btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Running';
-  try { const fz = P().frozen; const d = await api('/compare', { prompt: S.trace.prompt, frozen: fz, steer: S.steer ? [S.steer] : [], max_new: 120 }); d.frozen = fz; d.steer = !!S.steer; S.diff = d; } catch (e) { toast(e.message, true); }
+  try { const fz = P().frozen; const d = await follow(await api('/compare', { prompt: S.trace.prompt, frozen: fz, steer: S.steer ? [S.steer] : [], max_new: n, ...(BIG() ? { stream: true } : {}) }), 'Output diff'); if (d) { d.frozen = fz; d.steer = !!S.steer; S.diff = d; } } catch (e) { if (!e.told) toast(e.message, true); }
   if ($('#diff')) $('#diff').innerHTML = diffHtml();
   btn.disabled = false; btn.textContent = 'Run diff on this prompt';
 }
@@ -958,10 +1322,10 @@ const skills = {
     return `
     <div class="vhead"><div><h1>Capability profile</h1><p>Probe suites measure what the model is good at (multiple choice, scored by log-probability). The map shows where each skill lives: selectivity from labeling, or the causal drop when each layer is bypassed (layer sweep).</p></div>
       <div class="tools"><button class="btn primary" id="runProfile">▶ Run profile${Object.keys(P().frozen).length ? ' (baseline + freezes)' : ''}</button></div></div>
-    <div id="jobBanner">${jobHtml()}</div>
-    <div class="grid2" style="grid-template-columns:minmax(330px,.85fr) minmax(0,1.3fr)">
+    <div id="jobBanner" class="jobline">${jobHtml()}</div>
+    <div class="grid2 sk-grid">
       <div class="panel"><div class="panel-h"><span>${term('probe', N('Capability radar'))}</span><span class="radar-legend"><span><i style="border-color:#5ee1c9"></i>baseline</span>${prof && Object.keys(K.results.frozen || {}).length ? `<span><i style="border-color:#f2768e;border-top-style:dashed"></i>with ${Object.keys(K.results.frozen).length} freezes</span>` : ''}</span></div>
-        <div class="pb" style="display:flex;justify-content:center">${prof ? '<svg id="radar" width="420" height="330" viewBox="-20 0 420 330" style="max-width:100%;height:auto"></svg>' : '<div class="empty">Run the profile to score each skill (~25 s).</div>'}</div></div>
+        <div class="pb" style="display:flex;justify-content:center">${prof ? '<svg id="radar" width="420" height="330" viewBox="-20 0 420 330" style="max-width:100%;height:auto"></svg>' : `<div class="empty">Run the profile to score each skill${BIG() ? '.<br><span id="skEst"></span>' : ' (~25 s).'}</div>`}</div></div>
       <div class="panel"><div class="panel-h"><span>${PT('Which layers each skill depends on', 'Where skills live')} · ${sweep ? term('sweep', PT('measured by skipping layers', 'layer sweep (causal)')) : term('zscore', PT('how specialised each layer is', 'selectivity by layer'))}</span><span class="r">click a row · <a href="#" id="runSweep" style="color:var(--accent2)">${PT('measure it properly: skip each layer for', 'run layer sweep for')} ${esc(sk.name)}</a></span></div>
         <div class="hm-wrap" id="smWrap">${K.map ? '<canvas id="skillmap"></canvas>' : '<div class="empty">Label the model to see where skills live.</div>'}</div>
         <div class="panel-h" style="border-top:1px solid var(--line)"><span>Most responsible for <span style="color:${CATC[sk.cat]}">${esc(sk.name)}</span></span><span><button class="btn sm" id="verify" title="Turn these parts off and re-run every quiz">${PT('Prove it: turn them off', 'Verify by ablation')}</button> <button class="btn sm primary" id="isolate">Isolate as module →</button></span></div>
@@ -976,14 +1340,16 @@ const skills = {
     if (!S.skills) return;
     if ($('#radar')) drawRadar();
     if ($('#skillmap')) drawSkillMap();
-    $('#runProfile').onclick = () => runJob(api('/skills/run', { mode: 'profile' }), 'Skill profile', async () => { await loadSkills(); go('skills'); });
+    const nf = Object.keys(P().frozen).length ? 2 : 1;
+    putEst('#skEst', 'skills', { mode: 'profile', frozen: nf - 1 }, 'It takes ');
+    $('#runProfile').onclick = async () => await askTime('Run the skill profile', `Periscope asks the model ${Object.values(S.skills.probes).reduce((a, x) => a + x.n, 0)} short multiple-choice questions${nf === 2 ? ', once as it is and once with your frozen parts' : ''}.`, 'skills', { mode: 'profile', frozen: nf - 1 }, 'Run profile') && runJob(api('/skills/run', { mode: 'profile' }), 'Skill profile', async () => { await loadSkills(); go('skills'); });
     $('#main').onclick = async (e) => {
       const r = e.target.closest('.sk-row'); if (r) { S.skill = r.dataset.k; S.verify = null; go('skills'); return; }
-      if (e.target.id === 'runSweep') { e.preventDefault(); runJob(api('/skills/run', { mode: 'sweep', skill: S.skill }), 'Layer sweep', async () => { await loadSkills(); go('skills'); }); return; }
+      if (e.target.id === 'runSweep') { e.preventDefault(); if (!await askTime(`Skip each layer once, for ${S.skills.probes[S.skill].name}`, `The ${S.skills.probes[S.skill].name} quiz runs ${HP().layers + 1} times: once normally, then once with each layer left out.`, 'skills', { mode: 'sweep', skill: S.skill }, 'Start')) return; runJob(api('/skills/run', { mode: 'sweep', skill: S.skill }), 'Layer sweep', async () => { await loadSkills(); go('skills'); }); return; }
       const f = e.target.closest('[data-fz]'); if (f) { await toggleFreeze(f.dataset.fz); go('skills'); return; }
       const c = e.target.closest('.fired-row'); if (c) { select({ type: 'cell', id: c.dataset.id }); return; }
       const comps = (S.skills.components[S.skill] || []).slice(0, 8).map((x) => x.id);
-      if (e.target.id === 'verify') runJob(api('/skills/run', { mode: 'verify', components: comps }), 'Ablation check', async (j) => { S.verify = { skill: S.skill, ...j.result }; go('skills'); });
+      if (e.target.id === 'verify' && await askTime('Turn these parts off and test again', `Every quiz runs twice: normally, and with the top ${comps.length} parts switched off.`, 'skills', { mode: 'verify' }, 'Start')) runJob(api('/skills/run', { mode: 'verify', components: comps }), 'Ablation check', async (j) => { S.verify = { skill: S.skill, ...j.result }; go('skills'); });
       if (e.target.id === 'isolate') { const name = `${S.skill}-module`; await api('/modules', { name, components: comps, source: `skills:${S.skill}` }); await refreshStruct(); S.module = name; S.targets = null; go('transplant'); toast(`Module “${name}” created from ${comps.length} components`); }
     };
   },
@@ -1017,7 +1383,7 @@ function drawSkillMap() {
     for (let l = 0; l < L; l++) { c.fillStyle = heat(row[l]); c.fillRect(lw + l * cw, i * rh, cw - 1, rh - 2); }
     if (k === S.skill) { c.strokeStyle = '#fff'; c.strokeRect(lw - .5, i * rh - .5, L * cw, rh - 1); }
   });
-  c.font = '9px ui-monospace,monospace'; c.fillStyle = '#5a6476'; for (let l = 0; l < L; l += 4) c.fillText('L' + l, lw + l * cw, H - 3);
+  c.font = '9px ui-monospace,monospace'; c.fillStyle = '#5a6476'; for (let l = 0; l < L; l += 4) { const t = 'L' + l; c.fillText(t, Math.min(lw + l * cw, W - c.measureText(t).width - 1), H - 3); }
   cv.onclick = (e) => { const r = cv.getBoundingClientRect(), i = Math.floor((e.clientY - r.top) / rh); if (keys[i]) { S.skill = keys[i]; S.verify = null; go('skills'); } };
   cv.onmousemove = (e) => { const r = cv.getBoundingClientRect(), i = Math.floor((e.clientY - r.top) / rh), l = Math.floor((e.clientX - r.left - lw) / cw); if (keys[i] && l >= 0 && l < L) { const k = keys[i]; const sw = sweeps[k]; showTip(e, `<b>${esc(K.probes[k].name)} · L${l}</b><div class="s">${sw ? `bypassing this layer changes the margin by ${(-sw.drop[l]).toFixed(2)}` : `selectivity ${(K.map[k][l] * 100).toFixed(0)}% of peak`}</div>`); } else hideTip(); };
   cv.onmouseleave = hideTip;
@@ -1043,6 +1409,7 @@ const transplant = {
     <div class="vhead"><div><h1>Transplant</h1><p>Package a skill’s components into a module, then reapply it: patch it into another model with the same shapes, amplify it in a copy of this one, or steer at runtime. Each result is checked with the probes before you export it.</p></div>
       <div class="tools">${names.length ? `<select id="modSel">${names.map((n) => `<option ${n === S.module ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>` : ''}</div></div>
     ${!mod ? '<div class="banner"><div class="grow">No modules yet. In Skills, pick a skill and click “Isolate as module”.</div><button class="btn primary" id="goSkills">Go to Skills</button></div>' : `
+    ${BIG() ? `<div class="note" style="margin:0 0 12px">On ${esc(S.struct.name)}, the quickest ways to try a module are <b>Steering</b> here, or turning its parts up or down with ❄ in Debug: both work while the model runs and write nothing. Building writes a whole new model file${wsPlanBytes() ? ` of about ${wsGB(wsPlanBytes())}` : ''}.</div>` : ''}
     <div class="tp">
       <div class="panel mod-card"><div class="step">1 · Source module</div><h3>${esc(S.module)}</h3><div class="muted">from ${esc(S.struct.name)} · ${esc(mod.source || '')}</div>
         <div class="mini-stack" style="grid-template-columns:repeat(${HP().layers},1fr)">${Array.from({ length: HP().layers }, (_, l) => `<i style="background:${layers.has(l) ? '#7bd88f' : '#1a212c'}"></i>`).join('')}</div>
@@ -1057,12 +1424,13 @@ const transplant = {
       <div class="panel"><div class="pb" style="padding-bottom:6px"><div class="step">3 · Target model</div></div>
         ${S.method === 'steer' ? `<div class="tgt on"><div><b>${esc(S.struct.name)}</b><span>runtime steering on the loaded model</span></div><span class="badge ok">live</span></div>` :
         tgts.length ? tgts.map((t) => { const o = t.methods[S.method]; return `<div class="tgt ${t.name === S.target ? 'on' : ''} ${o !== 'ok' ? 'no' : ''}" data-t="${esc(t.name)}"><div><b>${esc(t.name)}</b><span>${esc(t.arch || '?')} · ${t.layers || '?'} layers · d_model ${t.d_model || '?'}${t.experts ? ' · MoE' : ''}</span></div><span class="badge ${o === 'ok' ? 'ok' : o === 'approx' ? 'warn' : 'bad'}">${o === 'ok' ? 'compatible' : o === 'approx' ? 'approximate' : o === 'planned' ? 'planned' : 'not compatible'}</span></div>`; }).join('') : '<div class="empty"><span class="spin"></span></div>'}
-        <div class="note" style="margin-top:4px">Only models already pulled in Ollama are listed. Pull a same-family model (e.g. a fine-tune of the same base model) to patch modules into it.</div></div>
+        <div class="note" style="margin-top:4px">${BIG() ? 'A weight patch needs a target with exactly the same shapes: a fine-tune of this very model.' : 'Only models already pulled in Ollama are listed. Pull a same-family model (e.g. a fine-tune of the same base model) to patch modules into it.'}</div></div>
     </div>
     <div class="panel"><div class="panel-h"><span>4 · Build & validate</span></div>
       ${S.method === 'steer' ? `<div class="pb">Steering is applied live: turn it on, then run a trace or a skill profile to see the effect.<div style="margin-top:10px;display:flex;gap:8px"><button class="btn primary" id="steerOn">${S.steer ? 'Update steering' : 'Turn steering on'}</button>${S.steer ? '<button class="btn" id="steerOff">Turn off</button>' : ''}<button class="btn" id="steerTry">Try in Trace →</button></div></div>`
-      : `<div class="pb" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">New Ollama model name <input class="inp" id="outName" value="${esc((S.target || S.struct.name).split(':')[0])}-${esc(S.module)}${S.method === 'amplify' ? '-x' + S.ampK : ''}:latest" style="font-family:var(--mono);width:340px"><button class="btn primary" id="build" ${S.target && tgts.find((t) => t.name === S.target && t.methods[S.method] === 'ok') ? '' : 'disabled style="opacity:.4"'}>Build & register with Ollama</button></div>
-        ${S.buildRes ? `<div class="note">Built <span class="mono">${esc(S.buildRes.ollama)}</span> (${S.buildRes.tensors} tensors patched) → <span class="mono">${esc(S.buildRes.path)}</span>. Open it from the model picker to profile it, or <code>ollama run ${esc(S.buildRes.ollama)}</code>.</div>` : ''}
+      : `<div class="pb" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${BIG() ? 'Name of the copy' : 'New Ollama model name'} <input class="inp" id="outName" value="${esc((S.target || S.struct.name).split(':')[0])}-${esc(S.module)}${S.method === 'amplify' ? '-x' + S.ampK : ''}${BIG() ? '' : ':latest'}" style="font-family:var(--mono);width:340px"><button class="btn primary" id="build" ${S.target && tgts.find((t) => t.name === S.target && t.methods[S.method] === 'ok') ? '' : 'disabled style="opacity:.4"'}>${BIG() ? `Write a full copy${wsPlanBytes() ? ` (${wsGB(wsPlanBytes())})` : ''}` : 'Build & register with Ollama'}</button></div>
+        ${S.buildRes && !S.buildRes.ollama ? `<div class="note">Built ${S.buildRes.tensors != null ? `(${S.buildRes.tensors} tensors patched) ` : ''}→ <span class="mono">${esc(S.buildRes.path)}</span>. Open it from the model picker to profile it.</div>` : ''}
+        ${S.buildRes && S.buildRes.ollama ? `<div class="note">Built <span class="mono">${esc(S.buildRes.ollama)}</span> (${S.buildRes.tensors} tensors patched) → <span class="mono">${esc(S.buildRes.path)}</span>. Open it from the model picker to profile it, or <code>ollama run ${esc(S.buildRes.ollama)}</code>.</div>` : ''}
         <div class="note">Moving a skill between models is an open research problem. A weight patch between fine-tunes of the same base usually transfers part of the behaviour. Across architectures, distillation is the only reliable route. Always re-run the Skills profile on the result.</div>`}</div>`}`;
   },
   mount() {
@@ -1083,8 +1451,8 @@ const transplant = {
       if (e.target.id === 'steerTry') { S.steer = { ...S.steerCfg }; renderStatus(); go('trace'); }
       if (e.target.id === 'build') {
         const b = e.target; b.disabled = true; b.innerHTML = '<span class="spin"></span> Building (writes a full GGUF copy)…';
-        try { S.buildRes = await api('/transplant/build', { module: S.module, target: S.target, method: S.method, k: S.ampK, out_name: $('#outName').value.trim() }); toast('Registered ' + S.buildRes.ollama); }
-        catch (er) { toast(er.message, true); }
+        try { S.buildRes = await follow(await api('/transplant/build', { module: S.module, target: S.target, method: S.method, k: S.ampK, out_name: $('#outName').value.trim() }), 'Building'); toast(S.buildRes.ollama ? 'Registered ' + S.buildRes.ollama : 'Built ' + S.buildRes.path); }
+        catch (er) { if (!er.told) toast(er.message, true); }
         go('transplant');
       }
     };
@@ -1093,6 +1461,8 @@ const transplant = {
 
 /* =================================================================== STRANDS */
 const ago = (t) => { const s = Date.now() / 1000 - t; return s < 90 ? 'just now' : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`; };
+// A variant's training makes a strand too: the list read before it is out of date, on Strands and in Weights' export.
+function strandsChanged() { S.strands = null; if (S.view === 'strands') loadStrands(); else if (S.view === 'weights' && BIG()) loadStrands().then(() => goKeep('weights')); }
 async function loadStrands() { try { S.strands = await api('/strands'); } catch (e) { toast(e.message, true); S.strands = { strands: [], documents: [], captures: [], status: {}, settings: { reader: {} } }; } renderStatus(); if (S.view === 'strands') go('strands'); }
 function strandDetail() {
   const d = S.strandSel && S.strandSel.detail; if (!d) return '';
@@ -1110,9 +1480,9 @@ function strandDetail() {
       ${here.key ? `<button class="btn ${isLive ? 'on' : 'primary'}" data-sa="live">${isLive ? 'Live ✓ (update strength)' : 'Run it live'}</button>
         ${isLive ? '<button class="btn" data-sa="off">Turn off</button>' : ''}
         <span class="muted">strength <input class="inp" id="strandK" type="number" step="0.25" min="0" max="3" value="${S.strandK}" style="width:62px"></span>
-        <button class="btn" data-sa="merge" title="Write the delta into the weights as an edit: the Weights screen shows it, Export saves a new GGUF/Ollama model">Merge into the weights</button>
+        <button class="btn" data-sa="merge" title="Write the delta into the weights as an edit: the Weights screen shows it, Export saves ${BIG() ? 'it as a small adapter, or a full copy' : 'a new GGUF/Ollama model'}">Merge into the weights</button>
         ${merged ? '<button class="btn" data-go-weights="1">Export from Weights →</button>' : ''}`
-      : `<button class="btn primary" data-sa="refit">Re-fit on ${esc(S.struct.name)}</button><span class="muted">Learns a delta for this model from the strand's own evidence.</span>`}
+      : `<button class="btn primary" data-sa="refit">Re-fit on ${esc(S.struct.name)}</button><span class="muted">Learns a delta for this model from the strand's own evidence. <span id="rfEst"></span></span>`}
       <span class="spacer" style="flex:1"></span>
       <button class="btn" data-sa="export">Export .strand</button><button class="btn" data-sa="delete">Delete</button>
     </div>
@@ -1123,6 +1493,7 @@ function strandDetail() {
     <div class="muted" style="margin-bottom:6px">${PT('How hard the accepted answers pull on each layer’s outputs (a gradient probe). The strand was trained where the bars are green.', 'Normalised ‖∂L/∂B‖ per projection (gradient probe, zero delta); green = trained.')}</div>
     <div style="display:grid;grid-template-columns:repeat(${Math.max(1, sal.length)},1fr);gap:2px;align-items:end;height:70px">${sal.map(([n, v]) => `<i title="${esc(n)} · ${(v * 100).toFixed(0)}%" style="display:block;height:${Math.max(3, v * 70)}px;background:${targets.has(n) ? '#7bd88f' : '#2a3342'}"></i>`).join('')}</div>
     ${(an.components || []).length ? `<div class="muted" style="margin:12px 0 6px">${PT('Parts most active while writing the accepted answers (compared with reading the question)', 'Top components by target/context activation lift')}</div><div style="display:flex;flex-wrap:wrap;gap:5px">${an.components.slice(0, 12).map((c) => `<span class="badge" data-sel="${esc(c.id)}" style="cursor:pointer" title="×${c.lift}">${esc(symName(c.id) || c.id)}${c.label ? ' · ' + esc(c.label) : ''}</span>`).join('')}</div>` : ''}
+    ${BIG() && fit && fit.training && fit.training.text ? `<div class="note" style="margin:12px 0 0">${esc(fit.training.text)}${fit.training.stopped ? ' Build it again with the same evidence and settings to go on from there.' : ''}</div>` : ''}
     ${curve.length ? `<div class="muted" style="margin:12px 0 4px">Training loss (${curve.length} steps): ${curve[0]} → ${curve[curve.length - 1]}</div>` : ''}
     <div class="muted" style="margin-top:10px">Fitted on: ${fits.map(([k, f]) => `<span class="badge">${esc(f.signature.name)} · ${esc(f.how)} · r${f.rank}</span>`).join(' ')}</div>
   </div></div>`;
@@ -1135,6 +1506,7 @@ const strands = {
     return `
     <div class="vhead"><div><h1>Strands</h1><p>${PT('Weights learned from what you actually accepted. Pick conversations Vision recorded (where you said “that’s it” or corrected the model) and PDFs, and Periscope works out where in the model that behaviour lives, trains a small weight change there, and keeps it as a strand you can switch on, merge into the weights, or carry to another model.', 'LoRA deltas fitted on accepted Vision turns (SFT) and corrected→accepted pairs (DPO), with target projections picked by a gradient probe; portable across same-shape models, re-fitted from stored evidence elsewhere.')}</p></div>
       <div class="tools"><button class="btn" id="strandImport">Open a .strand…</button><button class="btn" id="strandRefresh">Refresh</button></div></div>
+    <div id="jobBanner" class="jobline">${jobHtml()}</div>
     <div class="tp" style="grid-template-columns:1fr 1fr">
       <div class="panel"><div class="panel-h"><span>1 · Conversations from Vision</span><span class="r">${caps.length} capture${caps.length === 1 ? '' : 's'}</span></div><div class="pb">
         ${caps.length ? caps.map((c) => `<label class="tgt ${pick.captures.has(c.path) ? 'on' : ''}" style="cursor:pointer"><input type="checkbox" data-cap="${esc(c.path)}" ${pick.captures.has(c.path) ? 'checked' : ''} style="margin-right:8px"><div style="flex:1"><b>${esc(c.title)}</b><span>${esc(c.model || '?')} · ${c.episodes} turns · ${c.verdicts.accepted || 0} accepted · ${c.pairs} corrected→accepted · ${ago(c.modified)}</span></div></label>`).join('')
@@ -1153,12 +1525,13 @@ const strands = {
     </div>
     <div class="panel"><div class="panel-h"><span>3 · Build a strand on ${esc(S.struct.name)}</span><span class="r">${pick.captures.size + pick.sources.size} selected</span></div><div class="pb" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
       <input class="inp" id="strandName" placeholder="Name (e.g. “my code review taste”)" style="width:280px">
-      <span class="muted">rank <input class="inp" id="strandRank" type="number" value="8" min="1" max="64" style="width:56px"></span>
-      <span class="muted">steps <input class="inp" id="strandSteps" type="number" value="60" min="5" max="2000" style="width:68px"></span>
+      <span class="muted">rank <input class="inp" id="strandRank" type="number" value="${BIG() ? 16 : 8}" min="1" max="64" style="width:56px"></span>
+      <span class="muted">steps <input class="inp" id="strandSteps" type="number" ${BIG() ? `value="${esc(S.strandSteps || '')}" placeholder="auto" title="Empty: 40 to 300, by how much evidence there is"` : 'value="60"'} min="5" max="2000" style="width:68px"></span>
       <span class="muted">learning rate <input class="inp" id="strandLr" value="3e-4" style="width:70px"></span>
       <label class="muted"><input type="checkbox" id="strandUnrated"> include unrated turns (weak)</label>
       <button class="btn primary" id="strandBuild" ${pick.captures.size + pick.sources.size ? '' : 'disabled style="opacity:.4"'}>Analyse & train</button>
-      <div class="note" style="width:100%">Training runs on this computer with Periscope's own copy of the model (the base weights stay frozen; only a small low-rank delta is learned). A 1–4B model takes minutes; it shows progress in the status bar.</div>
+      ${BIG() ? `<div class="estbox" style="width:100%"><span id="sbEst"></span></div>` : ''}
+      <div class="note" style="width:100%">Training runs on this computer with Periscope's own copy of the model (the base weights stay frozen; only a small low-rank delta is learned). ${BIG() ? 'Every step passes through all of this model’s weights and learns from up to 8 examples at once, so fewer steps means less waiting. Leave steps empty and Periscope picks 40 to 300. You see the time left while it runs. If you stop it, you keep what it learned so far, and building again with the same evidence and settings goes on from there. The result is a small change of a few dozen MB: export it from Weights as an adapter and your model file stays as it is. ' + BIG_UNTRIED : 'A 1–4B model takes minutes; it shows progress in the status bar.'}</div>
     </div></div>
     <div class="panel"><div class="panel-h"><span>Your strands</span><span class="r">${list.length}</span></div><div class="pb">
       ${list.length ? list.map((x) => { const live = R.status.live && R.status.live.id === x.id; return `<div class="tgt ${S.strandSel && S.strandSel.id === x.id ? 'on' : ''}" data-strand="${esc(x.id)}" style="cursor:pointer"><div><b>${esc(x.name)}</b><span>${x.evidence.examples} examples · fitted on ${Object.values(x.fits || {}).map((f) => esc(f.signature.name)).join(', ')} · ${ago(x.updated || x.created)}</span></div>${live ? '<span class="badge ok">live</span>' : ''}</div>`; }).join('') : '<div class="muted">None yet: pick some evidence above and build one.</div>'}
@@ -1167,6 +1540,17 @@ const strands = {
   },
   mount() {
     const reload = async () => { await loadStrands(); };
+    // steps left empty on a big model: the engine picks them by the same rule (three rounds, eight examples a step)
+    const asked = () => +($('#strandSteps') || {}).value || (BIG() ? 0 : 60);
+    const est = () => {
+      if (!BIG()) return;
+      const w = ($('#strandUnrated') || {}).checked, pk = S.strandPick, d = S.strandSel && S.strandSel.detail;
+      const n = (S.strands.captures || []).filter((c) => pk.captures.has(c.path)).reduce((s, c) => s + (c.verdicts.accepted || 0) + (c.verdicts.corrected || 0) + (w ? c.verdicts.unrated || 0 : 0), 0) + (S.strands.documents || []).filter((x) => pk.sources.has(x.id)).reduce((s, x) => s + (x.pages || 0) + (x.qa || 0), 0);
+      const plan = (k) => { const s = asked() || clamp(Math.ceil((3 * k) / 8), 40, 300); return [s, [['saliency', {}], ['train', { steps: s, tokens: 256 * clamp(k, 1, 8) }]]]; };
+      const [s1, q1] = plan(n), [s2, q2] = plan(d ? d.evidence.examples : n);
+      putEst('#sbEst', q1, {}, `Finding where it lives and training for about ${s1} steps: `); putEst('#rfEst', q2, {}, `About ${s2} steps, `);
+    };
+    if ($('#strandSteps')) { $('#strandSteps').oninput = () => { if (BIG()) S.strandSteps = $('#strandSteps').value; est(); }; $('#strandUnrated').addEventListener('change', est); est(); }
     const showStrand = async (id) => { try { S.strandSel = { id, detail: await api(`/strands/${id}`) }; } catch (e) { toast(e.message, true); } go('strands'); };
     $('#main').onchange = (e) => {
       const c = e.target.dataset.cap, sr = e.target.dataset.src;
@@ -1187,7 +1571,7 @@ const strands = {
       }
       const ds = t.closest('[data-del-src]'); if (ds) { e.preventDefault(); await api(`/strands/documents/${ds.dataset.delSrc}/delete`, {}); S.strandPick.sources.delete(ds.dataset.delSrc); return reload(); }
       if (t.id === 'strandBuild') {
-        const body = { name: $('#strandName').value.trim(), captures: [...S.strandPick.captures], sources: [...S.strandPick.sources], rank: +$('#strandRank').value || 8, steps: +$('#strandSteps').value || 60, lr: +$('#strandLr').value || 3e-4, include_unrated: $('#strandUnrated').checked };
+        const body = { name: $('#strandName').value.trim(), captures: [...S.strandPick.captures], sources: [...S.strandPick.sources], rank: +$('#strandRank').value || (BIG() ? 16 : 8), ...(asked() ? { steps: asked() } : {}), lr: +$('#strandLr').value || 3e-4, include_unrated: $('#strandUnrated').checked };
         runJob(api('/strands/build', body), 'Building strand', async (j) => { await reload(); if (j.result) showStrand(j.result.id); });
         toast('Analysing the evidence, then training… you can keep exploring.');
         return;
@@ -1205,11 +1589,11 @@ const strands = {
           if (a === 'merge') await refreshStruct();
           await reload(); return showStrand(id);
         }
-        if (a === 'refit') { runJob(api(`/strands/${id}/refit`, { steps: +($('#strandSteps') || {}).value || 60 }), 'Re-fitting strand', async () => { await reload(); showStrand(id); }); return; }
-        if (a === 'try') { const prompt_ = $('#strandPrompt').value.trim(); if (!prompt_) return; t.disabled = true; t.innerHTML = '<span class="spin"></span> Asking twice…'; S.strandTry = { id, ...(await api(`/strands/${id}/try`, { prompt: prompt_, k: S.strandK })) }; return go('strands'); }
+        if (a === 'refit') { runJob(api(`/strands/${id}/refit`, asked() ? { steps: asked() } : {}), 'Re-fitting strand', async () => { await reload(); showStrand(id); }); return; }
+        if (a === 'try') { const prompt_ = $('#strandPrompt').value.trim(); if (!prompt_) return; const n = answerLen(120); if (!await askTime('Ask with and without the strand', `The question is answered twice, up to ${n} words each.`, [['trace', { tokens: n }, 2]], {}, 'Ask twice')) return; t.disabled = true; t.innerHTML = '<span class="spin"></span> Asking twice…'; S.strandTry = { id, ...(await follow(await api(`/strands/${id}/try`, { prompt: prompt_, k: S.strandK, ...(BIG() ? { max_new: n } : {}) }), 'Asking twice')) }; return go('strands'); }
         if (a === 'export') { const r = await api(`/strands/${id}/export`, {}); toast('Saved ' + r.path); if (window.periscope && window.periscope.revealPath) window.periscope.revealPath(r.path); return; }
         if (a === 'delete') { if (!confirm('Delete this strand and every fit of it?')) return; await api(`/strands/${id}/delete`, {}); S.strandSel = null; return reload(); }
-      } catch (er) { toast(er.message, true); go('strands'); }
+      } catch (er) { if (!er.told) toast(er.message, true); go('strands'); }
     };
   },
 };
@@ -1243,6 +1627,8 @@ function wsInit() {
     plan: null, planErr: null, planBusy: false, planFor: '', explain: null, explainBusy: false, explainTok: null,
     name: '', nameTouched: false, register: localStorage.getItem('periscope.ws.register') !== '0', force: false,
     build: null, form: null, last: null,
+    way: null,   // for the two big models: how the variant is made ('local-lora', 'retrieval', 'external-lora'); null: the engine's first choice
+    big: { steps: null, questions: null, godot_tasks: null },   // training an adapter here: how long, and how much is asked to judge it
     // consentFor: the reader signature (wsBookPrivacy().sig) the person ticked "send these pages" for; any change of
     // reader, teacher or target pack makes it stale. refused: the engine refused a reader the screen thought local.
     book: { target: '', newName: '', paths: '', consentFor: null, refused: null },
@@ -1569,15 +1955,19 @@ function wsPart(name) {
   const sel = id && typeof a.selectionStart === 'number' ? [a.selectionStart, a.selectionEnd] : null;
   el.innerHTML = WS_HTML[name]();
   if (name === 'helpers') wsHpRestore();
-  if (id) { const b = document.getElementById(id); if (b) { b.focus(); if (sel && b.setSelectionRange) { try { b.setSelectionRange(sel[0], sel[1]); } catch (_) { /* not a text field */ } } } }
+  if (id) { const b = document.getElementById(id); if (b) { b.focus(); if (b.dataset.wsbig) wsCaretEnd(b); if (sel && b.setSelectionRange) { try { b.setSelectionRange(sel[0], sel[1]); } catch (_) { /* not a text field */ } } } }
 }
-function wsRefresh() { if (S.view !== 'workshop') return; WS_PARTS.forEach(wsPart); const b = $('#jobBanner'); if (b) b.innerHTML = jobHtml(); }
+function wsRefresh() { if (S.view !== 'workshop') return; WS_PARTS.forEach(wsPart); const b = $('#jobBanner'); if (b) { b.innerHTML = ''; paintJobs(); } }
 // Called from runJob's poll: live progress on the buttons that started a job.
 function wsTick() {
   for (const el of document.querySelectorAll('#main [data-wsjob]')) {
     const id = S.ws.running[el.dataset.wsjob], j = id && S.jobs[id];
-    if (j) { el.disabled = true; el.innerHTML = `<span class="spin"></span> ${esc(el.dataset.busy || 'Working')} ${Math.round((j.progress || 0) * 100)}%`; }
+    if (j) { el.disabled = true; el.innerHTML = `<span class="spin"></span> ${esc(el.dataset.busy || 'Working')} ${Math.round((j.progress || 0) * 100)}%${etaText(j) ? ` · ${etaText(j)}` : ''}`; }
   }
+  // the build can take hours: what it is doing, the time left and Stop, next to its button
+  const bj = $('#wsBuildJob'), b = S.jobs[S.ws.running.build]; if (!bj) return;
+  const row = bj.querySelector('[data-job]');
+  if (!b || !canStop(b)) bj.innerHTML = ''; else if (row && row.dataset.job === String(b.id)) paintRow(row, b); else bj.innerHTML = jobRow(b);
 }
 const wsBusy = (kind) => { const id = S.ws.running[kind]; return id === 'starting' || !!(id && S.jobs[id]); };
 const wsBusyAny = (prefix) => Object.keys(S.ws.running).some((k) => k.startsWith(prefix) && wsBusy(k));
@@ -1594,23 +1984,55 @@ function wsJob(start, label, kind, onDone, onFail) {
       delete W.running[kind];
       let shown = false;
       try { if (onFail) shown = await onFail(e); } catch (er) { console.error(er); }
-      if (!shown) W.last = { title: `${label} failed`, error: e.message };
+      if (!shown && !e.stopped) W.last = { title: `${label} failed`, error: e.message };   // stopping it was your choice, not a failure
       wsRefresh();
     });
   wsRefresh();
+}
+
+/* ---- how a variant of the open file is made. Qwen4 and GLM-5.3-Flash run piece by piece from the drive, so they get an
+   adapter (variant.py's "local-lora") instead of a whole new file, and it takes long enough to choose with the numbers. */
+const wsPlanModel = () => (S.ws.plan && S.ws.plan.model) || {};
+const wsWays = () => (S.ws.plan && Array.isArray(S.ws.plan.methods) ? S.ws.plan.methods : []);
+// without a plan yet (it needs a pack), the model list says it: Periscope trains the big models it can open
+const wsOffersLocal = () => { const m = wsModelInfo(); return S.ws.plan ? wsWays().includes('local-lora') : !!(m && m.big && m.supported); };
+const wsWay = () => S.ws.way || (S.ws.plan && S.ws.plan.method) || '';
+function wsWayBody() {
+  const W = S.ws, n = (k) => (W.big[k] == null ? {} : { [k]: W.big[k] }), judge = { ...n('questions'), ...n('godot_tasks') };
+  return { ...(W.way ? { method: W.way } : {}), ...(W.big.steps ? { cfg: { steps: W.big.steps } } : {}), ...(Object.keys(judge).length ? { judge } : {}) };
+}
+// The plan's numbers (steps, questions, tasks): what is typed is kept while the plan is redrawn around it, and used when
+// the field is left.
+const wsCaretEnd = (b) => { const v = b.value; b.value = ''; b.value = v; };   // (a number field has no selection range to set)
+function wsBigSet(el) {
+  const W = S.ws, k = el.dataset.wsbig, n = Math.round(+el.value), v = el.value === '' || !isFinite(n) ? null : Math.min(+el.max, Math.max(+el.min, n));
+  W.typed = null; if (W.big[k] === v && String(v ?? '') === el.value) return;
+  W.big[k] = v; wsSchedulePlan();   // (a moment later: redrawing now would take away the button being pressed)
+}
+function wsWaysHtml() {
+  const W = S.ws, P_ = W.plan, L = P_.local || {}, rec = P_.recommended || {}, way = wsWay(), ext = P_.model.external_lora || P_.external_lora || {}, size = P_.model.size;
+  const when = (m) => ((rec.others || []).find((x) => x.method === m) || {}).when || '';
+  const T = {
+    'local-lora': [PT('Train a small adapter on this computer', 'local-lora'), `${L.seconds ? `<b>${spanText(L.seconds)}</b>${L.measured ? ', from this computer’s measured speed' : ' (an estimate)'}. ` : ''}${PT(`The packs are trained into a small file that llama.cpp loads next to the model${L.disk && L.disk.adapter ? ` (at most ${wsSize(L.disk.adapter)})` : ''}. Your ${size ? wsGB(size) + ' ' : ''}model file is used as it is, and nothing leaves this computer.`, `LoRA fitted through the streamed base → llama-server --lora${L.disk && L.disk.adapter ? `, ≤ ${wsSize(L.disk.adapter)}` : ''}.`)}`],
+    retrieval: [PT('Look it up while it answers', 'retrieval'), esc(when('retrieval') || PT('Ready right away: the packs’ facts that match a question are put in front of the model. Nothing is trained.', 'matching pack facts injected per request.'))],
+    'external-lora': [PT('Train an adapter on another machine', 'external-lora'), esc(when('external-lora') || (ext.train_where ? `Trained ${ext.train_where}.` : ''))],
+  };
+  return `<div class="ws-ways" role="radiogroup" aria-label="How to make it">${wsWays().filter((m) => T[m]).map((m) => `<label class="opt ${way === m ? 'on' : ''}"><input type="radio" name="wsWay" value="${m}" ${way === m ? 'checked' : ''}><div><b>${T[m][0]}${rec.method === m ? ' <span class="badge ok">recommended here</span>' : ''}</b><p>${T[m][1]}</p></div></label>`).join('')}
+    ${rec.why ? `<p class="ws-recwhy"><b>Why:</b> ${esc(rec.why)}</p>` : ''}</div>`;
 }
 
 /* ---- the plan */
 function wsSchedulePlan() { clearTimeout(S.ws._planT); S.ws._planT = setTimeout(wsPlan, 250); }
 async function wsPlan() {
   const W = S.ws; if (!W.model) return;
-  const body = { model_path: W.model.path, packs: [...W.picked] }, sig = JSON.stringify(body);
+  const body = { model_path: W.model.path, packs: [...W.picked], ...wsWayBody() }, sig = JSON.stringify(body);
   W.planFor = sig; W.planBusy = true; W.planErr = null; W.explain = null; W.explainBusy = false; W.explainTok = null;   // an answer for the old plan is dropped
   ['model', 'plan', 'build'].forEach(wsPart);
   try { const p = await wsApi('/variants/plan', body); if (W.planFor !== sig) return; W.plan = p; W._planErrShown = null; }
   catch (e) {
     if (W.planFor !== sig) return;
     W.plan = null; W.planErr = e.message;
+    if (!W.picked.size && /^Name the packs/.test(e.message)) { W.planErr = null; W.planBusy = false; ['model', 'plan', 'build'].forEach(wsPart); return; }   // nothing is wrong: step 2 comes first
     // shown in the plan panel too; no second toast when the load toast already said the engine lacks these routes
     const said = /doesn’t offer/.test(e.message) && Object.values(W.errs).some((m) => /doesn’t offer/.test(m));
     if (W._planErrShown !== e.message && !said) toast(`Couldn’t make a plan: ${e.message}`, true);
@@ -1625,6 +2047,7 @@ function wsSetModel(path, name) {
   W.model = { path, name: name || wsBase(path) };
   localStorage.setItem('periscope.ws.model', JSON.stringify(W.model));
   W.plan = null; W.explain = null; W.explainBusy = false; W.explainTok = null; W.planErr = null; W.planBusy = true;   // the plan is asked for right away
+  W.way = null; W.big = { steps: null, questions: null, godot_tasks: null };
   if (!W.nameTouched) W.name = '';
   // what was typed for the last model's LoRA recipe belongs to that model
   Object.assign(W.lora, { model: 'auto', baseGguf: '', baseHf: '', route: 'auto', made: null });
@@ -2043,12 +2466,16 @@ function wsTrainHtml() {
   const W = S.ws, pm = W.plan && W.plan.model, m = wsModelInfo();
   if (pm && pm.supported) {
     const can = !!pm.supported.compile, why = pm.supported.reason || '';
+    if (can && wsOffersLocal()) return `<div class="ws-can yes"><div><span class="badge ok">${PT('Can be trained here', 'local-lora: supported')}</span> <span class="dim">${PT('piece by piece from your drive, as a small adapter', 'streamed base, LoRA adapter')}</span></div>
+      ${pm.plan_text ? `<div class="why">${esc(pm.plan_text)}</div>` : ''}</div>${wsWaysHtml()}`;
     return `<div class="ws-can ${can ? 'yes' : 'no'}"><div><span class="badge ${can ? 'ok' : 'warn'}">${can ? PT('Can be trained here', 'compile: supported') : PT('Retrieval only', 'compile: unsupported · retrieval')}</span></div>
       <div>${can ? PT('Periscope can write your packs into a copy of its weights, test it before and after, and keep the copy only if it scores better.', 'LoRA on the packs → merge → GGUF export; scored closed-book / retrieval / compiled before it is kept.')
         : PT('Periscope can’t train this one here. Your variant will be this model plus your packs: the facts that match each question are put in front of it while it answers (Vision does this in every chat).', 'No compile backend for this architecture here: the variant is a retrieval recipe (matching pack facts injected per request).')}</div>
       ${why ? `<div class="why">${PT('Why', 'Reason')}: ${esc(why)}</div>` : ''}</div>`;
   }
   if (W.planBusy) return '<div class="ws-can"><div class="dim"><span class="spin"></span> Checking what Periscope can do with it…</div></div>';
+  if (m && wsOffersLocal()) return `<div class="ws-can yes"><div><span class="badge ok">${PT('Can be trained here', 'local-lora: supported')}</span> <span class="dim">${PT('piece by piece from your drive, as a small adapter', 'streamed base, LoRA adapter')}</span></div>
+      ${m.plan_text ? `<div class="why">${esc(m.plan_text)}</div>` : ''}${W.picked.size ? '' : `<div class="why">${PT('Tick a pack in step 2, and the plan says how long training takes here.', 'Needs at least one pack for the estimate.')}</div>`}</div>`;
   if (m) {
     return `<div class="ws-can ${m.supported ? 'yes' : 'no'}"><div><span class="badge ${m.supported ? 'ok' : 'warn'}">${m.supported ? PT('Periscope can open it', 'loadable') : PT('Periscope can’t open it', 'not loadable')}</span> <span class="dim">${PT('from the file’s header; the plan has the final word', 'from the GGUF header; see the plan')}</span></div>
       ${m.why ? `<div class="why">${esc(m.why)}</div>` : ''}</div>`;
@@ -2060,17 +2487,17 @@ function wsModelHtml() {
   const m = wsModelInfo(), pm = (W.plan && W.plan.model) || {}, open = ms.find((x) => x.loaded);
   const groupOf = (x) => (x.source === 'file' ? x.where || 'Files' : 'Ollama');
   const groups = [...new Set(ms.map(groupOf))];
-  const facts = W.model ? [pm.arch || (m && m.arch), pm.size_label || (m && m.parameter_size), m && m.quantization, m && m.layers ? `${m.layers} layers` : '', m && m.size ? wsGB(m.size) + ' file' : '', m && m.family ? m.family.name : ''].filter(Boolean) : [];
+  const facts = W.model ? [pm.arch || (m && m.arch), pm.size_label || (m && m.parameter_size), m && m.quantization, m && m.layers ? `${m.layers} layers` : '', m && (m.size_bytes_total || m.size) ? wsGB(m.size_bytes_total || m.size) + (m.split > 1 ? ` in ${m.split} files` : ' file') : '', m && m.family ? m.family.name : ''].filter(Boolean) : [];
   return `<div class="panel-h"><span><b class="stepn">1</b> ${PT('Your model file', 'Base model')}</span><span class="r">${PT('the original file is never changed', 'read-only input')}</span></div><div class="pb">
     <div class="ws-row">${native ? '<button class="btn primary" data-ws="pickModel">Choose a model file…</button>'
       : `<input class="inp" id="wsPath" placeholder="Full path to a .gguf file" value="${esc(W.pathIn)}" spellcheck="false"><button class="btn primary" data-ws="usePath">Use this file</button>`}
       ${open && (!W.model || W.model.path !== open.path) ? `<button class="btn" data-ws="useOpen">Use the open model (${esc(open.name)})</button>` : ''}</div>
-    ${ms.length ? `<div class="ws-row" style="margin-top:8px"><select id="wsModelSel" style="flex:1"><option value="">…or pick one Periscope found on this computer (${ms.length})</option>${groups.map((g) => `<optgroup label="${esc(g)}">${ms.filter((x) => groupOf(x) === g).map((x) => `<option value="${esc(x.path)}" data-name="${esc(x.name)}" ${W.model && W.model.path === x.path ? 'selected' : ''}>${esc(x.name)}${x.parameter_size ? ' · ' + esc(x.parameter_size) : ''}${x.size ? ' · ' + wsGB(x.size) : ''}</option>`).join('')}</optgroup>`).join('')}</select></div>`
+    ${ms.length ? `<div class="ws-row" style="margin-top:8px"><select id="wsModelSel" style="flex:1"><option value="">…or pick one Periscope found on this computer (${ms.length})</option>${groups.map((g) => `<optgroup label="${esc(g)}">${ms.filter((x) => groupOf(x) === g).map((x) => `<option value="${esc(x.path)}" data-name="${esc(x.name)}" ${W.model && W.model.path === x.path ? 'selected' : ''}>${esc(x.name)}${x.parameter_size ? ' · ' + esc(x.parameter_size) : ''}${x.size_bytes_total || x.size ? ' · ' + wsGB(x.size_bytes_total || x.size) : ''}</option>`).join('')}</optgroup>`).join('')}</select></div>`
       : W.errs.models ? `<div class="dim" style="margin-top:8px">Couldn’t list the models on this computer: ${esc(W.errs.models)}</div>` : ''}
     ${W.model ? `<div class="ws-chosen"><b>${esc(pm.name || W.model.name)}</b><span class="path" title="${esc(W.model.path)}">${esc(wsTail(W.model.path))}${wsNative('revealPath') ? ` · <a href="#" data-reveal="${esc(W.model.path)}">show in folder</a>` : ''}</span>
       ${facts.length ? `<div class="ws-facts">${facts.map((f) => `<span class="badge">${esc(f)}</span>`).join('')}</div>` : ''}
       ${wsTrainHtml()}${wsLoraOfferHtml()}</div>`
-      : `<div class="muted" style="margin-top:12px">${PT('Start from a .gguf file on your disk: a Qwen 3.5 or Gemma 3 file Periscope can train, or a big one like Qwen4 35B-A3B or GLM-5.3-Flash that gets your packs by lookup, or from a private LoRA.', 'Pick a GGUF. compile: qwen35, gemma3, granitemoe; anything else (qwen4exp, glm5-next…) builds a retrieval recipe.')}</div>`}
+      : `<div class="muted" style="margin-top:12px">${PT('Start from a .gguf file on your disk. Periscope trains Qwen 3.5, Gemma 3 and Granite MoE into a new model file, and Qwen4 35B-A3B and GLM-5.3-Flash as a small adapter next to theirs. Any other model gets your packs by lookup.', 'Pick a GGUF. compile: qwen35, gemma3, granitemoe; local-lora: qwen4exp, glm5-next; anything else builds a retrieval recipe.')}</div>`}
   </div>`;
 }
 
@@ -2252,19 +2679,34 @@ function wsPacksHtml() {
 }
 
 /* ---- 3. the plan */
-const WS_METHOD = { compile: ['trained into the weights', 'compile'], retrieval: ['looked up while it answers', 'retrieval'], 'compile+retrieval': ['trained in, and looked up', 'compile+retrieval'], 'external-lora': ['looked up, and a LoRA you train outside Periscope', 'external-lora'], skip: ['left out', 'skip'] };
+const WS_METHOD = { compile: ['trained into the weights', 'compile'], retrieval: ['looked up while it answers', 'retrieval'], 'compile+retrieval': ['trained in, and looked up', 'compile+retrieval'], 'local-lora': ['trained here, into a small adapter', 'local-lora'], 'external-lora': ['looked up, and a LoRA you train outside Periscope', 'external-lora'], skip: ['left out', 'skip'] };
+// What training here takes: the engine's estimate (variant.local_estimate), part by part, and the three settings that change it.
+// Said wherever a long training starts. Take it out once one has been run on the real files.
+const BIG_UNTRIED = 'Checked so far on tiny test models built the same way as Qwen4 and GLM-5.3-Flash. A whole training on the real files, on a Mac, hasn’t been tried yet: do a short one first, and look at the result before you give it days.';
+function wsLocalHtml(L) {
+  const W = S.ws, q = L.parts || {}, t = q.training || {}, k = q.questions || {}, g = q.godot || {}, d = L.disk || {}, span = (s) => (Array.isArray(s) ? spanText(s) : '');
+  const box = (id, key, v, lo, hi) => `<input class="inp" type="number" id="${id}" data-wsbig="${key}" min="${lo}" max="${hi}" value="${W.typed && W.typed.key === key ? esc(W.typed.value) : W.big[key] != null ? W.big[key] : v ?? ''}" style="width:72px">`;
+  return `<div class="ws-local"><div class="sub-h">${PT('How long it takes on this computer', 'local estimate')}</div>
+    <p><b>${span(L.seconds)}</b> <span class="dim">${L.measured ? 'from the speed measured on this computer' : 'an estimate: open the model once and it uses the speed measured here'}</span></p>
+    <dl class="ws-times"><dt>${PT('Training', 'training')}</dt><dd>${box('wsSteps', 'steps', t.steps, 10, 2000)} steps</dd><dd class="dim">${span(t.seconds)}</dd>
+      <dt>${PT('Test questions', 'held-out probes')}</dt><dd>${box('wsQuestions', 'questions', (L.judge || {}).questions ?? k.asked, 1, 500)} at most</dd><dd class="dim">${k.asked != null ? `${k.asked} asked, ${k.answers} answers · ` : ''}${span(k.seconds)}</dd>
+      <dt>${PT('Godot tasks', 'godot tasks')}</dt><dd>${box('wsGodotTasks', 'godot_tasks', (L.judge || {}).godot_tasks ?? g.tasks, 0, 21)} at most</dd><dd class="dim">${g.tasks ? span(g.seconds) : PT('none for these packs', 'not run')}</dd></dl>
+    <p class="dim">${PT('Fewer steps and questions finish sooner, and say less surely whether it helped.', '')} ${d.adapter ? `Disk: at most ${wsSize(d.adapter)} for the adapter${d.free != null ? `, ${wsGB(d.free)} free` : ''}.` : ''} You can stop it at any time.</p>
+    <p class="dim">${BIG_UNTRIED}</p></div>`;
+}
 function wsPlanHtml() {
   const W = S.ws, P_ = W.plan, t = W.teacher || {};
   const head = `<div class="panel-h"><span><b class="stepn">3</b> ${PT('The plan', 'Plan')}</span><span class="r">${P_ ? `<button class="btn sm" data-ws="copyAll">Copy all commands</button> <button class="btn sm primary" data-ws="explain" ${W.explainBusy ? 'disabled' : ''}>${W.explainBusy ? '<span class="spin"></span> Asking…' : '✦ Explain with AI'}</button>` : ''}</span></div>`;
   if (!W.model) return head + `<div class="pb muted">${PT('Pick a model file first: the plan depends on what it is.', 'Needs a base model.')}</div>`;
   if (W.planBusy && !P_) return head + '<div class="pb dim"><span class="spin"></span> Working out the steps…</div>';
   if (W.planErr && !P_) return head + `<div class="pb"><div class="banner sm err"><div class="grow">Couldn’t make a plan: ${esc(W.planErr)}</div><button class="btn sm" data-ws="replan">Try again</button></div></div>`;
-  if (!P_) return head + '<div class="pb dim">No plan yet.</div>';
+  if (!P_) return head + `<div class="pb dim">${W.picked.size ? 'No plan yet.' : PT('Tick at least one pack in step 2. The plan then says what will be done, step by step, and how long it takes.', 'Needs at least one pack.')}</div>`;
   const steps = Array.isArray(P_.steps) ? P_.steps : [], packs = Array.isArray(P_.packs) ? P_.packs : [], missing = wsMissing();
   return head + `<div class="pb">
     ${W.planBusy ? '<div class="dim" style="margin-bottom:6px"><span class="spin"></span> Updating…</div>' : ''}
     ${P_.summary ? `<p class="ws-summary">${esc(P_.summary)}</p>` : ''}
-    ${packs.length ? `<div class="ws-ppacks">${packs.map((p) => { const meth = p.method || P_.method || ''; const m = WS_METHOD[meth] || [meth || '?', meth || '?']; const why = p.why || p.reason || ''; return `<div class="ws-ppack"><b>${esc(p.name || wsPackName(p.key))}</b> <span class="badge ${/compile/.test(meth) ? 'acc' : ''}">${esc(PT(m[0], m[1]))}</span>${why ? `<span>${esc(why)}</span>` : ''}</div>`; }).join('')}</div>` : ''}
+    ${packs.length ? `<div class="ws-ppacks">${packs.map((p) => { const meth = p.method || P_.method || ''; const m = WS_METHOD[meth] || [meth || '?', meth || '?']; const why = p.why || p.reason || ''; return `<div class="ws-ppack"><b>${esc(p.name || wsPackName(p.key))}</b> <span class="badge ${/compile|local/.test(meth) ? 'acc' : ''}">${esc(PT(m[0], m[1]))}</span>${why ? `<span>${esc(why)}</span>` : ''}</div>`; }).join('')}</div>` : ''}
+    ${P_.method === 'local-lora' && P_.local ? wsLocalHtml(P_.local) : ''}
     ${missing.length ? `<div class="ws-missing"><b>${PT('Before this can fully work', 'Missing prerequisites')}</b><ul>${missing.map((x) => `<li>${esc(wsMissingText(x))}</li>`).join('')}</ul></div>` : ''}
     ${steps.length ? `<ol class="ws-steps">${steps.map((s) => `<li class="${s.can_run_now ? 'ready' : ''}"><div class="ws-step-h"><b>${esc(s.what || s.id || '')}</b><span class="badge ${s.can_run_now ? 'ok' : ''}" ${s.blocked_by || s.needs ? `title="${esc([].concat(s.blocked_by || s.needs).join(', '))}"` : ''}>${s.can_run_now ? PT('can run now', 'can_run_now') : PT('not yet', 'blocked')}</span></div>
       ${s.why ? `<div class="muted">${esc(s.why)}</div>` : ''}
@@ -2288,23 +2730,29 @@ function wsOutputsHtml(out) {
   return `<div class="sub-h">${PT('What it made', 'Outputs')}</div><dl class="ws-out">${e.map(([k, v]) => `<dt>${esc(k.replace(/_/g, ' '))}</dt><dd title="${esc(v)}">${esc(looksPath(v) ? wsTail(v) : v)}</dd><span>${looksPath(v) && wsNative('revealPath') ? `<a href="#" data-reveal="${esc(v)}">show</a>` : k === 'ollama' ? `<button class="btn sm" data-copy="ollama run ${esc(v)}">Copy “ollama run”</button>` : `<button class="ibtn" data-copy="${esc(v)}" title="Copy">⧉</button>`}</span>`).join('')}</dl>`;
 }
 function wsBuildResultHtml(B) {
+  if (B.stopped) return `<div class="ws-result"><div class="exp-h"><b>${esc(B.name || 'Your variant')}: stopped</b><span class="dim">${wsWhen(B.at)}</span></div><div class="muted">You stopped it before it was finished, so nothing was kept. Your model file is unchanged.</div></div>`;
   if (B.error) return `<div class="ws-result failed"><div class="exp-h"><b>${esc(B.name || 'Your variant')}: not built</b><span class="dim">${wsWhen(B.at)}</span></div><div class="ws-err">${esc(B.error)}</div></div>`;
   const r = B.result || {}, v = r.verdict, rec = r.recipe || {};
-  const verdict = v ? `<div class="ws-verdict ${v.promote ? 'ok' : 'no'}"><b>${v.promote ? PT('Kept: your variant beats the original on your tests', 'promoted') : PT('Not kept as new weights: it didn’t beat the original on your tests', 'not promoted')}</b>${v.gain != null ? ` <span class="dim">(${PT('closed-book change', 'gain')} ${v.gain >= 0 ? '+' : ''}${Math.round(v.gain * 100)} points)</span>` : ''}${(v.reasons || []).length ? `<ul>${v.reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}</div>`
+  const o = r.output && typeof r.output === 'object' ? r.output : {}, local = (r.method || rec.method) === 'local-lora';
+  const forced = v && !v.promote && !!(r.promoted && o.forced);   // kept because you asked for it, not because it won
+  const verdict = v ? `<div class="ws-verdict ${v.promote ? 'ok' : 'no'}"><b>${v.promote ? PT('Kept: your variant beats the original on your tests', 'promoted') : forced ? PT('Kept because you ticked Force: it didn’t beat the original on your tests', 'promoted (forced): it did not pass') : local ? PT('Not kept: the trained model didn’t beat the original on your tests, so no adapter was saved', 'not promoted') : PT('Not kept as new weights: it didn’t beat the original on your tests', 'not promoted')}</b>${v.gain != null ? ` <span class="dim">(${PT('closed-book change', 'gain')} ${v.gain >= 0 ? '+' : ''}${Math.round(v.gain * 100)} points)</span>` : ''}${(v.reasons || []).length ? `<ul>${v.reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}</div>`
     : `<div class="ws-verdict"><b>${PT('Built as a lookup (retrieval) variant: no training step', 'retrieval recipe (no compile, no verdict)')}</b></div>`;
   return `<div class="ws-result"><div class="exp-h"><b>${esc(rec.name || B.name || 'Your variant')}</b><span class="dim">${rec.method ? esc(rec.method) + ' · ' : ''}${wsWhen(B.at)}</span></div>
     ${verdict}${B.scorecard ? wsScoreHtml(B.scorecard) : r.scorecard_id ? `<div class="dim" style="margin-top:8px">Scorecard <span class="mono">${esc(r.scorecard_id)}</span>${B.cardErr ? ` (couldn’t open it: ${esc(B.cardErr)})` : ''}</div>` : ''}
-    ${wsOutputsHtml(r.outputs)}</div>`;
+    ${wsOutputsHtml(r.outputs || Object.fromEntries(['adapter', 'gguf', 'ollama', 'modelfile', 'llama_server', 'note'].map((k) => [k, o[k]])))}
+    ${o.adapter && o.llama_server_command ? `<div class="sub-h">${PT('Chat with it: run this in a terminal, then open http://127.0.0.1:8080', 'serve')}</div>${wsCopyRow(o.llama_server_command)}<div class="dim ws-note">It loads your model file and the adapter together. You need a recent llama.cpp for this.</div>` : ''}</div>`;
 }
 function wsBuildHtml() {
-  const W = S.ws, busy = wsBusy('build'), missing = wsMissing(), can = W.model && W.picked.size && !busy;
+  const W = S.ws, busy = wsBusy('build'), missing = wsMissing(), can = W.model && W.picked.size && !busy, local = !!W.plan && W.plan.method === 'local-lora', L = (local && W.plan.local) || {};
   return `<div class="panel-h"><span><b class="stepn">4</b> ${PT('Build my variant', 'Build')}</span><span class="r">${W.model ? esc(W.model.name) : 'no model file'} + ${W.picked.size} pack${W.picked.size === 1 ? '' : 's'}</span></div><div class="pb">
     <div class="ws-buildrow">
       <label class="muted">Name <input class="inp" id="wsName" value="${esc(wsName())}" spellcheck="false"></label>
-      <label class="muted"><input type="checkbox" id="wsReg" ${W.register ? 'checked' : ''}> ${PT('Add it to Ollama so I can chat with it', 'register with Ollama')}</label>
-      <label class="muted" title="Go ahead even where a check would normally stop the build (for example, a variant with this name already exists)."><input type="checkbox" id="wsForce" ${W.force ? 'checked' : ''}> ${PT('Force', 'force')}</label>
+      ${local ? '' : `<label class="muted"><input type="checkbox" id="wsReg" ${W.register ? 'checked' : ''}> ${PT('Add it to Ollama so I can chat with it', 'register with Ollama')}</label>`}
+      <label class="muted" title="Go ahead even where a check would normally stop the build (for example, a variant with this name already exists), and keep what was trained even if the tests say it isn’t better."><input type="checkbox" id="wsForce" ${W.force ? 'checked' : ''}> ${PT('Force', 'force')}</label>
       <button class="btn primary big" id="wsBuildBtn" data-ws="build" data-wsjob="build" data-busy="Building" ${can ? '' : 'disabled'}>${busy ? '<span class="spin"></span> Building…' : 'Build'}</button>
     </div>
+    <div class="ws-bjob" id="wsBuildJob">${busy && S.jobs[W.running.build] && canStop(S.jobs[W.running.build]) ? jobRow(S.jobs[W.running.build]) : ''}</div>
+    ${local && L.seconds && !busy ? `<div class="estbox">Takes <b>${spanText(L.seconds)}</b> <span class="dim">${L.measured ? '(from the speed measured on this computer)' : '(an estimate)'}</span>. Keep the computer plugged in and awake; you see the time left here, and can stop it. It opens the model first if another one is open.</div>` : ''}
     ${!W.model ? `<div class="dim" style="margin-top:8px">${PT('Pick a model file in step 1.', 'Needs a base model.')}</div>` : !W.picked.size ? `<div class="dim" style="margin-top:8px">${PT('Tick at least one pack in step 2.', 'Needs at least one pack.')}</div>`
       : missing.length ? `<div class="dim" style="margin-top:8px">${PT(`The plan lists ${missing.length} thing${missing.length === 1 ? '' : 's'} missing (see step 3).`, `${missing.length} missing prerequisite(s), see the plan.`)}</div>` : ''}
     ${W.build ? wsBuildResultHtml(W.build) : ''}
@@ -2316,9 +2764,11 @@ function wsVariantRow(v) {
   const slug = v.slug || v.id || v.name || '', model = v.model || {};
   const mname = typeof model === 'string' ? model : model.name || wsBase(model.path || v.model_path || '');
   const packs = (v.packs || []).map((p) => (typeof p === 'string' ? wsPackName(p) : p.name || wsPackName(p.key || p.slug || ''))).filter(Boolean);
+  const last = v.last || {}, start = last.llama_server_command || (v.outputs && v.outputs.llama_server ? `sh "${v.outputs.llama_server}"` : '');
   const vd = v.verdict, out = v.outputs || {}, when = v.updated || v.built || v.created, busy = wsBusy('rebuild:' + slug);
-  return `<div class="ws-var"><div class="grow"><b>${esc(v.name || slug)}</b> ${v.method ? `<span class="badge">${esc(v.method)}</span>` : ''} ${vd ? `<span class="badge ${vd.promote ? 'ok' : 'warn'}">${vd.promote ? PT('kept', 'promoted') : PT('not kept', 'not promoted')}</span>` : ''}
-    <span class="c">${esc(mname || '?')}${packs.length ? ' + ' + packs.map(esc).join(', ') : ''}${when ? ' · ' + wsWhen(when) : ''}${out.ollama ? ` · <span class="mono">ollama run ${esc(out.ollama)}</span>` : ''}</span></div>
+  return `<div class="ws-var"><div class="grow"><b>${esc(v.name || slug)}</b> ${v.method ? `<span class="badge">${esc(v.method)}</span>` : ''} ${vd ? `<span class="badge ${vd.promote ? 'ok' : 'warn'}">${vd.promote ? PT('kept', 'promoted') : last.promoted && last.forced ? PT('kept with Force', 'promoted (forced)') : PT('not kept', 'not promoted')}</span>` : ''}
+    <span class="c">${esc(mname || '?')}${packs.length ? ' + ' + packs.map(esc).join(', ') : ''}${when ? ' · ' + wsWhen(when) : ''}${out.ollama ? ` · <span class="mono">ollama run ${esc(out.ollama)}</span>` : ''}${v.method === 'local-lora' && (out.adapter || out.llama_server) ? ` · an adapter next to the model file` : ''}</span></div>
+    ${v.method === 'local-lora' && start ? `<button class="btn sm" data-copy="${esc(start)}" title="Run it in a terminal: it starts llama-server with the model file and the adapter">Copy the start command</button>` : ''}
     <button class="btn sm" data-ws="loadVariant" data-slug="${esc(slug)}" title="Put this variant’s model file, packs and name back into the steps above">Use these settings</button>
     <button class="btn sm primary" data-ws="rebuild" data-slug="${esc(slug)}" data-wsjob="rebuild:${esc(slug)}" data-busy="Rebuilding" ${busy ? 'disabled' : ''}>${busy ? '<span class="spin"></span> Rebuilding…' : 'Rebuild on a new model file…'}</button></div>`;
 }
@@ -2610,7 +3060,7 @@ function wsBenchHtml() {
   </div>`;
 }
 
-/* ---- Private LoRA: a recipe for your Spark (Qwen4 on the GGUF you serve) or rented GPUs (a 16-bit Qwen4 LoRA, GLM),
+/* ---- Private LoRA (trained on another machine): a recipe for your Spark (Qwen4 on the GGUF you serve) or rented GPUs (a 16-bit Qwen4 LoRA, GLM),
    cloud training, and judging an adapter */
 function wsArch() { const W = S.ws, pm = (W.plan && W.plan.model) || {}, m = wsModelInfo() || {}; return String(pm.arch || m.arch || '').toLowerCase(); }
 // 'qwen4' | 'glm' | null: the two families whose LoRA path Periscope writes recipes for.
@@ -2623,14 +3073,14 @@ function wsLoraModel() {
   return null;
 }
 // GLM-5.3-Flash's own figures: 320B parameters, held at 8-bit as a byte per weight plus a tenth (variant.py's
-// MEM_PER_WEIGHT): about 352 GB. The open file's memory_needed is used only when that file is GLM-5.3-Flash itself
-// (glm5-next, at least the 200B variant.py calls the flagship: NOT_TRAINABLE big_params), never another model's size.
+// MEM_PER_WEIGHT): about 352 GB. The open file's own count is used only when that file is GLM-5.3-Flash itself
+// (glm5-next, at least the 200B variant.py calls the flagship: BIG["glm5-next"]), never another model's size.
 const WS_GLM_PARAMS = 320e9, WS_GLM_BIG = 200e9;
 function wsOpenGlm() { const pm = (S.ws.plan && S.ws.plan.model) || {}; return String(pm.arch || '').toLowerCase() === 'glm5-next' ? pm : null; }
 const wsGlmFlagship = () => { const g = wsOpenGlm(); return !g || !g.params || g.params >= WS_GLM_BIG; };   // a smaller glm5-next isn't GLM-5.3-Flash
 function wsGlmSize() {
   const g = wsOpenGlm(), own = g && g.params >= WS_GLM_BIG;
-  const b = own ? g.memory_needed || g.params * 1.1 : WS_GLM_PARAMS * 1.1;
+  const b = (own ? g.params : WS_GLM_PARAMS) * 1.1;
   return `${Math.round(b / 1e9)} GB`;
 }
 // The engine's words for where a LoRA of the open model trains (plan.model.external_lora: variant.EXTERNAL_LORA),
@@ -2667,16 +3117,19 @@ function wsLoraWhere(model, route) {
   if (model === 'qwen4') return PT('Trains on <b>your DGX Spark</b> on the GGUF route: Unsloth trains directly on the GGUF you serve. A 16-bit LoRA on the Hugging Face checkpoint needs about 130 GB, more than one Spark, so that route is for a rented H200 (or 2x H100).', 'qwen4 → gguf on the Spark (Unsloth on the served GGUF); lora16 / merge on a rented H200 or 2x H100 (~130 GB).');
   if (model === 'glm') {
     if (!wsGlmFlagship()) return PT('Trains on <b>rented GPUs</b> with room for a 16-bit LoRA of this GLM model (its bf16 weights plus working room). The adapter is then merged and the model requantized to EXL3.', 'glm5-next (not GLM-5.3-Flash) → rented GPUs: 16-bit LoRA → lora merge → exl3.');
-    return PT(`Trains on <b>rented GPUs</b>: GLM-5.3-Flash (about ${wsGlmSize()} at 8-bit) is far too big to train on one Spark. The adapter is then merged and the model requantized to EXL3 to serve on one Spark.`, `glm → rented GPUs (GLM-5.3-Flash: ${wsGlmSize()} at 8-bit): 16-bit LoRA → lora merge → exl3 → one Spark.`);
+    return PT(`Trains on <b>rented GPUs</b>: GLM-5.3-Flash (about ${wsGlmSize()} at 8-bit) is more than one Spark holds for a 16-bit LoRA. The adapter is then merged and the model requantized to EXL3 to serve on one Spark.`, `glm → rented GPUs (GLM-5.3-Flash: ${wsGlmSize()} at 8-bit): 16-bit LoRA → lora merge → exl3 → one Spark.`);
   }
   return PT('Periscope reads which model it is from the GGUF’s header (Qwen4 trains on your Spark with the GGUF you serve, GLM-5.3-Flash on rented GPUs).', 'model=auto reads general.architecture.');
 }
 const WS_HONEST = 'Checked so far: the recipe, its scripts and the cloud steps were tested on a tiny model on a CPU and against stand-in services. None of it has run on Qwen4, GLM-5.3-Flash, a DGX Spark or a real cloud service yet, so watch each step the first time.';
 function wsLoraOfferHtml() {
   const lm = wsLoraModel(); if (!lm) return '';
+  const here = wsOffersLocal();
   const name = lm === 'qwen4' ? 'Qwen4' : wsGlmFlagship() ? 'GLM-5.3-Flash' : 'this GLM model', e = wsExtLora(lm);
   const where = e ? esc(e.train_where) : lm === 'qwen4' ? 'on your DGX Spark with Unsloth on the GGUF you serve (a 16-bit LoRA instead needs about 130 GB: rented GPUs)'
     : wsGlmFlagship() ? `on rented GPUs (it is about ${wsGlmSize()} at 8-bit), then served on one Spark` : 'on rented GPUs, then merged and served';
+  if (here) return `<div class="ws-offer"><div>${PT(`On another machine: a private LoRA, trained ${where}. Periscope writes the recipe and judges the result.`, `external-lora (${lm === 'qwen4' ? 'gguf on the Spark: Unsloth on the served GGUF → llama-server --lora; lora16 on a rented H200, ~130 GB' : 'cloud: 16-bit LoRA → merge → EXL3'}).`)}</div>
+    <div class="ws-row"><button class="btn sm" data-ws="loraTab" data-tab="recipe">Make a LoRA recipe…</button><button class="btn sm" data-ws="loraTab" data-tab="cloud">Train in the cloud…</button><button class="btn sm" data-ws="loraTab" data-tab="judge">Judge an adapter…</button></div></div>`;
   return `<div class="ws-offer"><div>${PT(`Two ways to give ${name} your packs: <b>retrieval in every chat today</b> (step 4 builds that: the matching facts go in front of each question), <b>or a private LoRA</b>, trained ${where}.`, `${name}: retrieval now, or a private LoRA (${lm === 'qwen4' ? 'gguf on the Spark: Unsloth on the served GGUF → llama-server --lora; lora16 on a rented H200, ~130 GB' : 'cloud: 16-bit LoRA → merge → EXL3'}).`)}</div>
     <div class="ws-row"><button class="btn sm" data-ws="loraTab" data-tab="recipe">Make a LoRA recipe…</button><button class="btn sm" data-ws="loraTab" data-tab="cloud">Train in the cloud…</button><button class="btn sm" data-ws="loraTab" data-tab="judge">Judge an adapter…</button></div></div>`;
 }
@@ -3018,10 +3471,10 @@ const WS_HTML = { helpers: wsHelpersHtml, model: wsModelHtml, packs: wsPacksHtml
 function wsAsideHtml() {
   return `<div class="in-sec"><h4>${PT('How a variant is made', 'Pipeline')}</h4><div class="plainsum">${PT(
     'Your model file is the starting point and is never changed. Packs hold what it should learn: facts (each with the passage it came from), good answers, and test questions it never trains on. Periscope tests the model before and after, keeps a trained copy only if it scores better, and saves the recipe so you can rebuild it on a newer model file.',
-    'base GGUF (read-only) + packs (facts with spans, behaviours, held-out probes) → plan → compile (LoRA → merge → GGUF) or retrieval recipe → scorecard (closed / retrieval / compiled / compiled+retrieval) → verdict → recipe saved for rebuilds.')}</div></div>
+    'base GGUF (read-only) + packs (facts with spans, behaviours, held-out probes) → plan → compile (LoRA → merge → GGUF), local-lora (adapter) or retrieval recipe → scorecard (closed / retrieval / compiled / compiled+retrieval) → verdict → recipe saved for rebuilds.')}</div></div>
     <div class="in-sec"><h4>${PT('Trained, or looked up?', 'compile vs retrieval')}</h4><div class="muted">${PT(
-      'Periscope trains the models it can open: Qwen 3.5, Gemma 3 and Granite MoE. The knowledge becomes a small change to the weights, merged into a new .gguf. Models it can’t train here (Qwen4 35B-A3B; GLM-5.3-Flash, about 352 GB at 8-bit, far too big for one machine) become lookup variants: the matching facts from your packs are put in front of the model with each question. For those two there is also a private LoRA: Periscope writes the recipe, you train it (Qwen4 on your DGX Spark, on the GGUF you serve; a 16-bit Qwen4 LoRA and GLM on rented GPUs), then judge whether to keep it.',
-      'compile archs: qwen35, gemma3, granitemoe. qwen4exp: retrieval, or a LoRA recipe: gguf on the Spark (Unsloth on the served GGUF → llama-server --lora), lora16 / merge on a rented H200 or 2x H100 (~130 GB). glm5-next (GLM-5.3-Flash, ~352 GB at 8-bit): retrieval, or a cloud LoRA → lora merge → EXL3 on one Spark.')}</div></div>
+      'Periscope trains every model it opens. For Qwen 3.5, Gemma 3 and Granite MoE the knowledge becomes a small change to the weights, merged into a new .gguf. Qwen4 35B-A3B and GLM-5.3-Flash are read piece by piece from your drive, so they needn’t fit in memory: what they learn is saved as a small adapter that llama.cpp loads next to the model file. That can take hours or days, so the plan says how long first. Looking things up is ready right away, works for any model, and keeps facts exact: the matching facts from your packs are put in front of the model with each question. For the two big ones you can also train on another machine: Periscope writes the recipe (Qwen4 on your DGX Spark, on the GGUF you serve; a 16-bit Qwen4 LoRA and GLM on rented GPUs), then judges whether to keep the result.',
+      'compile archs: qwen35, gemma3, granitemoe. local-lora: qwen4exp, glm5-next (streamed base, adapter output). external-lora: qwen4exp: gguf on the Spark (Unsloth on the served GGUF → llama-server --lora), lora16 / merge on a rented H200 or 2x H100 (~130 GB). glm5-next (GLM-5.3-Flash, ~352 GB at 8-bit): a cloud LoRA → lora merge → EXL3 on one Spark. Retrieval for any model.')}</div></div>
     <div class="in-sec"><h4>${PT('Training in the cloud', 'cloud_train')}</h4><div class="muted">${PT(
       'Nothing is uploaded until you have seen exactly which files would go, where, and how long they stay, and ticked the box naming that provider. Text from books you own needs a second, separate tick. Your keys are saved on this computer only (readable by your account alone), sent only to that provider and never shown again. “Forget” deletes the uploads there where the provider allows it.',
       'Consent bound to provider + files (sha256) + options + endpoint; private_data_ok for book text; manifest/heldout kept home; credentials.json 0600, scrubbed from every record; forget_job.')}</div></div>
@@ -3559,8 +4012,8 @@ async function wsAction(a, b) {
   if (a === 'build') {
     if (!W.model || !W.picked.size || wsBusy('build')) return;
     const name = (($('#wsName') || {}).value || '').trim() || wsName();
-    return wsJob(wsApi('/variants/build', { name, model_path: W.model.path, packs: [...W.picked], register: !!W.register, force: !!W.force }), `Building ${name}`, 'build', wsAfterBuild(name),
-      (e) => { W.build = { error: e.message, name, at: Date.now() }; return true; });
+    return wsJob(wsApi('/variants/build', { name, model_path: W.model.path, packs: [...W.picked], ...(W.plan && W.plan.method === 'local-lora' ? {} : { register: !!W.register }), force: !!W.force, ...wsWayBody(), ...(wsOffersLocal() && wsWay() ? { method: wsWay() } : {}) }), `Building ${name}`, 'build', wsAfterBuild(name),
+      (e) => { W.build = { error: e.message, stopped: !!e.stopped, name, at: Date.now() }; return true; });
   }
   if (a === 'loadVariant' || a === 'rebuild') {
     const slug = b.dataset.slug, v = (W.variants || []).find((x) => (x.slug || x.id || x.name) === slug) || {};
@@ -3581,7 +4034,7 @@ async function wsAction(a, b) {
       if (!p || !p.length) return;
       started = true;
       wsJob(wsApi(`/variants/${wsEnc(slug)}/rebuild`, { model_path: p[0] }), `Rebuilding ${name}`, kind, wsAfterBuild(name),
-        (e) => { W.build = { error: e.message, name, at: Date.now() }; return true; });
+        (e) => { W.build = { error: e.message, stopped: !!e.stopped, name, at: Date.now() }; return true; });
     } finally {
       if (!started) { delete W.running[kind]; wsPart('variants'); }
     }
@@ -3594,7 +4047,7 @@ const workshop = {
     if (!W.loaded && !W.loading) wsLoad();
     else if (W.loaded && W._open !== open) { W._open = open; wsReload('models'); }   // a model was opened or closed: refresh "loaded"
     return `<div class="ws">
-    <div class="vhead"><div><h1>Workshop</h1><p>${PT('Make your own version of a model file on your disk: choose what it should know, read the plan, build it, and rebuild it later on a newer model.', 'Base GGUF + knowledge packs → plan → compile (LoRA, merge, GGUF) where the arch is supported, else a retrieval recipe. Every build is scored and kept as a rebuildable recipe.')}</p></div>
+    <div class="vhead"><div><h1>Workshop</h1><p>${PT('Make your own version of a model file on your disk: choose what it should know, read the plan, build it, and rebuild it later on a newer model.', 'Base GGUF + knowledge packs → plan → compile (LoRA, merge, GGUF) or local-lora (adapter) where the arch is supported, else a retrieval recipe. Every build is scored and kept as a rebuildable recipe.')}</p></div>
       <div class="tools"><button class="btn" data-ws="refresh">Refresh</button></div></div>
     <div id="jobBanner" class="jobline">${jobHtml()}</div>
     ${W.loaded ? '' : '<div class="jobline"><span class="spin"></span> Reading your packs, model files and variants…</div>'}
@@ -3624,6 +4077,8 @@ const workshop = {
       if (t.id === 'wsModelSel') { if (t.value) wsSetModel(t.value, t.selectedOptions[0] && t.selectedOptions[0].dataset.name); return; }
       if (t.id === 'wsReg') { W.register = t.checked; localStorage.setItem('periscope.ws.register', t.checked ? '1' : '0'); return; }
       if (t.id === 'wsForce') { W.force = t.checked; return; }
+      if (t.name === 'wsWay') { W.way = t.value; if (W.way === 'external-lora') wsPart('lora'); wsPart('model'); wsPlan(); return; }
+      if (t.dataset.wsbig) { queueMicrotask(() => { if (t.isConnected) wsBigSet(t); }); return; }   // a redraw that replaces the field "changes" it too: see _wsFocusOut
       if (t.id === 'wsBookTarget') { W.book.target = t.value; W.book.consentFor = null; W.book.refused = null; wsPart('packs'); wsPart('helpers'); return; }
       // the tick is for the servers named next to it (data-sig): another reader or target needs a new tick
       if (t.id === 'wsAllowHosted') { W.book.consentFor = t.checked ? t.dataset.sig || null : null; return; }
@@ -3676,6 +4131,7 @@ const workshop = {
     $('#main').oninput = (e) => {
       const t = e.target;
       if (t.id === 'wsName') { W.name = t.value; W.nameTouched = !!t.value.trim(); }
+      else if (t.dataset.wsbig) W.typed = { key: t.dataset.wsbig, value: t.value };
       else if (t.id === 'wsPath') W.pathIn = t.value;
       else if (t.id === 'wsBookNew') W.book.newName = t.value;
       else if (t.id === 'wsBookPaths') W.book.paths = t.value;
@@ -3724,6 +4180,7 @@ const workshop = {
     if (main._wsFocusOut) main.removeEventListener('focusout', main._wsFocusOut);
     main._wsFocusOut = (e) => {
       const el = e.target;
+      if (S.view === 'workshop' && el.dataset.wsbig) { queueMicrotask(() => { if (el.isConnected && W.typed) wsBigSet(el); }); return; }
       if (S.view !== 'workshop' || el.id !== 'wsHpKeyEnv') return;
       queueMicrotask(() => { const HF = W.hp.form; if (el.isConnected && HF) wsHpEnvRefused(HF); });
     };
@@ -3744,22 +4201,53 @@ const workshop = {
 };
 
 /* =================================================================== WEIGHTS */
+// Big models keep their experts as hundreds of matrices in one tensor of many GB. They are read and shown one at a time:
+// S.wexp is which. Rows are still counted in the whole tensor, as for every other model.
+const stackOf = (name) => { if (!BIG()) return null; const m = /^blk\.(\d+)\./.exec(name), t = m && S.struct.layers[+m[1]].tensors.find((x) => x.name === name); return t && t.shape.length === 3 && /_exps\.weight$/.test(name) ? { n: t.shape[2], per: t.shape[1] } : null; };
+// What an adapter would hold: the strands merged into this model, or else the one that is live on it.
+function strandWork() {
+  const ed = P().edits.filter((e) => e.op === 'strand'), R = S.strands || {}, live = R.status && R.status.live, s = live && (R.strands || []).find((x) => x.id === live.id), f = s && s.fits && s.fits[live.key];
+  const parts = ed.length ? ed.map((e) => [e.tensor, e.rank]) : f ? f.targets.map((t) => [t, f.rank]) : [];
+  const shape = (n) => { for (const L of S.struct.layers) { const t = L.tensors.find((x) => x.name === n); if (t) return t.shape; } return [0, 0]; };
+  return { names: ed.length ? [...new Set(ed.map((e) => e.name || 'strand'))] : s ? [s.name] : [], bytes: parts.reduce((a, [n, r]) => { const sh = shape(n); return a + 4 * (r || 8) * (sh[0] + sh[1]); }, 0), live: !ed.length && !!s, hand: P().edits.length - ed.length };
+}
+function bigExportHtml() {
+  const w = strandWork(), full = wsPlanBytes(), form = S.exportForm || (w.names.length && !w.hand ? 'adapter' : 'full'), any = P().edits.length || w.names.length, r = S.exportRes, base = S.struct.name.split(':')[0].replace(/-0000\d-of-\d+$/, '');
+  const who = w.names.length ? w.names.map((n) => `“${esc(n)}”`).join(', ') : '';
+  const opt = (k, title, size, text, off) => `<label class="opt exp-opt ${form === k ? 'on' : ''} ${off ? 'disabled' : ''}"><input type="radio" name="expForm" value="${k}" ${form === k ? 'checked' : ''} ${off ? 'disabled' : ''}><div><b>${title}<span class="badge">${size}</span></b><p>${text}</p></div></label>`;
+  return `<div class="panel bigexport"><div class="panel-h"><span>Export</span><span class="r">${any ? '' : 'nothing to save yet'}</span></div><div class="pb" style="display:grid;gap:7px">
+    ${any ? '' : `<div class="muted">Train a strand (Strands, or the Workshop) or change some weights here; then this saves the result.</div>`}
+    ${opt('adapter', 'A small adapter', w.bytes ? wsSize(w.bytes) : 'a few MB', w.names.length ? w.hand ? `Holds what a strand learned (${who}). You also changed ${w.hand} thing${w.hand === 1 ? '' : 's'} by hand, and only a full copy can hold those: undo them, or save a full copy.` : `Holds what ${who} learned${w.live ? ' (live now)' : ''}. Your model file stays as it is, and llama.cpp loads the two together.` : 'For what a strand learned. Weights changed by hand need a full copy.', !w.names.length || w.hand > 0)}
+    ${opt('full', 'A full copy', full ? wsGB(full) : 'as big as the model', `A whole new model file with your changes in it. ${full ? `It needs ${wsGB(full)} of free space, which is checked first, and` : 'It'} takes as long as copying a file that big.`, false)}
+    <input class="inp" id="expName" value="${esc(base)}-${w.names.length === 1 ? esc(w.names[0].toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')) : 'mine'}" style="font-family:var(--mono)" aria-label="Name">
+    <button class="btn primary" id="export" style="justify-content:center" ${any && !S.exporting ? '' : 'disabled'}>${S.exporting ? '<span class="spin"></span> Saving…' : form === 'adapter' ? 'Save the adapter' : 'Save a full copy'}</button>
+    <div class="muted" id="expEst"></div>
+    <div id="expRes">${r ? `<div class="note" style="margin:0"><b>Saved ${r.form === 'adapter' ? 'the adapter' : 'the copy'}</b>${r.size || r.bytes ? ` (${wsSize(r.size || r.bytes)})` : ''}<br><span class="mono" style="word-break:break-all">${esc(r.path)}</span>${window.periscope && window.periscope.revealPath ? ` · <a href="#" data-reveal-out="${esc(r.path)}">show in folder</a>` : ''}
+      <div style="margin-top:8px">To chat with it, start it in a terminal${r.form === 'adapter' ? ' (the model file and the adapter together)' : ''}:</div>${wsCopyRow(r.command || r.serve || (r.form === 'adapter' ? `llama-server -m "${S.struct.path}" --lora "${r.path}"` : `llama-server -m "${r.path}"`))}
+      <div class="dim" style="font-size:10.5px">You need a recent llama.cpp for this. Then open http://127.0.0.1:8080, or point Vision at http://127.0.0.1:8080/v1.</div></div>` : ''}</div>
+    <div class="dim" style="font-size:10.5px">The original model is never modified.</div></div></div>`;
+}
 const weights = {
   html() {
     const name = S.tensor, l = /^blk\.(\d+)\./.test(name) ? +name.split('.')[1] : S.layer;
     const edits = P().edits;
     const isFfn = /ffn_(down|gate|up)/.test(name);
     const isExp = /_exps\.weight$/.test(name);
+    const stk = stackOf(name), xl = stk ? labelOf(compId(l, 'ffn', S.wexp)) : null;
+    if (stk) S.wexp = clamp(S.wexp, 0, stk.n - 1);
     return `
-    <div class="vhead"><div><h1>Weight editor</h1><p>Browse every tensor in the GGUF, select a region or a functional neuron cluster, and zero, scale, prune, add noise to or mean-fill it. Edits apply to the live model immediately, so traces and skill tests reflect them, and they're saved with the project. Export writes a new GGUF and registers it with Ollama.</p></div>
+    <div class="vhead"><div><h1>Weight editor</h1><p>Browse every tensor in the GGUF, select a region or a functional neuron cluster, and zero, scale, prune, add noise to or mean-fill it. Edits apply to the live model immediately, so traces and skill tests reflect them, and they're saved with the project. ${BIG() ? 'Expert tensors are read one expert at a time. Export writes a llama.cpp LoRA adapter or a whole new GGUF.' : 'Export writes a new GGUF and registers it with Ollama.'}</p></div>
       <div class="tools"><div class="seg" id="wmode">${['original', 'edited', 'diff'].map((k) => `<button data-k="${k}" class="${S.wmode === k ? 'on' : ''}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div></div></div>
+    ${BIG() ? `<div id="jobBanner" class="jobline">${jobHtml()}</div>` : ''}
     <div class="w-grid">
       <div class="panel"><div class="panel-h"><span>${term('tensor', N('Tensors'))}</span><span class="r">${fmt(S.struct.n_tensors)} total</span></div><div class="tree" id="tree">
         ${S.struct.global.map((g) => `<div class="tn ${g.name === name ? 'on' : ''}" data-t="${g.name}">${g.name.replace('.weight', '')}<span>${g.dtype}</span></div>`).join('')}
-        ${S.struct.layers.map((L) => `<div class="blk ${L.l === l ? 'open' : ''}" data-b="${L.l}"><span>${L.l === l ? '▾' : '▸'} blk.${L.l}</span><span class="dim">${{ attn: 'attn', deltanet: 'Δnet', local: 'sliding', global: 'global', moe: 'MoE' }[L.type] || L.type}${edits.some((e) => e.tensor.startsWith(`blk.${L.l}.`)) ? ' <span style="color:var(--danger)">●</span>' : ''}</span></div>${L.l === l ? L.tensors.map((x) => `<div class="tn ${x.name === name ? 'on' : ''} ${edits.some((e) => e.tensor === x.name) ? 'ed' : ''}" data-t="${x.name}">${x.name.split('.').slice(2).join('.').replace('.weight', '')}<span>${x.dtype}</span></div>`).join('') : ''}`).join('')}
+        ${S.struct.layers.map((L) => `<div class="blk ${L.l === l ? 'open' : ''}" data-b="${L.l}"><span>${L.l === l ? '▾' : '▸'} blk.${L.l}</span><span class="dim">${{ attn: 'attn', deltanet: 'Δnet', local: 'sliding', global: 'global', moe: 'MoE', mla: 'MLA', kda: 'KDA' }[L.type] || L.type}${L.engram ? ' <span class="egm">◆</span>' : ''}${BIG() && !expL(L.l) ? ' dense' : ''}${edits.some((e) => e.tensor.startsWith(`blk.${L.l}.`)) ? ' <span style="color:var(--danger)">●</span>' : ''}</span></div>${L.l === l ? L.tensors.map((x) => `<div class="tn ${x.name === name ? 'on' : ''} ${edits.some((e) => e.tensor === x.name) ? 'ed' : ''}" data-t="${x.name}">${x.name.split('.').slice(2).join('.').replace('.weight', '')}<span>${x.dtype}</span></div>`).join('') : ''}`).join('')}
       </div></div>
       <div>
         <div class="panel"><div class="panel-h"><span class="mono" style="text-transform:none;letter-spacing:0;color:var(--text);font-size:12px">${esc(name)}</span><span class="r" id="tinfo"></span></div>
+          ${stk ? `<div class="exp-nav"><button class="btn sm" data-ex="-1" ${S.wexp ? '' : 'disabled'} aria-label="Previous expert">‹</button><label>Expert <input class="inp" id="expNo" type="number" min="0" max="${stk.n - 1}" value="${S.wexp}" style="width:64px"></label><span class="dim">of ${stk.n} (0 to ${stk.n - 1})</span><button class="btn sm" data-ex="1" ${S.wexp < stk.n - 1 ? '' : 'disabled'} aria-label="Next expert">›</button>
+            <span class="xl">${xl && xl.cat ? `<span class="sdot" style="background:${CATC[xl.cat]}"></span> ${esc(symName(compId(l, 'ffn', S.wexp)) || xl.label)}` : `<span class="dim">${LAB() ? PT('no clear specialty', 'unlabeled') : 'not mapped yet'}</span>`}</span></div>` : ''}
           <div class="wcv" id="wcvWrap"><div class="empty"><span class="spin"></span> Dequantizing…</div></div>
           <div class="wread"><span id="wread">hover to read values · drag to select a region</span><span>x = ne0 (input) · y = ne1 (output) · <span style="color:#58a6ff">■</span> negative <span style="color:#ff8c50">■</span> positive · max-|w| pooled</span></div>
           <div class="stats" id="wstats"></div></div>
@@ -3767,19 +4255,28 @@ const weights = {
       </div>
       <div>
         <div class="panel"><div class="panel-h"><span>Selection</span></div><div class="pb" id="wselInfo" style="padding-bottom:4px"></div>
-          ${isFfn && (isExp || !MOE()) ? `<div class="pb" style="padding-top:4px;padding-bottom:0"><select id="grpSel" style="width:100%"><option value="">${MOE() ? 'Select an expert…' : PT('Select a knowledge group…', 'Select a neuron cluster…')}</option>${Array.from({ length: NFFN() }, (_, g) => { const id = compId(l, 'ffn', g), lb = labelOf(id); return `<option value="${g}" ${S.wgroup && S.wgroup.g === g ? 'selected' : ''}>${MOE() ? 'expert ' : 'c'}${g} · ${esc(symName(id) || (lb && lb.label) || PT('no clear specialty', 'unlabeled'))}</option>`; }).join('')}</select></div>` : ''}
+          ${isFfn && !stk && (isExp || !MOE() || !expL(l)) ? `<div class="pb" style="padding-top:4px;padding-bottom:0"><select id="grpSel" style="width:100%"><option value="">${isExp ? 'Select an expert…' : PT('Select a knowledge group…', 'Select a neuron cluster…')}</option>${Array.from({ length: LF(l).n }, (_, g) => { const id = compId(l, 'ffn', g), lb = labelOf(id); return `<option value="${g}" ${S.wgroup && S.wgroup.g === g ? 'selected' : ''}>${isExp ? 'expert ' : 'c'}${g} · ${esc(symName(id) || (lb && lb.label) || PT('no clear specialty', 'unlabeled'))}</option>`; }).join('')}</select></div>` : ''}
           <div class="opgrid"><button class="btn danger" data-op="zero">⌀ Zero</button><button class="btn" data-op="scale">× Scale <input id="opK" class="inp kbtn" value="0.5" style="width:38px"></button><button class="btn" data-op="prune">✂ Prune small</button><button class="btn" data-op="noise">≈ Add noise</button><button class="btn" data-op="mean">μ Mean-fill</button><button class="btn" data-op="restore">↺ Restore tensor</button></div></div>
         <div class="panel"><div class="panel-h"><span>Edit log</span><span class="r">${edits.length} active</span></div><div class="elog">
           ${edits.map((e) => `<div class="li"><span class="sdot" style="background:var(--danger)"></span><div class="grow"><div class="cond" title="${esc(e.note || '')}">${esc(e.note || e.op)}</div><div class="sub mono">${esc(e.tensor.replace('.weight', ''))} · ${e.op}${e.k != null && e.op === 'scale' ? ' ×' + e.k : ''}</div></div><button class="ibtn" data-undo="${e.id}" title="Undo">↶</button></div>`).join('') || '<div class="empty">No edits yet</div>'}</div></div>
-        <div class="panel"><div class="panel-h"><span>Export</span></div><div class="pb" style="display:grid;gap:7px">
+        ${BIG() ? bigExportHtml() : `<div class="panel"><div class="panel-h"><span>Export</span></div><div class="pb" style="display:grid;gap:7px">
           <input class="inp" id="expName" value="${esc(S.struct.name.split(':')[0])}-periscope:edit-${edits.length}" style="font-family:var(--mono)">
           <button class="btn primary" id="export" style="justify-content:center" ${edits.length ? '' : 'disabled'}>Save as new Ollama model</button>
-          <div class="dim" style="font-size:10.5px">The original model is never modified. Edited tensors are written as F16, so the edit is exact; all other tensors are copied byte-for-byte.</div><div id="expRes"></div></div></div>
+          <div class="dim" style="font-size:10.5px">The original model is never modified. Edited tensors are written as F16, so the edit is exact; all other tensors are copied byte-for-byte.</div><div id="expRes"></div></div></div>`}
       </div>
     </div>`;
   },
   mount() {
     loadTensor();
+    if (BIG() && (P().edits.length || (S.strands && S.strands.status && S.strands.status.live))) {   // what it needs, from the engine
+      const f = ($('#main input[name=expForm]:checked') || {}).value;
+      api(`/estimate?op=export&form=${f}`).then((r) => { const el = $('#expEst'); if (el && r.free != null) el.innerHTML = f === 'full' ? `Writes ${wsSize(r.bytes)}, ${spanText(r.seconds)}. ${r.free > r.bytes ? `There are ${wsSize(r.free)} free on that drive.` : `<span class="wrn">Only ${wsSize(r.free)} are free on that drive.</span>`}` : `Writes ${wsSize(r.bytes)}, in seconds.`; }).catch(() => {});
+    }
+    if (BIG() && !S.strands) api('/strands').then((r) => { S.strands = r; renderStatus(); if (S.view === 'weights') go('weights'); }).catch(() => {});   // the live strand is what an adapter holds
+    const ex = $('#expNo'), pick = (n) => { const k = stackOf(S.tensor); S.wexp = clamp(Math.round(n) || 0, 0, k.n - 1); S.wsel = null; go('weights'); };
+    if (ex) ex.onchange = () => pick(+ex.value);
+    document.querySelectorAll('.exp-nav [data-ex]').forEach((b) => { b.onclick = () => pick(S.wexp + +b.dataset.ex); });
+    if (BIG()) $('#main').onchange = (e) => { if (e.target.name === 'expForm') { S.exportForm = e.target.value; const y = $('#main').scrollTop; go('weights'); $('#main').scrollTop = y; } };
     $('#tree').onclick = (e) => { const t = e.target.closest('.tn'); if (t) { S.tensor = t.dataset.t; S.wsel = null; S.wgroup = null; go('weights'); return; } const b = e.target.closest('.blk'); if (b) { S.layer = +b.dataset.b; S.tensor = ffnDown(S.layer); S.wsel = null; S.wgroup = null; go('weights'); } };
     $('#wmode').onclick = (e) => { const b = e.target.closest('button'); if (b) { S.wmode = b.dataset.k; $('#wmode').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); drawW(); drawHist(); } };
     const gs = $('#grpSel'); if (gs) gs.onchange = async (e) => {
@@ -3795,10 +4292,11 @@ const weights = {
         try {
           if (op === 'restore') { await api('/edits/remove', { tensor: S.tensor }); }
           else {
+            const stk = stackOf(S.tensor);
             if (!S.wsel && !S.wgroup) { toast('Select a region or a neuron cluster first'); return; }
             const k = op === 'scale' ? +($('#opK').value || 0.5) : op === 'noise' ? 0.5 : 0;
-            const body = S.wgroup ? { tensor: S.tensor, idx: S.wgroup.neurons, axis: S.wgroup.axis, op, k, note: `${op} ${S.tensor.replace('.weight', '')} ${S.wgroup.expert ? 'expert ' : 'cluster c'}${S.wgroup.g}${labelOf(compId(S.wgroup.l, 'ffn', S.wgroup.g)) && labelOf(compId(S.wgroup.l, 'ffn', S.wgroup.g)).label ? ' (' + labelOf(compId(S.wgroup.l, 'ffn', S.wgroup.g)).label + ')' : ''}` }
-              : { tensor: S.tensor, ...S.wsel, op, k, note: `${op} ${S.tensor.replace('.weight', '')} [${S.wsel.x0}–${S.wsel.x1}, ${S.wsel.y0}–${S.wsel.y1}]` };
+            const body = S.wgroup ? { tensor: S.tensor, ...(stk && S.wgroup.expert ? { expert: S.wgroup.g } : { idx: S.wgroup.neurons, axis: S.wgroup.axis, ...(stk ? { expert: S.wexp } : {}) }), op, k, note: `${op} ${S.tensor.replace('.weight', '')} ${S.wgroup.expert ? 'expert ' : 'cluster c'}${S.wgroup.g}${labelOf(compId(S.wgroup.l, 'ffn', S.wgroup.g)) && labelOf(compId(S.wgroup.l, 'ffn', S.wgroup.g)).label ? ' (' + labelOf(compId(S.wgroup.l, 'ffn', S.wgroup.g)).label + ')' : ''}` }
+              : { tensor: S.tensor, ...S.wsel, ...(stk ? { y0: S.wsel.y0 + S.wexp * stk.per, y1: S.wsel.y1 + S.wexp * stk.per, expert: S.wexp } : {}), op, k, note: `${op} ${S.tensor.replace('.weight', '')}${stk ? ` expert ${S.wexp}` : ''} [${S.wsel.x0}–${S.wsel.x1}, ${S.wsel.y0}–${S.wsel.y1}]` };
             await api('/edits', body);
           }
           S.struct.project = await api('/project', {});
@@ -3807,6 +4305,16 @@ const weights = {
         return;
       }
       const u = e.target.closest('[data-undo]'); if (u) { await api('/edits/remove', { id: u.dataset.undo }); S.struct.project = await api('/project', {}); S.tview = null; renderStatus(); go('weights'); return; }
+      const cp = e.target.closest('[data-copy]'); if (cp) { copyText(cp.dataset.copy); return; }
+      const ro = e.target.closest('[data-reveal-out]'); if (ro) { e.preventDefault(); window.periscope.revealPath(ro.dataset.revealOut); return; }
+      if (e.target.id === 'export' && BIG()) {
+        const form = ($('#main input[name=expForm]:checked') || {}).value || 'adapter', name = $('#expName').value.trim(); if (!name) { toast('Give it a name first', true); return; }
+        S.exporting = true; S.exportRes = null; go('weights');
+        try { S.exportRes = { form, ...(await follow(await api('/export', { name, form }), form === 'adapter' ? 'Saving the adapter' : 'Saving a full copy')) }; toast(`Saved ${S.exportRes.path}`); }
+        catch (er) { if (!er.told) toast(er.message, true); }
+        S.exporting = false; if (S.view === 'weights') go('weights');
+        return;
+      }
       if (e.target.id === 'export') {
         const b = e.target; b.disabled = true; b.innerHTML = '<span class="spin"></span> Writing GGUF & registering…';
         try { const r = await api('/export', { name: $('#expName').value.trim() }); $('#expRes').innerHTML = `<div class="note">Saved <span class="mono">${esc(r.ollama)}</span>. Try it: <code>ollama run ${esc(r.ollama)}</code></div>`; toast('Exported ' + r.ollama); }
@@ -3817,13 +4325,14 @@ const weights = {
   },
 };
 async function loadTensor() {
-  const name = S.tensor;
-  if (!S.tview || S.tview.name !== name) {
-    try { S.tview = await api(`/tensor?name=${encodeURIComponent(name)}`); } catch (e) { $('#wcvWrap').innerHTML = `<div class="empty err">${esc(e.message)}</div>`; return; }
+  const name = S.tensor, stk = stackOf(name), ex = S.wexp;
+  if (!S.tview || S.tview.name !== name || (stk && S.tview._ex !== ex)) {
+    try { S.tview = await api(`/tensor?name=${encodeURIComponent(name)}${stk ? `&expert=${ex}` : ''}`); S.tview._ex = ex; } catch (e) { $('#wcvWrap').innerHTML = `<div class="empty err">${esc(e.message)}</div>`; return; }
     S.tview._cur = f16(S.tview.grid.cur); S.tview._orig = f16(S.tview.grid.orig);
   }
-  if (S.view !== 'weights' || S.tensor !== name) return;
+  if (S.view !== 'weights' || S.tensor !== name || (stk && S.wexp !== ex)) return;
   const v = S.tview;
+  if (stk && !S.wsel) S.wgroup = { l: +name.split('.')[1], g: ex, neurons: Array.from({ length: stk.per }, (_, i) => ex * stk.per + i), axis: 'y', expert: true, whole: v.expert != null };   // all of this expert, until you drag a region
   $('#tinfo').textContent = `${v.shape.join(' × ')} · ${v.dtype} · ${fmt(v.n)} params${v.edited ? ' · edited' : ''}`;
   $('#wstats').innerHTML = `<div><b>${v.stats.mean.toExponential(2)}</b><span>mean</span></div><div><b>${v.stats.std.toExponential(2)}</b><span>std</span></div><div><b>${(v.stats.zeros * 100).toFixed(2)}%</b><span>zeros</span></div><div><b>${v.stats.min.toFixed(4)}</b><span>min</span></div><div><b>${v.stats.max.toFixed(4)}</b><span>max</span></div><div><b>${v.dtype}</b><span>stored type</span></div>`;
   $('#wcvWrap').innerHTML = '<canvas id="wcv"></canvas>';
@@ -3831,7 +4340,7 @@ async function loadTensor() {
 }
 // Rows/columns that belong to one FFN cluster (dense) or one expert (MoE: its rows in the stacked expert tensor).
 async function groupFor(l, g, tensor) {
-  if (MOE()) {
+  if (MOE() && expL(l)) {
     const t = S.struct.layers[l].tensors.find((x) => x.name === tensor), per = t ? t.shape[1] : HP().d_model;
     return { l, g, neurons: Array.from({ length: per }, (_, i) => g * per + i), axis: 'y', expert: true };
   }
@@ -3840,7 +4349,7 @@ async function groupFor(l, g, tensor) {
 }
 function drawW() {
   const v = S.tview; if (!v || !$('#wcv')) return;
-  const sh = v.experts ? v.vshape : v.shape;
+  const sh = v.shape.length === 3 ? v.vshape : v.shape;
   const gw = v.grid.w, gh = v.grid.h, ne0 = sh[0], ne1 = sh[1] || 1;
   const wrap = $('#wcvWrap'), W = Math.min(Math.max(gw, 300), wrap.clientWidth - 24), H = v.shape.length > 1 ? Math.max(24, Math.round(gh * W / gw)) : 28;
   const off = document.createElement('canvas'); off.width = gw; off.height = gh;
@@ -3854,8 +4363,9 @@ function drawW() {
   oc.putImageData(img, 0, 0);
   const cv = $('#wcv'), c = setupCanvas(cv, W, H); c.imageSmoothingEnabled = false; c.drawImage(off, 0, 0, W, H);
   const toPx = (s) => ({ x: s.x0 / ne0 * W, y: s.y0 / ne1 * H, w: (s.x1 - s.x0 + 1) / ne0 * W, h: (s.y1 - s.y0 + 1) / ne1 * H });
-  for (const e of P().edits.filter((e) => e.tensor === S.tensor && e.idx == null && e.x0 != null)) { const p = toPx(e); c.strokeStyle = '#f2768e'; c.setLineDash([3, 3]); c.strokeRect(p.x + .5, p.y + .5, Math.max(1, p.w - 1), Math.max(1, p.h - 1)); c.setLineDash([]); }
-  if (S.wgroup && S.wgroup.expert) { const n = S.wgroup.neurons, y0 = n[0] / ne1 * H, y1 = (n[n.length - 1] + 1) / ne1 * H; c.fillStyle = 'rgba(94,225,201,.18)'; c.fillRect(0, y0, W, y1 - y0); c.strokeStyle = '#5ee1c9'; c.lineWidth = 1.5; c.strokeRect(.5, y0 + .5, W - 1, Math.max(1, y1 - y0 - 1)); }
+  for (const e of P().edits.filter((e) => e.tensor === S.tensor && e.idx == null && e.x0 != null)) { const k = v.expert != null ? v.expert * ne1 : 0; if (e.y1 < k || e.y0 >= k + (v.expert != null ? ne1 : Infinity)) continue; const p = toPx({ ...e, y0: e.y0 - k, y1: e.y1 - k }); c.strokeStyle = '#f2768e'; c.setLineDash([3, 3]); c.strokeRect(p.x + .5, p.y + .5, Math.max(1, p.w - 1), Math.max(1, p.h - 1)); c.setLineDash([]); }
+  if (S.wgroup && S.wgroup.whole) { c.strokeStyle = '#5ee1c9'; c.lineWidth = 1.5; c.strokeRect(.75, .75, W - 1.5, H - 1.5); }
+  else if (S.wgroup && S.wgroup.expert) { const n = S.wgroup.neurons, y0 = n[0] / ne1 * H, y1 = (n[n.length - 1] + 1) / ne1 * H; c.fillStyle = 'rgba(94,225,201,.18)'; c.fillRect(0, y0, W, y1 - y0); c.strokeStyle = '#5ee1c9'; c.lineWidth = 1.5; c.strokeRect(.5, y0 + .5, W - 1, Math.max(1, y1 - y0 - 1)); }
   else if (S.wgroup) { c.fillStyle = 'rgba(94,225,201,.55)'; for (const n of S.wgroup.neurons) { if (S.wgroup.axis === 'x') c.fillRect(n / ne0 * W, 0, Math.max(1, W / ne0), 4); else c.fillRect(0, n / ne1 * H, 4, Math.max(1, H / ne1)); } }
   if (S.wsel) { const p = toPx(S.wsel); c.fillStyle = 'rgba(94,225,201,.12)'; c.fillRect(p.x, p.y, p.w, p.h); c.strokeStyle = '#5ee1c9'; c.lineWidth = 1.5; c.strokeRect(p.x + .5, p.y + .5, p.w - 1, p.h - 1); }
   let drag = null;
@@ -3875,6 +4385,7 @@ function drawHist() {
 }
 function selInfo() {
   const s = S.wsel, g = S.wgroup, el = $('#wselInfo'); if (!el) return;
+  if (g && g.whole) { const id = compId(g.l, 'ffn', g.g), lb = labelOf(id); el.innerHTML = `<dl class="kv"><dt>selected</dt><dd>all of expert ${g.g}</dd><dt>rows</dt><dd>${fmt(g.neurons.length)}</dd><dt>label</dt><dd>${esc((lb && lb.label) || PT('no clear specialty', 'unlabeled'))}</dd></dl><div class="dim" style="font-size:10.5px;margin-top:6px">Drag on the matrix to select only a part of it.</div>`; return; }
   if (g) { const lb = labelOf(compId(g.l, 'ffn', g.g)); el.innerHTML = `<dl class="kv"><dt>${g.expert ? 'expert' : 'cluster'}</dt><dd>L${g.l}.G${g.g}</dd><dt>${g.expert ? 'rows' : 'neurons'}</dt><dd>${g.neurons.length} (${g.axis === 'x' ? 'columns' : 'rows'})</dd><dt>label</dt><dd>${esc((lb && lb.label) || PT('no clear specialty', 'unlabeled'))}</dd><dt>first</dt><dd>${g.neurons.slice(0, 5).join(', ')}…</dd></dl>`; return; }
   el.innerHTML = s ? `<dl class="kv"><dt>in (ne0)</dt><dd>${s.x0} – ${s.x1}</dd><dt>out (ne1)</dt><dd>${s.y0} – ${s.y1}</dd><dt>weights</dt><dd>${fmt((s.x1 - s.x0 + 1) * (s.y1 - s.y0 + 1))}</dd></dl>` : '<div class="dim">Drag on the matrix to select a region, or pick a functional neuron cluster.</div>';
 }
@@ -3886,27 +4397,32 @@ function renderInspector() {
   if (!S.struct) { el.innerHTML = ''; return; }
   if (S.view === 'weights' && S.tview) {
     const v = S.tview, m = /^blk\.(\d+)\.ffn_/.exec(S.tensor), L = LAB();
+    let more = 0;                          // hundreds of experts: the ones it is surest about
+    const short = (ids) => { if (!BIG() || ids.length <= 30) return ids; more = ids.length - 30; return ids.sort((x, y) => L[y].conf - L[x].conf).slice(0, 30); };
     el.innerHTML = `<div class="in-sec"><h4>Tensor</h4><div class="in-title" style="font-size:12.5px;word-break:break-all">${esc(S.tensor)}</div><div class="in-kind">${v.dtype} · ${v.shape.join(' × ')}</div></div>
       <div class="in-sec"><dl class="kv"><dt>Parameters</dt><dd>${fmt(v.n)}</dd><dt>Edited</dt><dd>${v.edited ? 'yes' : 'no'}</dd><dt>Std</dt><dd>${v.sd.toExponential(2)}</dd></dl></div>
-      ${m && L ? `<div class="in-sec"><h4>${MOE() ? 'Labeled experts in this layer' : 'Functional clusters in this layer'}</h4>${Array.from({ length: NFFN() }, (_, g) => compId(+m[1], 'ffn', g)).filter((id) => L[id] && L[id].cat).map((id) => `<div class="li" style="padding:4px 0;border:0;cursor:pointer" data-cl="${id}"><span class="sdot" style="background:${CATC[L[id].cat]}"></span><div class="grow"><span class="mono">${MOE() ? 'e' : 'c'}${parseComp(id).idx}</span> ${esc(symName(id) || L[id].label)}</div></div>`).join('') || '<div class="dim">None labeled</div>'}</div>` : ''}
-      <div class="in-sec"><h4>Tip</h4><div class="muted">${MOE() ? 'Expert tensors hold all experts stacked on top of each other: each expert is one horizontal band. Pick an expert above to select its band, then Zero it to remove that expert from the saved model.' : 'In <span class="mono">ffn_down</span>, each input column is one neuron\'s write to the residual stream. Zeroing a cluster\'s columns is the permanent version of “Zero (ablate)” in the Debugger.'}</div></div>`;
-    el.onclick = async (e) => { const r = e.target.closest('[data-cl]'); if (r) { const c = parseComp(r.dataset.cl); const gs = $('#grpSel'); if (gs) { gs.value = String(c.idx); gs.dispatchEvent(new Event('change')); } } };
+      ${m && L ? `<div class="in-sec"><h4>${expL(+m[1]) ? 'Labeled experts in this layer' : 'Functional clusters in this layer'}</h4>${short(Array.from({ length: LF(+m[1]).n }, (_, g) => compId(+m[1], 'ffn', g)).filter((id) => L[id] && L[id].cat)).map((id) => `<div class="li" style="padding:4px 0;border:0;cursor:pointer" data-cl="${id}"><span class="sdot" style="background:${CATC[L[id].cat]}"></span><div class="grow"><span class="mono">${expL(+m[1]) ? 'e' : 'c'}${parseComp(id).idx}</span> ${esc(symName(id) || L[id].label)}</div></div>`).join('') || '<div class="dim">None labeled</div>'}${more ? `<div class="dim" style="margin-top:6px">and ${more} more: the Atlas shows them all</div>` : ''}</div>` : ''}
+      <div class="in-sec"><h4>Tip</h4><div class="muted">${stackOf(S.tensor) ? `This tensor holds ${stackOf(S.tensor).n} experts, each its own matrix, and you see one at a time. Zero one to remove it from this model until you undo it; Export keeps the change.` : MOE() && m && !expL(+m[1]) ? 'This layer has no experts: all of its neurons work on every word. Pick a knowledge group above to select its neurons.' : MOE() ? 'Expert tensors hold all experts stacked on top of each other: each expert is one horizontal band. Pick an expert above to select its band, then Zero it to remove that expert from the saved model.' : 'In <span class="mono">ffn_down</span>, each input column is one neuron\'s write to the residual stream. Zeroing a cluster\'s columns is the permanent version of “Zero (ablate)” in the Debugger.'}</div></div>`;
+    el.onclick = async (e) => { const r = e.target.closest('[data-cl]'); if (r) { const c = parseComp(r.dataset.cl); if (stackOf(S.tensor)) { S.wexp = c.idx; S.wsel = null; go('weights'); return; } const gs = $('#grpSel'); if (gs) { gs.value = String(c.idx); gs.dispatchEvent(new Event('change')); } } };
     return;
   }
   el.onclick = null;
   if (!S.sel) { el.innerHTML = `<div class="in-sec"><h4>Inspector</h4><div class="muted">Click a component in the Atlas, a fired component in Trace, or a cluster in Skills to see what it does and act on it.</div></div>${LAB() ? '' : '<div class="in-sec"><div class="muted">Tip: label the model first (Atlas → Label components).</div></div>'}`; return; }
   if (S.sel.type === 'layer') {
     const L = S.struct.layers[S.sel.l];
-    el.innerHTML = `<div class="in-sec"><h4>Layer</h4><div class="in-title">L${L.l}</div><div class="in-kind">${tyN(L.l)}</div></div><div class="in-sec"><dl class="kv"><dt>Parameters</dt><dd>${fmt(L.params)}</dd><dt>Tensors</dt><dd>${L.tensors.length}</dd></dl></div><div class="in-sec"><div class="muted">Click a cell in this column to inspect a head or neuron cluster.</div></div>`;
+    el.innerHTML = `<div class="in-sec"><h4>Layer</h4><div class="in-title">L${L.l}</div><div class="in-kind">${tyN(L.l)}${L.engram ? ' · <span class="egm">◆</span> engram' : ''}</div></div><div class="in-sec"><dl class="kv"><dt>Parameters</dt><dd>${fmt(L.params)}</dd><dt>Tensors</dt><dd>${L.tensors.length}</dd>${BIG() ? `<dt>${expL(L.l) ? 'Experts' : 'Knowledge groups'}</dt><dd>${LF(L.l).n}${expL(L.l) ? '' : ' (dense)'}</dd>` : ''}</dl></div><div class="in-sec"><div class="muted">Click a cell in this column to inspect a head or neuron cluster.</div></div>`;
     return;
   }
   const id = S.sel.id, c = parseComp(id), lb = labelOf(id), sym = symName(id) || '', fz = frozenSpec(id);
   const hp = HP();
-  const kind = c.kind === 'mixer' ? (isAttn(c.l) ? `${tyN(c.l)} · query head ${c.idx} (kv head ${Math.floor(c.idx / (hp.heads / hp.kv_heads))})` : `DeltaNet key group ${c.idx} (value heads ${c.idx} & ${c.idx + hp.ssm_key_heads})`) : MOE() ? `Expert ${c.idx} of ${S.struct.experts}${lb && lb.expert ? ` · handled ${(lb.expert.usage * 100).toFixed(0)}% of test words` : ''}` : `FFN neuron cluster ${c.idx} · ${S.struct.ffn_group_size} neurons${S.struct.labels && S.struct.labels.clustered ? ' grouped by function' : ''}`;
+  // Qwen4's DeltaNet value heads, by the key head they work with, dealt out over the components (big/qwen4exp.py dn_heads)
+  const dnHeads = () => { const v = hp.ssm_value_heads, k = hp.ssm_key_heads, o = Array.from({ length: v }, (_, j) => j).sort((a, b) => (a % k) - (b % k) || a - b); return o.filter((_, i) => Math.floor(i * NMIX() / v) === c.idx); };
+  const kind = BIG() && c.kind === 'mixer' && LT(c.l) !== 'attn' ? (LT(c.l) === 'kda' ? `KDA · head ${c.idx} of ${hp.heads}, with its own ${hp.kda_head_dim}×${hp.kda_head_dim} memory` : LT(c.l) === 'mla' ? `MLA · head ${c.idx} of ${hp.heads}` : `Gated DeltaNet · value head${dnHeads().length === 1 ? '' : 's'} ${dnHeads().join(' & ')} of ${hp.ssm_value_heads}`)
+    : MOE() && c.kind === 'ffn' && !expL(c.l) ? `Knowledge group ${c.idx} of ${LF(c.l).n} · a dense layer: no experts, every word uses it` : c.kind === 'mixer' ? (isAttn(c.l) ? `${tyN(c.l)} · query head ${c.idx} (kv head ${Math.floor(c.idx / (hp.heads / hp.kv_heads))})` : `DeltaNet key group ${c.idx} (value heads ${c.idx} & ${c.idx + hp.ssm_key_heads})`) : MOE() ? `Expert ${c.idx} of ${S.struct.experts}${lb && lb.expert ? ` · handled ${(lb.expert.usage * 100).toFixed(0)}% of test words` : ''}` : `FFN neuron cluster ${c.idx} · ${S.struct.ffn_group_size} neurons${S.struct.labels && S.struct.labels.clustered ? ' grouped by function' : ''}`;
   const act = S.trace ? traceAct(id, S.tok) : null;
   const zs = lb && lb.z ? Object.entries(lb.z).sort((a, b) => b[1] - a[1]) : [];
   el.innerHTML = `
-    ${S.plain ? `<div class="in-sec"><h4>In plain English</h4><div class="plainsum">${PL.summary(id, c, lb, { layers: hp.layers, groupSize: S.struct.ffn_group_size, moe: MOE(), experts: S.struct.experts, topk: S.struct.top_k })}</div><div class="plaintry"><b>Try:</b> ${PL.tryNext(c, lb)}</div></div>` : ''}
+    ${S.plain ? `<div class="in-sec"><h4>In plain English</h4><div class="plainsum">${PL.summary(id, c, lb, { layers: hp.layers, groupSize: MOE() && !expL(c.l) ? Math.round(hp.ffn / LF(c.l).n) : S.struct.ffn_group_size, moe: MOE() && (c.kind !== 'ffn' || expL(c.l)), type: BIG() ? LT(c.l) : null, experts: S.struct.experts, topk: S.struct.top_k })}</div><div class="plaintry"><b>Try:</b> ${PL.tryNext(c, lb)}</div></div>` : ''}
     <div class="in-sec"><h4>Component</h4><div class="in-title">${id}</div><div class="in-kind">Layer ${c.l} · ${kind}</div>
       <div class="symin" style="margin-top:9px"><input class="inp" id="symName" placeholder="name this symbol…" value="${esc(sym)}"><button class="btn sm" id="symSave">Save</button></div></div>
     <div class="in-sec"><h4>Label</h4>${lb && lb.cat ? `<span class="catchip" style="background:${CATC[lb.cat]}22;color:${CATC[lb.cat]};border:1px solid ${CATC[lb.cat]}55">${CATN[lb.cat]}</span><div class="labelbig">${esc(lb.label)}</div>
@@ -3926,13 +4442,14 @@ function renderInspector() {
   $('#aAmp').onclick = async () => { const f = { ...P().frozen, [id]: { mode: 'amplify', k: 2 } }; await saveProject({ frozen: f }); renderInspector(); toast(`${id} amplified ×2 in traces & tests`); };
   $('#aBp').onclick = async () => { const bps = [...P().breakpoints, { id: 'BP-' + (P().breakpoints.length + 1), on: true, cond: `act(${sym || id}) > 0.8` }]; await saveProject({ breakpoints: bps }); go('debug'); };
   $('#aW').onclick = async () => {
-    if (c.kind === 'ffn') { S.tensor = ffnDown(c.l); S.wgroup = await groupFor(c.l, c.idx, S.tensor); }
-    else { S.tensor = `blk.${c.l}.${isAttn(c.l) ? 'attn_output' : 'ssm_out'}.weight`; const w = isAttn(c.l) ? hp.head_dim : hp.ssm_state; S.wgroup = null; S.wsel = { x0: c.idx * w, x1: c.idx * w + w - 1, y0: 0, y1: hp.d_model - 1 }; }
+    if (c.kind === 'ffn' && BIG() && expL(c.l)) { S.tensor = ffnDown(c.l); S.wexp = c.idx; S.wsel = null; S.wgroup = null; }
+    else if (c.kind === 'ffn') { S.tensor = ffnDown(c.l); S.wgroup = await groupFor(c.l, c.idx, S.tensor); }
+    else { const kda = LT(c.l) === 'kda'; S.tensor = `blk.${c.l}.${isAttn(c.l) || kda ? 'attn_output' : 'ssm_out'}.weight`; const w = kda ? hp.kda_head_dim : isAttn(c.l) ? hp.head_dim : hp.ssm_state; S.wgroup = null; S.wsel = { x0: c.idx * w, x1: c.idx * w + w - 1, y0: 0, y1: hp.d_model - 1 }; }
     S.tview = null; go('weights');
   };
   $('#aMod').onclick = async () => { const name = prompt('Add to module (name):', Object.keys(P().modules || {})[0] || 'my-module'); if (!name) return; const m = (P().modules || {})[name]; await api('/modules', { name, components: [...new Set([...(m ? m.components : []), id])], source: m ? m.source : 'manual' }); await refreshStruct(); toast(`${id} added to ${name}`); };
   const tr = $('#aTr'); if (tr) tr.onclick = () => { let best = S.trace.n_prompt, bv = -1; for (let t = S.trace.n_prompt - 1; t < S.trace.T; t++) { const a = traceAct(id, t); if (a > bv) { bv = a; best = t; } } S.tok = best; go('trace'); };
-  const nlb = $('#nameLLM'); if (nlb) nlb.onclick = async () => { nlb.disabled = true; nlb.innerHTML = '<span class="spin"></span> Asking the model…'; try { const r = await api('/labels/name', { id }); S.struct.labels.components[id] = r; renderInspector(); const vi = VIEWS_IMPL[S.view]; vi.onSelect && vi.onSelect(); } catch (e) { toast(e.message, true); nlb.disabled = false; } };
+  const nlb = $('#nameLLM'); if (nlb) nlb.onclick = async () => { if (!await askTime('Name it with the model', 'The model reads the examples above and answers with a short name.', [['trace', { tokens: 16 }]], {}, 'Ask it')) return; nlb.disabled = true; nlb.innerHTML = '<span class="spin"></span> Asking the model…'; try { const r = await api('/labels/name', { id }); S.struct.labels.components[id] = r; renderInspector(); const vi = VIEWS_IMPL[S.view]; vi.onSelect && vi.onSelect(); } catch (e) { toast(e.message, true); nlb.disabled = false; } };
 }
 
 const VIEWS_IMPL = { start, atlas, trace, debug, skills, transplant, weights, strands, workshop };

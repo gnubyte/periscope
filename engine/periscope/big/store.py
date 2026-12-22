@@ -23,6 +23,11 @@ that is kept between calls:
 - pieces read ahead (`prefetch`), at most an eighth of the budget;
 - what is left when the whole file fits: expanded float32 weights, which saves most of the time of a matmul with few
   tokens (measured on a CPU with Q4_K: 6 to 18 times faster for one token, 3 to 5 times for sixteen; not on a Mac).
+Not in it: the expanded weights that `hold` keeps while one layer works on several texts (1.25 GB at most). Whoever needs
+room for more than that asks for a part of the budget with `lend`.
+
+Reading and computing overlap: `coming` takes the list of what the next layers need, in order, and the readers stay
+ahead of the work along it.
 
 Files are read with pread in background threads and never through a memory map: a map of a file that is cut short, or
 on a drive that is unplugged, kills the process when it is touched. Here it raises a `StoreError` that says in a
@@ -34,6 +39,7 @@ import errno
 import os
 import threading
 import time
+import weakref
 from collections import OrderedDict, deque
 
 import numpy as np
@@ -48,6 +54,8 @@ PIECE = 1 << 24            # weights in a piece: 64 MB as float32, 9 MB as Q4_K
 READ = 8 << 20             # bytes per pread
 READERS = 6                # threads that read
 STALL = 60.0               # seconds without a single byte from any file before a read is given up
+HOLD = 1.25e9              # bytes of expanded weights kept while a layer works on several texts: GLM's first three layers
+                           # have matrices for 1.15 GB, its others 0.66, Qwen4's 0.27 at most
 
 
 class StoreError(RuntimeError):
@@ -139,6 +147,21 @@ class _Files:
                 return
             if attempt:
                 raise err
+
+    def read_each(self, path: str, parts: list, cached: bool = False, what: str = "") -> None:
+        """`read` for many small parts [(offset, out)] of one file, which is opened and looked after once: for a few
+        hundred bytes that takes longer than reading them."""
+        ent, i = self._take(path, cached), 0
+        try:
+            for i, (offset, out) in enumerate(parts):
+                self._fill(ent[0], offset, out)
+            return
+        except (OSError, EOFError):
+            pass
+        finally:
+            self._give((path, cached), ent)
+        for offset, out in parts[i:]:              # these say what is wrong, or get over it
+            self.read(path, offset, out, cached, what)
 
     def _fill(self, fd: int, offset: int, out: memoryview) -> None:
         at, n = 0, len(out)
@@ -241,13 +264,15 @@ class _Cache:
                 return ent[0]
         return None
 
-    def put(self, k, v, n: int, rank: int) -> bool:
+    def put(self, k, v, n: int, rank: int, scan: bool = False) -> bool:
+        """`scan`: this is a pass over all experts, one after the other. Then an expert only takes a free place: the
+        one it would push out is needed again before it is itself."""
         self.drop(k)
         self.clock += n
         gap = self.clock - self.seen[k] if k in self.seen else float("inf")
         if rank == 0:
             self.seen[k] = self.clock
-        if n > self.limit or (rank == 1 and not self.may_fit(n)):
+        if n > self.limit or (rank == 1 and not self.may_fit(n)) or (rank == 1 and scan and self.held + n > self.limit):
             return False
         out, free = [], self.limit - self.held     # decided first: nothing is thrown out for a piece that can't stay
         for r in (1, 0):
@@ -297,6 +322,34 @@ class _Load:
         self.key, self.n, self.hint, self.gen = key, n, hint, gen
         self.state, self.users = "queued", 0          # queued -> running -> done
         self.done, self.data, self.error = threading.Event(), None, None
+
+
+class Hold:
+    """Expanded weights of the tensors `names`, kept from their first use until nobody has this object any more: a layer
+    that works on 24 texts expands its matrices once, not 24 times. What doesn't fit in `room` bytes is expanded
+    every time."""
+
+    def __init__(self, names, room: float = HOLD):
+        self.names, self.room, self.w = frozenset(names), room, {}
+
+    def fits(self, n: int) -> bool:
+        return n <= self.room
+
+    def put(self, k, w):
+        if k not in self.w and self.fits(n := w.numel() * 4):
+            self.w[k] = w
+            self.room -= n
+
+    def drop(self):
+        self.names, self.w = frozenset(), {}
+
+
+class Loan:
+    """A part of the budget, given back by `back` or when nobody has this object any more."""
+
+    def __init__(self, store: "Store", n: float):
+        self.back = weakref.finalize(self, Store._take_back, weakref.ref(store), n)
+        self.back.atexit = False
 
 
 class _Info:
@@ -355,6 +408,10 @@ class Matrix:
         self.store, self.name = store, name
         self.shape = store.shape(name)
         self.edited: torch.Tensor | None = None
+
+    def blocks(self):
+        """The rows in order as float32 blocks [n, in], so that none of it needs the whole matrix at once."""
+        return iter([self.edited]) if self.edited is not None else self.store._blocks(self.name, None)
 
     def full(self, rows=None) -> torch.Tensor:
         """float32 [out, in] (or the given rows) on the device."""
@@ -423,6 +480,14 @@ class Experts:
         S, name = self.store, self.name
         return _run(xs, lambda x: S._many(name, es, x), lambda g: S._many(name, es, g, True))
 
+    def back_many(self, es, gs: torch.Tensor) -> torch.Tensor:
+        """The way back through `mm_many`: gs [k, n, out], a gradient at each expert's output -> [k, n, in]."""
+        es, gs = [self._e(e) for e in es], gs.float()
+        if any(e in self.edited for e in es):
+            return torch.stack([gs[i] @ self.edited[e] if e in self.edited else
+                                self.store._mul(self.name, e, gs[i], True) for i, e in enumerate(es)])
+        return self.store._many(self.name, es, gs, True)
+
     def numpy(self, e: int | None = None) -> np.ndarray:
         if e is not None:
             w = self.full(e).cpu().numpy()
@@ -453,12 +518,18 @@ class Store:
         # Noted now, since `gf` may be closed while the store lives on; in full, since the working folder may change.
         whole = {str(p): os.path.abspath(p) for p in gf.paths}
         self._places = {n: (w := gf.where(n))._replace(path=whole.get(w.path) or os.path.abspath(w.path)) for n in gf.tensors}
-        self._streamed = memory.sizes(gf)["streamed"]
+        self.sizes = memory.sizes(gf)
+        self._streamed = self.sizes["streamed"]
         self._infos: dict[str, _Info] = {}
+        self._cut: dict = {}                           # (name, part) -> its pieces
         self._files, self._pool = _Files(self._sizes_now(gf)), _Pool()
         self._raw, self._hot = _Cache(0), _Cache(0)
         self._loading: dict = {}                       # key -> _Load: being read, or read ahead and not used yet
         self._ahead = self._gen = 0                    # bytes held or asked for by hints; number of prefetch calls
+        self._next: OrderedDict = OrderedDict()        # pieces that `coming` named and nobody has asked for yet
+        self._holds: list = []                         # weak references to the Holds in use, one or two
+        self._lent = 0.0                               # bytes of the budget somebody else has right now
+        self.scan = False                              # a pass over (nearly) all experts is going on
         self._warm: OrderedDict = OrderedDict()        # expert pieces expanded once: the second time they are kept
         self.stall = STALL
         self.timed = False                             # wait for the device after each expansion, so stats() is exact
@@ -492,14 +563,39 @@ class Store:
             b = memory.budget(self.device)
         with self._lock:
             self._budget = max(0.0, float(b))
-            self.ahead_max = memory.ahead(self._budget)
-            room = self._budget - self.ahead_max
-            hot = self._expanded
-            if hot is None:                            # nothing is worth more than not having to read the file again
-                hot = 0 if self.metal else room - 1.02 * self._streamed           # Metal is as fast from the bytes
-            self._hot.resize(min(room, max(0.0, hot)))
-            self._raw.resize(room - self._hot.limit)
-            self._drop_hints(self.ahead_max)
+            self._share_out()
+
+    def _share_out(self):
+        self.ahead_max = memory.ahead(self._budget)
+        room = max(0.0, self._budget - self.ahead_max - self._lent)
+        hot = self._expanded
+        if hot is None:                                # nothing is worth more than not having to read the file again
+            hot = 0 if self.metal else room - 1.02 * self._streamed           # Metal is as fast from the bytes
+        self._hot.resize(min(room, max(0.0, hot)))
+        self._raw.resize(room - self._hot.limit)
+        self._drop_hints(self.ahead_max)
+
+    def lend(self, n: float) -> Loan:
+        """`n` bytes of the budget for something else: what is kept shrinks by that much until the loan ends."""
+        n = max(0.0, float(n))
+        with self._lock:
+            self._lent += n
+            self._share_out()
+        return Loan(self, n)
+
+    @staticmethod
+    def _take_back(ref, n):
+        store = ref()
+        if store is not None:
+            with store._lock:
+                store._lent = max(0.0, store._lent - n)
+                store._share_out()
+
+    def hold(self, names, room: float = HOLD) -> Hold:
+        """Keep the expanded weights of these tensors for as long as the caller keeps the object that comes back."""
+        new = Hold(names, room)
+        self._holds = [r for r in self._holds if r() is not None] + [weakref.ref(new)]
+        return new
 
     def clear(self):
         """Forget every byte kept (the next use reads the file again)."""
@@ -507,7 +603,11 @@ class Store:
             self._raw.clear()
             self._hot.clear()
             self._warm.clear()
+            self._next.clear()
             self._drop_hints(0)
+        for ref in self._holds:
+            if (hold := ref()) is not None:
+                hold.drop()
         self._free()
 
     def _drop_hints(self, limit: float):
@@ -543,6 +643,12 @@ class Store:
     def _keys(self, name: str, part: int | None) -> list[tuple]:
         """The pieces of a tensor, or of one slice of its first axis: (name, part, first row, end row), rows counted
         over the whole tensor."""
+        keys = self._cut.get((name, part))
+        if keys is None:
+            keys = self._cut[name, part] = self._pieces(name, part)
+        return keys
+
+    def _pieces(self, name, part):
         inf = self._info(name)
         if part is None:
             a, b = 0, inf.rows
@@ -612,6 +718,7 @@ class Store:
                     got[k] = t
                     continue
                 self._st["misses"] += 1
+                self._next.pop(k, None)
                 ld = self._loading.get(k)
                 if ld is None:
                     ld = self._loading[k] = _Load(k, (k[3] - k[2]) * self._info(k[0]).row_bytes)
@@ -638,7 +745,10 @@ class Store:
                     if not ld.users and ld.state == "done":
                         self._forget(ld)
                     if keep and k in got and not self._files.closed:
-                        self._raw.put(k, got[k], ld.n, 0 if k[1] is None else 1)
+                        self._raw.put(k, got[k], ld.n, 0 if k[1] is None else 1, self.scan)
+                more = self._top_up() if self._next else ()
+            for ld in more:
+                self._pool.submit(lambda ld=ld: self._read(ld), urgent=False)
         return [got[k] for k in keys]
 
     def _upload(self, arrays: list[np.ndarray]) -> list[torch.Tensor]:
@@ -704,17 +814,30 @@ class Store:
         Always the same blocks, so a result doesn't depend, not even in its last bit, on what happened to be in memory."""
         inf, n = self._info(k[0]), k[3] - k[2]
         rows = max(1, self.block // inf.width)
-        if w is None and self._worth(k):
-            w = self._expand(raw, inf.type)
-            self._keep(k, w)
+        if w is None:
+            hold = self._held_for(k[0])
+            if self._worth(k):
+                w = self._expand(raw, inf.type)
+                self._keep(k, w)
+            elif hold is not None and hold.fits(n * inf.width * 4):
+                w = self._expand(raw, inf.type)
+                hold.put(k, w)
         for a in range(0, n, rows):
             yield w[a:a + rows] if w is not None else self._expand(raw[a:a + rows], inf.type)
 
+    def _held_for(self, name) -> Hold | None:
+        for ref in self._holds:
+            if (hold := ref()) is not None and name in hold.names:
+                return hold
+        return None
+
     def _expanded_now(self, keys) -> dict:
-        if self._hot.limit <= 0:
+        hold = self._held_for(keys[0][0]) if keys else None
+        if self._hot.limit <= 0 and hold is None:
             return {}
+        held = hold.w if hold is not None else {}
         with self._lock:
-            hot = {k: w for k in keys if (w := self._hot.get(k)) is not None}
+            hot = {k: w for k in keys if (w := self._hot.get(k)) is not None or (w := held.get(k)) is not None}
             self._st["hits_expanded"] += len(hot)
         return hot
 
@@ -767,7 +890,10 @@ class Store:
                 for i, raw in enumerate(self._fetch(keys[a:a + window]), a):
                     self._from_bytes(raw, inf, x[i], out[i])
             return out
-        b = max(1, self.batch // (rows * inf.width))
+        b, hold = max(1, self.batch // (rows * inf.width)), self._held_for(name)
+        w = hold.w.get(tuple(keys)) if hold is not None else None
+        if w is not None:                                                  # these same ones, a moment ago
+            return torch.bmm(x, w if back else w.transpose(1, 2))
         hot = self._expanded_now(keys)
         window = max(b, (256 << 20) // max(1, inf.row_bytes * rows))       # read together: 256 MB at most
         for a in range(0, len(es), window):
@@ -788,6 +914,8 @@ class Store:
                 w = self._expand(torch.stack([raws[keys[i]] for i in idx]), inf.type)              # [b, out, in]
                 xb = x if len(idx) == len(es) else torch.stack([x[i] for i in idx])
                 y = torch.bmm(xb, w if back else w.transpose(1, 2))
+                if hold is not None and len(idx) == len(es):
+                    hold.put(tuple(keys), w)
                 for j, i in enumerate(idx):
                     ys[i] = y[j]
                     if self._worth(keys[i]):
@@ -809,6 +937,8 @@ class Store:
                 w = self._expand(self._fetch([k], keep)[0], inf.type)
                 if keep and self._worth(k):
                     self._keep(k, w.clone())
+                elif keep and (hold := self._held_for(name)) is not None and hold.fits(w.numel() * 4):
+                    hold.put(k, w.clone())
             elif out is None:
                 w = w.clone()
             if out is None:
@@ -842,15 +972,14 @@ class Store:
             if self._files.closed:
                 raise StoreError("This model was closed.")
         size = max(1, -(-len(runs) // READERS))
-        loads = []
+        loads, flat, firsts = [], memoryview(raw).cast("B"), want[[a for a, _ in runs]].tolist()
         for i in range(0, len(runs), size):
             ld = _Load((name, None, i, i), 0)
 
-            def job(ld=ld, some=runs[i:i + size]):
+            def job(ld=ld, some=list(zip(runs[i:i + size], firsts[i:i + size]))):
                 try:
-                    for a, b in some:
-                        self._files.read(inf.path, inf.offset + int(want[a]) * inf.row_bytes,
-                                         memoryview(raw[a:b]).cast("B"), cached=True, what=name)
+                    self._files.read_each(inf.path, [(inf.offset + first * inf.row_bytes, flat[a * inf.row_bytes:b * inf.row_bytes])
+                                                     for (a, b), first in some], cached=True, what=name)
                 except StoreError as e:
                     ld.error = e
                 except BaseException as e:   # noqa: BLE001
@@ -909,6 +1038,54 @@ class Store:
         for ld in ask:                                         # also those named before one that is wrong
             self._pool.submit(lambda ld=ld: self._read(ld), urgent=False)
 
+    def coming(self, names) -> None:
+        """What will be needed from now on, in this order (named as in `prefetch`); it replaces the last list. The
+        readers stay ahead of the work along it, by as much as there is room for hints: every piece that is taken up
+        makes room for the next. What was read ahead and isn't on the new list is dropped. Never raises, never waits."""
+        ask, want = (), OrderedDict()
+        try:
+            with self._lock:
+                if self._files.closed:
+                    return
+                raw, hot = self._raw.q, self._hot.q
+                for it in names:
+                    name, part = it if isinstance(it, tuple) else (it, None)
+                    for k in self._cut.get((name, part)) or self._keys(name, part):
+                        if not (k in raw[0] or k in raw[1] or k in hot[0] or k in hot[1]):
+                            want[k] = None
+                for k, ld in list(self._loading.items()):
+                    if k in want:
+                        del want[k]
+                        ld.gen = float("inf")
+                    elif ld.hint and not ld.users:
+                        if ld.state == "queued":
+                            ld.state = "done"
+                        self._forget(ld)
+                self._next = want
+                ask = self._top_up()
+        except Exception as e:   # noqa: BLE001
+            self._st["hint_errors"] += 1
+            self._last_hint_error = repr(e)
+        for ld in ask:
+            self._pool.submit(lambda ld=ld: self._read(ld), urgent=False)
+
+    def _top_up(self) -> list:
+        """The next pieces of `coming` there is room for now, for the readers. Under the lock."""
+        ask = []
+        while self._next:
+            k = next(iter(self._next))
+            n = (k[3] - k[2]) * self._info(k[0]).row_bytes
+            if k in self._raw or k in self._hot or k in self._loading or n > self.ahead_max:
+                del self._next[k]
+                continue
+            if self._ahead + n > self.ahead_max:
+                break
+            del self._next[k]
+            ld = self._loading[k] = _Load(k, n, hint=True, gen=float("inf"))
+            self._ahead += n
+            ask.append(ld)
+        return ask
+
     # ---- numbers
     def reset_stats(self):
         self._st = {"bytes_read": 0, "reads": 0, "rows_read": 0, "hits": 0, "hits_expanded": 0, "misses": 0,
@@ -932,6 +1109,7 @@ class Store:
         """Stop reading, close the files and free the memory. Using a handle afterwards raises StoreError."""
         self._pool.clear()
         with self._lock:
+            self._next.clear()
             self._files.close()
             for ld in list(self._loading.values()):
                 if ld.state == "queued" and not ld.users:

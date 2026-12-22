@@ -1,5 +1,6 @@
 # Periscope engine (Python 3.10 or newer; the tests run on 3.12, and CI checks that the engine starts on 3.10)
 torch>=2.4
+torch>=2.7; sys_platform == "darwin"   # torch.mps.compile_shader: the big models' weights are decoded by Metal kernels
 numpy>=1.26
 gguf>=0.10
 tokenizers>=0.15,<1.0   # 1.0 removed the ByteLevel pre-tokenizer the GGUF BPE needs

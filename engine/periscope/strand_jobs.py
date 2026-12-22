@@ -1,14 +1,20 @@
-"""What the engine does with strands: build, apply (live or merged into the weights), re-fit, try, read PDFs."""
+"""What the engine does with strands: build, apply (live or merged into the weights), re-fit, try, read PDFs.
+
+Training a big model takes hours, so there it is announced (`plan_training`), stopped without losing what was learned, and
+picked up again after a crash (`unfinished`, `resume`; the runs are kept under `<data>/training`)."""
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import json
+import math
 import os
-import threading
+import subprocess
+import sys
 import time
-import traceback
 import uuid
 
 import numpy as np
-import torch
 
 from . import strands as st
 
@@ -18,24 +24,6 @@ def _stores(E):
         E._strands = st.StrandStore(E.data_dir / "strands")
         E._sources = st.SourceStore(E.data_dir / "sources")
     return E._strands, E._sources
-
-
-def _job(E, kind, fn):
-    from .engine import Job
-    job = Job(kind)
-    E.jobs[job.id] = job
-
-    def run():
-        try:
-            job.result = fn(job)
-            job.progress = 1.0
-        except Exception as e:  # noqa: BLE001
-            traceback.print_exc()
-            job.error = str(e)
-        finally:
-            job.done = True
-    threading.Thread(target=run, daemon=True).start()
-    return job.as_dict()
 
 
 # ---------------------------------------------------------------------------------------------------- settings
@@ -130,32 +118,161 @@ def gather(E, capture_paths: list[str], source_ids: list[str], include_unrated: 
 # ---------------------------------------------------------------------------------------------------- build / refit
 
 
-def _fit(E, job, examples, cfg, analysis_into: dict | None):
-    """Analysis with hooks, then training, on the loaded model. Returns (live LoRA weights, curve, analysis)."""
-    m, tok = E.require(), E.tok
-    arch = E.gf.arch()
-    max_len = int(cfg.get("max_len", 384))
-    chats = [x for x in examples if x["kind"] == "chat"] or examples
-    with E.gpu:
+OPTIONS = ("rank", "alpha", "steps", "lr", "beta", "layers", "max_len", "probe", "targets", "batch", "rounds", "warmup",
+           "final_lr", "hold_out", "eval_every", "patience", "fresh")
+
+
+def _runs(E) -> st.Runs:
+    return st.Runs(E.data_dir / "training")
+
+
+def _split(E, examples: list[dict], cfg: dict) -> tuple[list[dict], list[dict], dict]:
+    """(examples to train on, held-out ones, the settings with everything filled in) for the open model."""
+    m, tok, arch = E.require(), E.tok, E.gf.arch()
+    big, max_len = getattr(m, "big", False), int(cfg.get("max_len") or 384)
+    share = cfg.get("hold_out")
+    train, held = st.hold_out(examples, float(st.defaults(m, 1)["hold_out"] if share is None else share))
+    items = st.encode_all(tok, arch, train, max_len) if big else [None] * len(train)
+    full = st.settings(m, [st.example_size(it) for it in items] if big else [0] * len(items), cfg)
+    full.update(max_len=max_len, probe=int(cfg.get("probe") or 6))
+    if big and items:
+        full["tokens_per_step"] = round(sum(map(st.example_size, items)) / len(items) * full["batch"])
+    return train, held, full
+
+
+def plan_training(E, examples: list[dict], cfg: dict | None = None) -> dict:
+    """What training on these examples comes to on this computer, before it starts: {"steps", "batch", "examples",
+    "held_out", "tokens_per_step", "seconds": [low, high], "text", "measured"}; `seconds` is None for a model that is held
+    in memory (minutes)."""
+    train, held, c = _split(E, examples, cfg or {})
+    out = {"steps": c["steps"], "batch": c["batch"], "examples": len(train), "held_out": len(held),
+           "tokens_per_step": c.get("tokens_per_step"), "seconds": None, "measured": False,
+           "text": f"{c['steps']} steps on {len(train)} examples"}
+    if not getattr(E.model, "big", False):
+        return out
+    passes = max(1, math.ceil(c["tokens_per_step"] / st.tokens_at_once(E.model)))      # (several if asked for a big batch)
+    est = E.estimate("train", tokens=round(c["tokens_per_step"] / passes), steps=c["steps"] * passes)
+    # The probe, the recorded pass and the looks at the held-out examples, in steps: a look is a third of one.
+    more = (4 + (c["steps"] // c["eval_every"] + 1) * min(1.0, 2 * st.LOOK / c["batch"] / 3)) / c["steps"]
+    sec = [round(x * (1 + more), 1) for x in est["seconds"]]
+    return {**out, "seconds": sec, "measured": est["measured"],
+            "text": f"{c['steps']} steps of {c['batch']} example{'s' if c['batch'] > 1 else ''} ({len(train)} to learn from"
+                    + (f", {len(held)} held out to check on" if held else "") + f"): {_time(sec[0])} to {_time(sec[1])}, "
+                    + ("from the speed measured on this computer." if est["measured"] else "an estimate.")}
+
+
+def _time(s: float) -> str:
+    return f"{s:.0f} seconds" if s < 90 else f"{s / 60:.0f} minutes" if s < 5400 else f"{s / 3600:.1f} hours"
+
+
+@contextlib.contextmanager
+def _awake():
+    """Keep a Mac from falling asleep by itself while it trains. (Closing the lid still does it: the run then goes on when
+    the lid opens.)"""
+    p = None
+    if sys.platform == "darwin":
+        with contextlib.suppress(OSError):
+            p = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+    try:
+        yield
+    finally:
+        if p is not None:
+            p.terminate()
+
+
+def _fit(E, job, examples: list[dict], cfg: dict, about: dict | None = None) -> dict:
+    """Analysis with hooks, then training, on the loaded model: {"lws": the live LoRA weights, "curve", "analysis",
+    "steer", "report" (strands.train's), "settings" (every one, not only those asked for), "run"}. The caller saves the
+    strand and then calls `_finished`. `about`: what `resume` needs to start this again."""
+    m, tok, arch = E.require(), E.tok, E.gf.arch()
+    big = getattr(m, "big", False)
+    train, held, c = _split(E, examples, cfg)
+    run, tail, plan = None, 0.0, None
+    if big:
+        sig = st.model_signature(m, E.gf, E.model_name, edits=(E.project or {}).get("edits"))
+        text = hashlib.sha256(json.dumps(examples, sort_keys=True, default=str).encode()).hexdigest()
+        asked = {k: v for k, v in cfg.items() if v is not None and k != "fresh"}
+        run = _runs(E).open({"model": sig.get("fingerprint") or sig, "edits": sig.get("edits_digest"), "examples": text,
+                             "cfg": asked}, {"model": E.model_name, "path": (E.model_info or {}).get("path"),
+                                             "examples": len(examples), **(about or {})}, bool(cfg.get("fresh")))
+        # The settings that were worked out (from the memory free then) stay what they were when a run goes on.
+        c = {**c, **run.once("settings.json", lambda: {k: c[k] for k in ("steps", "batch", "warmup", "eval_every")})}
+        plan = plan_training(E, examples, {**cfg, **{k: c[k] for k in ("steps", "batch", "warmup", "eval_every")}})
+        total = sum(plan["seconds"]) / 2
+        tail = max(0.0, (getattr(job, "expect", None) or 0) - total)       # what the caller does afterwards
+    chats = [x for x in train if x["kind"] == "chat"] or train
+
+    def say(msg, p, left=None):
+        st._say(job, msg, p, None if plan is None else tail + total * left)
+    E.strand_live = None
+    with E.gpu, _awake() if big else contextlib.nullcontext():
         st.detach(m)
-        job.msg, job.progress = "analysing where the accepted behaviour lives (gradient probe)", 0.05
-        sal = st.saliency(m, tok, arch, chats, max_len=max_len, n=int(cfg.get("probe", 6)),
-                          log=lambda s: setattr(job, "msg", s))
-        targets = st.pick_targets(sal, m, cfg.get("layers", "auto"))
-        job.msg, job.progress = "recording which parts carry the accepted answers", 0.2
-        con = st.contrast(m, tok, arch, chats, max_len=max_len)
-        job.msg, job.progress = f"training on {len(targets)} projections", 0.3
-        lws, curve = st.train(m, tok, arch, examples, targets, r=int(cfg.get("rank", 8)),
-                              alpha=float(cfg.get("alpha", 16)), steps=int(cfg.get("steps", 60)),
-                              lr=float(cfg.get("lr", 3e-4)), beta=float(cfg.get("beta", 0.1)), max_len=max_len, job=job)
+        try:
+            def probe():
+                if c["layers"] == "all":
+                    return dict.fromkeys(st.candidate_targets(m, c["targets"]), 1.0)
+                say("analysing where the accepted behaviour lives (gradient probe)", 0.05, 1.0)
+                return st.saliency(m, tok, arch, chats, max_len=c["max_len"], n=c["probe"], what=c["targets"], job=job,
+                                   log=lambda s: setattr(job, "msg", s))
+            sal = run.once("saliency.json", probe) if run else probe()
+            targets = st.pick_targets(sal, m, c["layers"])
+
+            def record():
+                say("recording which parts carry the accepted answers", 0.2, 0.96)
+                got = st.contrast(m, tok, arch, chats, max_len=c["max_len"], job=job)
+                return {**got, "steer": got["steer"].tolist() if got["steer"] is not None else None}
+            con = run.once("contrast.json", record) if run else record()
+            say(f"training on {len(targets)} projections", 0.3, 0.95)
+            report: dict = {}
+            lws, curve = st.train(m, tok, arch, train, targets, r=int(c["rank"]), alpha=float(c["alpha"]),
+                                  steps=int(c["steps"]), lr=float(c["lr"]), beta=float(c["beta"]), max_len=c["max_len"],
+                                  job=job, batch=c["batch"], warmup=c["warmup"], final_lr=c["final_lr"], held=held,
+                                  eval_every=c["eval_every"], patience=c["patience"], run=run, report=report, after=tail,
+                                  pace=total * 0.95 / c["steps"] if plan else None)
+        except BaseException:
+            st.detach(m)                              # a half-trained delta must not answer the next question
+            raise
     labels = (E.labels or {}).get("components", {}) if E.labels else {}
-    comps = [{**c, "label": (labels.get(c["id"]) or {}).get("label"), "cat": (labels.get(c["id"]) or {}).get("cat")}
-             for c in con["components"]]
+    comps = [{**x, "label": (labels.get(x["id"]) or {}).get("label"), "cat": (labels.get(x["id"]) or {}).get("cat")}
+             for x in con["components"]]
     analysis = {"saliency": sal, "targets": targets, "components": comps, "steer_norm": con.get("steer_norm"),
                 "pairs": con.get("pairs", 0)}
-    if analysis_into is not None:
-        analysis_into.update(analysis)
-    return lws, curve, analysis, con.get("steer")
+    steer = con.get("steer")
+    return {"lws": lws, "curve": curve, "analysis": analysis, "report": report, "run": run,
+            "steer": None if steer is None else np.asarray(steer, np.float32),
+            "settings": {k: c[k] for k in OPTIONS if k in c}}
+
+
+def _finished(fit: dict) -> None:
+    """The strand is saved, so its run isn't needed any more; unless it was stopped, and can still go on."""
+    if fit["run"] is not None and not fit["report"]["stopped"]:
+        fit["run"].remove()
+
+
+def unfinished(E) -> list[dict]:
+    """Training runs that were interrupted or stopped, newest first: {"id", "name", "kind", "model", "step", "steps",
+    "updated", "here": whether it belongs to the open model}."""
+    here = (E.model_info or {}).get("path") if E.model is not None else None
+    return [{**{k: a.get(k) for k in ("id", "name", "kind", "model", "path", "step", "steps", "examples", "updated")},
+             "here": bool(here and a.get("path") == here)} for a in _runs(E).list()]
+
+
+def resume(E, rid: str) -> dict:
+    """Go on with a run from `unfinished` (a job)."""
+    a = next((a for a in _runs(E).list() if a["id"] == rid), None)
+    if a is None:
+        raise RuntimeError("That training run isn't there any more.")
+    if a["kind"] == "strand":
+        return build(E, a["body"])
+    if a["kind"] == "refit":
+        return refit(E, a["strand"], a["body"])
+    raise RuntimeError(f"Compile {a.get('name')} again with the same settings: it goes on from step {a['step']}.")
+
+
+def _new_fit(sig: dict, fit: dict, how: str) -> dict:
+    one = next(iter(fit["lws"].values()))
+    return {"signature": sig, "targets": fit["analysis"]["targets"], "rank": one.r, "alpha": one.alpha, "curve": fit["curve"],
+            "created": time.time(), "how": how, "settings": fit["settings"], "training": fit["report"]}
 
 
 def build(E, body: dict) -> dict:
@@ -165,28 +282,33 @@ def build(E, body: dict) -> dict:
     examples, ev = gather(E, body.get("captures") or [], body.get("sources") or [], bool(body.get("include_unrated")))
     if not examples:
         raise RuntimeError("Pick at least one capture with accepted answers, or a document set.")
-    cfg = {k: body[k] for k in ("rank", "alpha", "steps", "lr", "beta", "layers", "max_len", "probe") if k in body}
+    cfg = {k: body[k] for k in OPTIONS if k in body}
+    fresh = {"fresh": bool(cfg.pop("fresh", False))}
 
     def work(job):
         sid = uuid.uuid4().hex[:10]
         sig = st.model_signature(E.model, E.gf, E.model_name, edits=(E.project or {}).get("edits"))
         key = st.sig_key(sig)
-        lws, curve, analysis, steer = _fit(E, job, examples, cfg, None)
+        fit = _fit(E, job, examples, {**cfg, **fresh}, {"kind": "strand", "name": name, "body": {**body, "fresh": False}})
+        analysis, steer = fit["analysis"], fit["steer"]
+        if fit["run"] is not None:                            # stopped and gone on with, it is still the same strand
+            sid = fit["run"].once("strand.json", lambda: sid)
         s = {"id": sid, "name": name, "created": time.time(), "evidence": ev,
              "sources": {"captures": body.get("captures") or [], "documents": body.get("sources") or []},
-             "config": cfg, "analysis": {"model": key, **analysis},
-             "fits": {key: {"signature": sig, "targets": analysis["targets"], "rank": lws[next(iter(lws))].r,
-                            "alpha": lws[next(iter(lws))].alpha, "curve": curve, "created": time.time(), "how": "trained"}},
+             "config": cfg, "analysis": {"model": key, **analysis}, "fits": {key: _new_fit(sig, fit, "trained")},
              "note": body.get("note") or ""}
         strands.write_examples(sid, examples)
-        strands.save_delta(sid, key, lws)
+        strands.save_delta(sid, key, fit["lws"])
         if steer is not None:
             strands.save_steer(sid, key, steer)
         strands.save(s)
+        _finished(fit)
         E.strand_live = {"id": sid, "key": key, "k": 1.0}
         job.msg = f"{name}: learned from {ev['examples']} examples, live on {E.model_name}"
+        if fit["report"]["stopped"] or not fit["report"]["learned"]:
+            job.msg = f"{name}: {fit['report']['text']}"
         return st.StrandStore.summary(s)
-    return _job(E, "strand", work)
+    return E.run_job("strand", work)
 
 
 def refit(E, sid: str, body: dict) -> dict:
@@ -197,24 +319,28 @@ def refit(E, sid: str, body: dict) -> dict:
     examples = strands.examples(sid)
     if not examples:
         raise RuntimeError("This strand keeps no evidence to re-fit from.")
-    cfg = {**s.get("config", {}), **{k: body[k] for k in ("rank", "alpha", "steps", "lr", "beta", "layers") if k in body}}
+    cfg = {**s.get("config", {}), **{k: body[k] for k in OPTIONS if k in body}}
+    fresh = {"fresh": bool(cfg.pop("fresh", False))}
 
     def work(job):
         sig = st.model_signature(E.model, E.gf, E.model_name, edits=(E.project or {}).get("edits"))
         key = st.sig_key(sig)
-        lws, curve, analysis, steer = _fit(E, job, examples, cfg, None)
+        fit = _fit(E, job, examples, {**cfg, **fresh},
+                   {"kind": "refit", "name": s["name"], "strand": sid, "body": {**body, "fresh": False}})
+        analysis, steer = fit["analysis"], fit["steer"]
         s2 = strands.get(sid)
-        s2.setdefault("fits", {})[key] = {"signature": sig, "targets": analysis["targets"], "rank": lws[next(iter(lws))].r,
-                                          "alpha": lws[next(iter(lws))].alpha, "curve": curve, "created": time.time(),
-                                          "how": "re-fitted", "analysis": analysis}
-        strands.save_delta(sid, key, lws)
+        s2.setdefault("fits", {})[key] = {**_new_fit(sig, fit, "re-fitted"), "analysis": analysis}
+        strands.save_delta(sid, key, fit["lws"])
         if steer is not None:
             strands.save_steer(sid, key, steer)
         strands.save(s2)
+        _finished(fit)
         E.strand_live = {"id": sid, "key": key, "k": 1.0}
         job.msg = f"{s2['name']} re-fitted on {E.model_name} and live"
+        if fit["report"]["stopped"] or not fit["report"]["learned"]:
+            job.msg = f"{s2['name']}: {fit['report']['text']}"
         return st.StrandStore.summary(s2)
-    return _job(E, "strand-refit", work)
+    return E.run_job("strand-refit", work)
 
 
 # ---------------------------------------------------------------------------------------------------- apply
@@ -336,4 +462,4 @@ def read_pdfs(E, body: dict) -> dict:
         meta = sources.save(name, items, paths)
         job.msg = f"{meta['pages']} pages ({meta['vision']} read with vision), {meta['qa']} questions"
         return meta
-    return _job(E, "pdf", work)
+    return E.run_job("pdf", work)

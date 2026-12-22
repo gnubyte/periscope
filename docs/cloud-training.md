@@ -1,9 +1,14 @@
 # Renting training for your private variants
 
+You don't have to rent anything: Periscope trains an adapter for Qwen4 35B-A3B and GLM-5.3-Flash on the Mac it runs on,
+from the GGUF you downloaded ([private-lora.md](private-lora.md#on-this-computer)). Rent when that would take longer than
+you want to wait (`python -m periscope.packs variant inspect MODEL.gguf` estimates it), or when you want a LoRA trained on
+the 16-bit weights.
+
 Your Spark serves the models; it can't always train them. Qwen4 35B-A3B trains on the Spark only by the `gguf`
 route (Unsloth on the GGUF you serve): a 16-bit LoRA of it needs about 134 GB, because the model is about 56B
 parameters once its Per-Layer N-gram Embedding (PLE) table is counted, and that is more than one Spark's 128 GB.
-GLM-5.3-Flash (320B parameters, about 640 GB in bf16) can't be trained on one Spark at all. Periscope's cloud
+A 16-bit LoRA of GLM-5.3-Flash (320B parameters, about 640 GB in bf16) doesn't fit one Spark at all. Periscope's cloud
 training takes a recipe folder made by `lora recipe`, trains it somewhere else (Hugging Face Jobs, Together AI,
 Fireworks AI, or any GPU machine you can SSH into), and brings the adapter back to
 `<recipe>/cloud/results/<provider>-<job id>/` with the exact commands that put it on your Spark.
@@ -26,13 +31,15 @@ Contents: [Which route for which model](#which-route-for-which-model) ·
 
 ## Which route for which model
 
+For a LoRA trained on another machine:
+
 | Model | First choice | Also fine | Avoid |
 |---|---|---|---|
 | **Qwen4 35B-A3B** (llama.cpp `qwen4exp`) | **Your Spark** (`lora recipe --route gguf`, the default when you give `--base-gguf`): Unsloth on the GGUF you serve; nothing leaves the machine | For a 16-bit LoRA (`--route lora16` or `merge`: ~112 GB of bf16 weights, ~134 GB needed): **Hugging Face Jobs** (`rtx-pro-6000x2`, or `h200`, which is tight) or **one H200, two 80/96 GB GPUs or a B200 over SSH**. **Together AI** if it offers your exact base (the plan asks Together with your key). **Fireworks AI** if you're fine with the variant staying hosted there (downloads are tried, but not confirmed) | one 80 GB H100 for a 16-bit LoRA (only with `ple_offload`, below) |
 | **GLM-5.3-Flash** (`glm5-next`) | **An 8x H200 or 8x B200 machine over SSH** (one machine; ~768 GB needed). Then merge + EXL3 on your Spark | **Hugging Face Jobs** `h200x8` (1128 GB), if your account can start it | **Together**: it lists GLM-5.3, not GLM-5.3-Flash, and an adapter trained on GLM-5.3 won't load on Flash, so its plan refuses (unless you ask for a GLM-5.3 variant on purpose: it then works only where GLM-5.3 runs). **Fireworks**: only if your account's tunable list offers GLM-5.3-Flash; listing only GLM-5.3, its plan refuses. **8x H100 80GB**: 640 GB isn't enough |
 
 Why 16-bit for both: 4-bit QLoRA isn't supported for MoE models by Unsloth, so the 16-bit weights have to fit in GPU
-memory. Periscope's memory rule is the parameters on the GPU x 2 bytes x 1.2: Qwen4 about 134 GB (all ~56B, since
+memory. (Training on your Mac does work on the quantized weights, piece by piece; it is slower per step.) Periscope's memory rule is the parameters on the GPU x 2 bytes x 1.2: Qwen4 about 134 GB (all ~56B, since
 `train_lora.py` loads the frozen PLE table onto the GPU with the rest), GLM-5.3-Flash about 768 GB. With the option
 `ple_offload` (`--option ple_offload=true`) the plan counts only Qwen4's ~35B main parameters, about 84 GB: use it
 only with a trainer that really keeps the PLE table off the GPU (`train_lora.py` doesn't by itself), and never on a

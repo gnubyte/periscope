@@ -61,11 +61,14 @@ The Godot path (models that write Godot 3 code, get WASD/camera/direction wrong,
   {PROG} seed-game-feel                                game feel and the 3Cs, each with a Godot 4 way to do it
   {PROG} godot bench --target-url URL --model NAME     how good is my model at Godot, and does context fix it?
 
-Qwen4 and GLM-5.3-Flash: retrieval works today in every chat (the packs' facts put in front of the model). To
-change their weights, a private LoRA: trained on your Spark (Qwen4) or on rented GPUs (GLM, then merged and served on
-one Spark), with export-training, lora recipe / fuse / merge / exl3-command / eval / list and lora cloud. The tools
-are tested on tiny models and stand-in services only; nothing has run on Qwen4, GLM, a Spark or a real cloud
-service yet. See docs/private-lora.md and docs/cloud-training.md.
+Qwen4 35B-A3B and GLM-5.3-Flash run from their GGUF piece by piece, split files included, whether or not they fit in
+memory, so the same commands make your private version of them on this computer: `variant inspect FILE.gguf` says how
+long it takes, `variant build` trains a small adapter, tests it and keeps it only if it helped, and llama-server loads
+it next to the file you have (README, "Qwen4 and GLM-5.3-Flash on a MacBook Pro"). Retrieval works in every chat
+meanwhile (the packs' facts put in front of the model). To train on another machine instead, a private LoRA on your
+Spark (Qwen4) or on rented GPUs (GLM): export-training, lora recipe / fuse / merge / exl3-command / eval / list and
+lora cloud; see docs/private-lora.md and docs/cloud-training.md. All of this is tested on tiny models and stand-in
+services: nothing has run on the real Qwen4 or GLM files, a MacBook Pro, a Spark or a real cloud service yet.
 
 The teacher is a big model that reads documents, writes tests and judges answers: any OpenAI-compatible server.
 By default it is Vision's local API server ({VISION_URL}; turn it on in Vision > Settings > General >
@@ -689,7 +692,7 @@ def cmd_compile(args):
         lines.append(f"  verdict: {'worth keeping' if v.get('promote') else 'not worth keeping'}")
         lines += [f"    - {r}" for r in v.get("reasons") or []]
         if v.get("promote"):
-            lines.append(f"  make it permanent: {PROG} promote {pack.slug} --model {args.model} --to NAME")
+            lines.append(f"  make it permanent: {PROG} promote {pack.slug} --model {shlex.quote(args.model)} --to NAME")
     lines += [f"  note: {n}" for n in res.get("notes") or []]
     _out(args, res, "\n".join(lines))
 
@@ -708,9 +711,12 @@ def cmd_promote(args):
     args.model = model
     E = jobs.load_engine(model, args.data, log=_progress(args))
     res = jobs.promote(E, pack, args.to, register=not args.no_register, force=args.force, log=_progress(args))
-    lines = [f"{pack.slug} is now part of {res['name']}: {len(res.get('merged') or [])} projection(s) merged, written "
-             f"to {res['path']}" + (f", registered with Ollama as {res['name']}" if res.get("ollama") else ""),
-             f"  the original {Path(args.model).name} is unchanged"]
+    if res.get("form") == "adapter":
+        lines = [f"{pack.slug} is now the adapter {res['name']}: {res['path']}", f"  serve it: {res.get('command')}"]
+    else:
+        lines = [f"{pack.slug} is now part of {res['name']}: {len(res.get('merged') or [])} projection(s) merged, written "
+                 f"to {res['path']}" + (f", registered with Ollama as {res['name']}" if res.get("ollama") else "")]
+    lines.append(f"  the original {Path(args.model).name} is unchanged")
     lines += [f"  note: {n}" for n in res.get("notes") or []]
     _out(args, res, "\n".join(lines))
 
@@ -1735,7 +1741,7 @@ def _variant_plan(args, teacher=None, check: bool = True) -> dict:
     return V.plan(args.model, _pack_names(args), _store(args), name=getattr(args, "name", None),
                   cfg=_cfg_args(args), teacher=teacher, target_url=args.target_url, target_model=args.target_model,
                   register=False if args.no_register else None, data=args.data, check=check,
-                  method=args.method, base_hf=args.base_hf, lora_route=args.lora_route)
+                  method=args.method, base_hf=args.base_hf, lora_route=args.lora_route, judge=V._cli_judge(args))
 
 
 def cmd_variant(args):
@@ -1744,14 +1750,7 @@ def cmd_variant(args):
     what = args.variant_cmd
     if what == "inspect":
         info = V.inspect_model(args.model)
-        s = info["supported"]
-        lines = [f"{info['name']}: {V._model_words(info)}; arch {info.get('arch')}; fingerprint {info['fingerprint']}",
-                 f"  compile (train the packs into the weights here): {'yes' if s['compile'] else 'no'}"]
-        lines += [f"    {r}" for r in s.get("reasons") or []]
-        lines.append("  retrieval (the packs' facts put in front of it in every chat): yes")
-        if info.get("serve_command"):
-            lines.append(f"  serve it: {info['serve_command']}")
-        _out(args, info, "\n".join(lines))
+        _out(args, info, V.inspect_text(info))
     elif what == "plan":
         teacher = jobs.resolve_teacher(None, _teacher_override(args)) if _explicit_teacher(args) else None
         p = _variant_plan(args, teacher=teacher, check=not args.no_check)
@@ -1781,7 +1780,7 @@ def cmd_variant(args):
         res = V.rebuild(None, args.slug, args.model, register=False if args.no_register else None, force=args.force,
                         log=_progress(args), store=_store(args), cfg=_cfg_args(args), data=args.data,
                         recompile=args.recompile, target_url=args.target_url, target_model=args.target_model,
-                        method=args.method, base_hf=args.base_hf, lora_route=args.lora_route)
+                        method=args.method, base_hf=args.base_hf, lora_route=args.lora_route, judge=V._cli_judge(args))
         _out(args, res, V._result_text(res))
     elif what == "record-eval":
         out = V.record_eval(args.slug, args.report, _store(args))
@@ -1819,7 +1818,7 @@ def cmd_variant(args):
                  "  packs: " + ", ".join(f"{p.get('key')} v{p.get('version')}" for p in r.get("packs") or [])]
         if last:
             lines.append(f"  last build {last.get('at')}: " + ", ".join(
-                f"{k} {last[k]}" for k in ("gguf", "ollama", "note") if last.get(k)) + (f"  error: {last['error']}"
+                f"{k} {last[k]}" for k in ("gguf", "adapter", "ollama", "note") if last.get(k)) + (f"  error: {last['error']}"
                                                                                       if last.get("error") else ""))
         if r.get("private"):
             lines.append("  private: built from personal copies of books")
@@ -2756,10 +2755,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # --- making it permanent
     p = add("compile", cmd_compile, "train the pack into a model (a strand), then score base vs compiled",
-            f"Train the pack's confirmed behaviours and facts into a model Periscope can open (Qwen 3.5, Gemma 3,\n"
-            f"Granite...) as a strand: a small LoRA delta on the parts the accepted answers pull on, base weights\n"
+            f"Train the pack's confirmed behaviours and facts into a model (Qwen 3.5, Gemma 3, Granite MoE, Qwen4,\n"
+            f"GLM-5.3-Flash) as a strand: a small LoRA delta on the parts the accepted answers pull on, base weights\n"
             f"frozen. Then score the base model and the compiled one against the pack, closed-book and with\n"
             f"retrieval, and say whether it is worth keeping. Nothing is merged yet: that is `promote`.\n\n"
+            f"Qwen4 and GLM-5.3-Flash run piece by piece from the file (any part of a split one), where a step takes\n"
+            f"seconds to minutes: `variant plan` says how long first, and --limit 24 keeps the scoring short.\n\n"
             f"  {PROG} compile godot-4 --model ~/models/qwen3.5-4b.gguf",
             parents=[teach])
     p.add_argument("pack")
@@ -2772,10 +2773,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge", action="store_true", help="have the teacher settle answers string matching can't")
     p.add_argument("--limit", type=_positive_int, help="score at most this many questions")
     p.add_argument("--data", metavar="DIR", help="Periscope's data folder (default $PERISCOPE_DATA or ~/.periscope)")
-    p = add("promote", cmd_promote, "merge a compiled pack into the weights and write a new GGUF (and Ollama model)",
+    p = add("promote", cmd_promote, "write a compiled pack as a new GGUF (and Ollama model), or a big model's adapter",
             f"Make the compile permanent: its delta is merged into the weights and a new GGUF is written (and\n"
             f"registered with Ollama, unless --no-register). Your original model file is never changed. Refused if\n"
             f"the compile's scorecard said it isn't worth keeping, unless --force.\n\n"
+            f"For Qwen4 and GLM-5.3-Flash an adapter is written instead of a second copy of the model: a small file\n"
+            f"that `llama-server -m MODEL.gguf --lora ADAPTER` loads next to the one you have (Ollama isn't used).\n\n"
             f"  {PROG} promote godot-4 --to ollama:qwen3.5-godot          # into the model it was last compiled into\n"
             f"  {PROG} promote godot-4 --model ~/models/qwen3.5-4b.gguf --to qwen3.5-godot --no-register")
     p.add_argument("pack")
@@ -3243,10 +3246,15 @@ def build_parser() -> argparse.ArgumentParser:
         lora_flags(q)
 
     def lora_flags(q):
-        q.add_argument("--method", choices=("compile", "retrieval", "external-lora"),
-                       help="compile (train the packs in here), retrieval, or external-lora (a LoRA trained outside "
-                            "Periscope: Qwen4, GLM-5.3-Flash; the plan writes its recipe and the train, serve and "
-                            "`lora eval` steps). Default: compile when Periscope can train the model, else retrieval")
+        q.add_argument("--method", choices=("compile", "local-lora", "retrieval", "external-lora"),
+                       help="compile (Qwen 3.5, Gemma 3, Granite MoE: trained here into a new model file), local-lora "
+                            "(Qwen4, GLM-5.3-Flash: an adapter trained here), retrieval, or external-lora (Qwen4, "
+                            "GLM-5.3-Flash: a LoRA trained on another machine; the plan writes its recipe and the train, "
+                            "serve and `lora eval` steps). Default: what trains the packs in here, else retrieval")
+        q.add_argument("--questions", type=_count_or_all, metavar="N",
+                       help="local-lora: ask at most N held-out questions to decide KEEP (default 24; 0: all)")
+        q.add_argument("--godot-tasks", dest="godot_tasks", type=_count_or_all, metavar="N",
+                       help="local-lora: and N Godot tasks when a pack is about Godot and Godot 4 is installed (default 4)")
         q.add_argument("--base-hf", metavar="ID|DIR", help="external-lora: the Hugging Face id or folder of the 16-bit "
                                                            "checkpoint the LoRA is trained on (GLM default "
                                                            "zai-org/GLM-5.3-Flash)")
@@ -3267,16 +3275,20 @@ def build_parser() -> argparse.ArgumentParser:
                        description=_wrap(
                            f"A variant is a model file on your disk plus your knowledge packs, kept as a recipe\n"
                            f"(model-variant/1) you can rebuild when a newer base model comes out.\n\n"
-                           f"Where Periscope can open the model (Qwen 3.5, Gemma 3, Granite MoE, one .gguf that fits in\n"
-                           f"memory) the packs are trained in together, scored against the base, and merged into a new\n"
-                           f"GGUF only if the scorecard says it helped. Everything else is a retrieval variant: Qwen4\n"
-                           f"35B-A3B ('qwen4exp': Periscope can't train it in place yet) and GLM-5.3-Flash ('glm5-next',\n"
-                           f"320B: too big to train on this computer) get the packs' facts put in front of them in every\n"
-                           f"chat, and Periscope scores closed-book against retrieval so you see what that buys. To\n"
-                           f"change their weights, train a private LoRA outside Periscope: `lora recipe` (Qwen4 on your\n"
-                           f"Spark, GLM on rented GPUs), `lora cloud` and `lora eval`; see `lora --help` and\n"
-                           f"docs/private-lora.md.\n\n"
-                           f"  {PROG} variant inspect ~/models/qwen3.5-4b-q8_0.gguf\n"
+                           f"compile (Qwen 3.5, Gemma 3, Granite MoE, which fit in memory): the packs are trained in\n"
+                           f"together, scored against the base, and merged into a new GGUF only if the scorecard says it\n"
+                           f"helped.\n"
+                           f"local-lora (Qwen4 35B-A3B, 'qwen4exp', and GLM-5.3-Flash, 'glm5-next'): the same, but the\n"
+                           f"model runs piece by piece from its file (one or split, larger than memory or not) and the\n"
+                           f"result is an adapter for llama-server, not a second copy of the model. Base and trained are\n"
+                           f"tested on held-out questions and a few Godot tasks: KEEP or DON'T KEEP. It takes from under an\n"
+                           f"hour to days, so `inspect` and `plan` say how long and what is recommended on this computer.\n"
+                           f"retrieval (any model): the packs' facts are put in front of it in every chat, and Periscope\n"
+                           f"scores closed-book against retrieval so you see what that buys.\n"
+                           f"external-lora (Qwen4, GLM-5.3-Flash): a private LoRA trained on another machine instead:\n"
+                           f"`lora recipe` (Qwen4 on your Spark, GLM on rented GPUs), `lora cloud` and `lora eval`; see\n"
+                           f"`lora --help` and docs/private-lora.md.\n\n"
+                           f"  {PROG} variant inspect ~/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf\n"
                            f"  {PROG} variant plan ~/models/qwen3.5-4b-q8_0.gguf --packs godot-4-8-official-docs,my-books\n"
                            f"  {PROG} variant explain ~/models/qwen3.5-4b-q8_0.gguf --packs godot-4-8-official-docs\n"
                            f"  {PROG} variant build qwen3.5-godot --model ~/models/qwen3.5-4b-q8_0.gguf --packs "
@@ -3285,7 +3297,7 @@ def build_parser() -> argparse.ArgumentParser:
                        formatter_class=_Formatter, parents=[vcommon])
     p.set_defaults(func=cmd_variant, variant_cmd=None)
     vsub = p.add_subparsers(dest="variant_cmd", metavar="<what>", required=True)
-    q = vsub.add_parser("inspect", help="what a model file is, and whether Periscope can train it (or retrieval only)",
+    q = vsub.add_parser("inspect", help="what a model file is, how Periscope can train it here, and what that takes",
                         parents=[vcommon], formatter_class=_Formatter)
     q.add_argument("model", metavar="MODEL.gguf")
     q = vsub.add_parser("plan", help="the steps to make a variant, with each command (changes nothing)",
@@ -3308,7 +3320,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--allow-hosted", action="store_true", help="send a private plan to a teacher outside your machines")
     q.add_argument("--no-check", action="store_true", help="don't contact the teacher or model server while planning")
     q.add_argument("--full", action="store_true", help="with --json, include the plan")
-    q = vsub.add_parser("build", help="make the variant: compile, score and promote, or record a retrieval variant",
+    q = vsub.add_parser("build", help="make the variant: train, score and keep it if it helped, or record a retrieval variant",
                         parents=[vcommon], formatter_class=_Formatter)
     q.add_argument("name", metavar="NAME", help="the variant's name (Ollama's name for it when registered)")
     q.add_argument("--model", required=True, metavar="MODEL.gguf", help="the base model file (never changed)")
@@ -3369,12 +3381,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tokenizer", metavar="PATH", help="a tokenizer.json, Hugging Face tokenizer folder or GGUF, to "
                                                        "count tokens as well as characters")
 
-    p = sub.add_parser("lora", help="a private LoRA for Qwen4 or GLM: recipe, fuse, merge, exl3-command, eval, list, "
-                                    "cloud",
+    p = sub.add_parser("lora", help="a private LoRA for Qwen4 or GLM trained on another machine: recipe, fuse, merge, "
+                                    "exl3-command, eval, list, cloud",
                        description=_wrap(
-                           f"The private LoRA path, for models Periscope can't train in-process: Qwen4 35B-A3B trained "
-                           f"on your\nDGX Spark, GLM-5.3-Flash trained on rented GPUs and then merged and served on one "
-                           f"Spark.\n\n"
+                           f"The private LoRA path for another machine: Qwen4 35B-A3B trained on your DGX Spark, "
+                           f"GLM-5.3-Flash trained\non rented GPUs and then merged and served on one Spark. Periscope trains "
+                           f"both on this computer as well\n(`variant build`, method local-lora); this path is for when that "
+                           f"takes too long here, or for a 16-bit LoRA.\n\n"
                            f"  {PROG} lora recipe --model qwen4 --packs godot-4,game-feel \\\n"
                            f"      --base-gguf ~/models/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --base-hf "
                            f"~/models/Qwen4-35B-A3B\n"

@@ -604,14 +604,15 @@ filename-safe (`qwen3.5-godot` → `qwen3-5-godot`; a name that would lose lette
 ```
 
 - `method`:
-  - `compile` when Periscope can open the model (Qwen 3.5, Gemma 3, Granite MoE as one `.gguf` that fits in
-    memory): every pack is trained in together as one strand from the untouched base, base and compiled are scored
+  - `compile` for Qwen 3.5, Gemma 3 and Granite MoE files that fit in memory: every pack is trained in together as one strand from the untouched base, base and compiled are scored
     on the packs' tests, and the result is merged into a new GGUF only when the scorecard's `verdict` says it helped
     (or you force it).
-  - `retrieval` for everything else: Qwen4 (`qwen4exp`: Periscope can't train it in place yet), GLM-5.3-Flash
-    (`glm5-next`: 320B parameters, too big to train on this computer), split GGUFs, safetensors-only downloads,
-    models too big to hold. Nothing is trained; Vision serves the packs' facts in every chat.
-  - `external-lora`, offered next to retrieval for Qwen4 and GLM-5.3-Flash (`python -m periscope.packs.variant plan
+  - `local-lora`, the default for Qwen4 (`qwen4exp`) and GLM-5.3-Flash (`glm5-next`), in one file or split, whatever this
+    computer's memory: trained here in the same way, tested on at most `judge.questions` held-out questions and
+    `judge.godot_tasks` Godot tasks, and kept as a llama.cpp LoRA adapter next to the untouched model file.
+  - `retrieval` for any other model (other architectures, safetensors-only downloads, small-family models too big to
+    hold), or for any model when you ask for it. Nothing is trained; Vision serves the packs' facts in every chat.
+  - `external-lora`, for Qwen4 and GLM-5.3-Flash when you ask for it (`python -m periscope.packs.variant plan
     … --method external-lora`, or `"method": "external-lora"` in `POST /variants/plan` and `/variants/build`):
     the build writes a LoRA recipe folder (`<root>/_lora/variant-<slug>/`) and records it; training happens outside
     Periscope (Qwen4 on your Spark, GLM on rented GPUs), and the plan's steps say where, with the commands.
@@ -619,11 +620,14 @@ filename-safe (`qwen3.5-godot` → `qwen3-5-godot`; a name that would lose lette
 - `lora` (external-lora builds only): `{"slug", "path", "model": "qwen4" | "glm", "route", "fallback_route",
   "train_where", "serve_where", "base_gguf", "base_gguf_shown" ("~/…" when you gave it so: the Spark's commands keep
   that form), "base_hf", "base_hf_used", "made"}`.
-- `register`: whether builds go into Ollama. `target`: where a retrieval model is served (`url`, `model`), for its
+- `judge` (`local-lora` only): `{"questions": 24, "godot_tasks": 4}`, how much decides KEEP or DON'T KEEP; 0 questions
+  means all of them.
+- `register`: whether builds go into Ollama (never for `local-lora`). `target`: where a retrieval model is served (`url`, `model`), for its
   scoring commands; a `user:password@`, `?query` or `#fragment` in it is left out of everything written down.
   `private`: a pack holds personal copies of books (`books` lists them); the recipe, Modelfile and notes say to keep
   the model to yourself.
-- `outputs`: one entry per build, newest last; `error` when a build failed after writing something (for example the
+- `outputs`: one entry per build, newest last: the new model file as `gguf` (`compile`), or the adapter as `adapter` with
+  the Godot tasks passed before and after as `godot` (`local-lora`), both null when it wasn't kept; `error` when a build failed after writing something (for example the
   GGUF was exported but Ollama refused it). An external-lora build's entry has `lora` (the recipe folder) and
   `next_steps`. `record-eval` adds an entry with `eval` (the `lora eval` verdict), `kept` and `verified` (false, with a
   note, when the report wasn't saved in the variant's recipe folder); a report about another LoRA recipe is refused.
@@ -633,10 +637,11 @@ filename-safe (`qwen3.5-godot` → `qwen3-5-godot`; a name that would lose lette
 `variant list` (`GET /variants`) adds per variant: `builds` (builds only), `last` (the newest build's output),
 `evals` (recorded `lora eval` verdicts), `kept` (the verdict of the newest eval recorded after the newest
 external-lora build with the same LoRA recipe and base, else null: any later build, even a remake with nothing
-changed, resets it) and `kept_from` (`{at, report, verified}`).
+changed, resets it; for `local-lora`, whether the newest build was kept) and `kept_from` (`{at, report, verified}`).
 
 Next to the recipe: `combined/` (the packs merged into one pack folder, which is what gets compiled and scored; ids
-that clash are renamed and recorded), the `Modelfile` and `llama-server.sh` of a compiled variant, and
+that clash are renamed and recorded), the `Modelfile` and `llama-server.sh` of a compiled variant, the
+`llama-server.sh` of a local-lora one (the adapter itself is in Periscope's data folder), and
 `HOW-TO-USE.md` for a retrieval or external-lora variant (how to serve it and score it). A plan (`variant plan`,
 format `model-variant-plan/1`) is the same information before anything is built: the steps with their exact
 commands (a step that needs something only you know holds a CAPITALISED placeholder and says so), what is missing,
