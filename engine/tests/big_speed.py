@@ -119,7 +119,13 @@ def main():
         direct = DEV == "mps" and metal.ready(t)
         rate[t] = shape[0] * shape[1] / timed(lambda: metal.mul(raw, t, x) if direct else x @ quants.expand(raw, t).T, 0.7)
         print(f"  {t.name:8s} {'multiplied from its bytes' if direct else 'expanded and multiplied'}: {rate[t] / 1e9:6.2f}G weights/s", flush=True)
+        spread = shape[0] * shape[1] / timed(lambda: quants.expand(raw, t), 0.7)
+        print(f"           expanded:              {spread / 1e9:6.2f}G weights/s", flush=True)
     w = torch.randn(8192, 4096, device=DEV)
+    for n in (64, 1024):
+        x = torch.randn(n, 4096, device=DEV)
+        print(f"  float32  multiplied by {n:4d} tokens: {n * w.numel() / timed(lambda: x @ w.T, 0.7) / 1e12:6.3f}T products/s")
+    x = torch.randn(1, 4096, device=DEV)
     print(f"  float32  multiplied:              {w.numel() / timed(lambda: x @ w.T, 0.7) / 1e9:6.2f}G weights/s")
     with tempfile.TemporaryDirectory() as d:
         for key, (name, layers, vocab) in WHOLE.items():
