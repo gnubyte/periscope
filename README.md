@@ -293,8 +293,8 @@ Neither is needed.
   adapter and not without it, but only with thinking off; with thinking on it answered nonsense.
 - **The real files, on a Mac with 7 GB of memory** (one of GitHub's, with an M1): Qwen4 at `Q4_K_M` (35 GB with its table) opened in a
   minute and a half, GLM-5.3-Flash at `IQ1_S` (93 GB) in two. Both answered, both could be looked into, and neither took more than
-  1.3 GB of memory. What Qwen4 finds likely as the next word is as near to llama.cpp as llama.cpp is to itself when it reads a text
-  at once and word by word. Taught twelve examples about an invented robot, in 12 steps and an hour and a half, Qwen4 then answered
+  1.3 GB of memory. What each finds likely as the next word is as near to llama.cpp as llama.cpp is to itself when it reads a text
+  at once and word by word (checked on Linux). Taught twelve examples about an invented robot, in 12 steps and an hour and a half, Qwen4 then answered
   two of three questions about it.
 - **Not tested**: a MacBook Pro, and so every speed in the tables above, a training of the full length on models of this size, and how good
   an adapter gets. If the first `inspect`, open or answer looks wrong, that is worth an issue.
