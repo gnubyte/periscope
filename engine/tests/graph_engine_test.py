@@ -289,6 +289,9 @@ class Tour(Env):
         E, m = server.E, server.E.model
         ids = E.tok.encode(PROMPT)
         before = self.logits(ids)
+        # (How much a change does depends on the random weights, which every computer makes its own: norms after a part, as in
+        # gemma4, can leave little of it. So it has to be more than what asking twice changes.)
+        seen = max(1e-6, 10 * apart(before, self.logits(ids)))
         l = len(s["layers"]) // 2
         for at in (l, *range(m.L)):
             name = next((t["name"] for t in s["layers"][at]["tensors"] if len(t["shape"]) == 2 and E._weight(t["name"]) is not None
@@ -299,13 +302,13 @@ class Tour(Env):
         cols, rows = E.gf.tensors[name].shape[:2]
         self.post("/edits", {"tensor": name, "op": "scale", "k": 3.0, "x0": 0, "x1": cols - 1, "y0": 0, "y1": rows // 2})
         one = self.logits(ids)
-        self.assertGreater(apart(before, one), 1e-4, name)
+        self.assertGreater(apart(before, one), seen, name)
         was = E.gf.load(name).reshape(rows, cols)
         self.assertAlmostEqual(self.get("/tensor/value", name=name, x=1, y=0)["v"], 3 * float(was[0, 1]), places=4)
         self.assertTrue(self.get("/tensor", name=name)["edited"])
         self.post("/edits", {"tensor": "token_embd.weight", "op": "noise", "k": 0.5, "axis": "y", "idx": sorted(set(ids[:3]))})
         two = self.logits(ids)
-        self.assertGreater(apart(one, two), 1e-4, "token_embd.weight")
+        self.assertGreater(apart(one, two), seen, "token_embd.weight")
         made = self.job("/export", {"name": f"changed {E.gf.arch()}", "form": "full"})
         self.assertEqual(sorted(made["tensors"]), sorted([name, "token_embd.weight"]))
         try:
