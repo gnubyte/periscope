@@ -33,6 +33,7 @@ import os
 import re
 import shutil
 import struct
+import sys
 import time
 import urllib.request
 import uuid
@@ -672,6 +673,7 @@ class Room:
             raise RuntimeError(f"There isn't enough memory to train this model on this computer, not even with one text of {tokens} "
                                "tokens at a time. Close other programs, use shorter examples, or take a smaller model or a smaller "
                                f"file of this one. (What the computer said: {said[:200]})")
+        print(f"[training] {said[:300]}", file=sys.stderr, flush=True)
         self.log("not enough memory for that: trying again with " + " and ".join(gave))
 
 
