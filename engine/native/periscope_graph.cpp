@@ -20,6 +20,10 @@
 //   rewind N               -> {"done"}: only the first N tokens are left (false: this kind of memory can't)
 //   clear
 //   lora 0|1               -> names of the weights that a LoRA adapter reaches in llama.cpp (1: the table of tokens too)
+//   quantize TYPE THREADS MB DRY  blob: a .gguf file (of a split one: its first part) and the new file, separated by a 0
+//                          byte -> writes the new one with its weights in fewer bits, as llama.cpp's llama-quantize does;
+//                          blob: llama.cpp's log of it. MB: memory for the weights at work. DRY 1: nothing is written, and
+//                          the log says how large it would be. Needs no open model. (convert.py asks this of a program of its own)
 // It ends when stdin closes. Everything it has to say goes to stderr (PERISCOPE_GRAPH_LOG=1: all of llama.cpp's log).
 // `periscope-graph --version` says which llama.cpp it was built from: "llama.cpp b13562 d0a75b3...".
 //
@@ -117,6 +121,8 @@ static void fail(const std::string & why, bool over) {     // over: this program
     answer("error", j, "");
 }
 
+static std::string * HEARD = nullptr;        // where all of llama.cpp's log goes, while somebody wants it
+
 static void log_line(ggml_log_level level, const char * text, void *) {
     static const bool all = getenv("PERISCOPE_GRAPH_LOG") != nullptr;
     static ggml_log_level last = GGML_LOG_LEVEL_NONE;
@@ -126,6 +132,7 @@ static void log_line(ggml_log_level level, const char * text, void *) {
         while (!s.empty() && (s.back() == '\n' || s.back() == ' ')) s.pop_back();
         if (!s.empty()) SAID.push_back(s);
     }
+    if (HEARD) *HEARD += text;
     if (all || last == GGML_LOG_LEVEL_ERROR) { fputs(text, stderr); fflush(stderr); }
 }
 
@@ -769,6 +776,40 @@ static std::vector<std::string> cut(const std::string & blob) {     // at its 0 
     return o;
 }
 
+// Periscope can go while this is busy. (Elsewhere main() watches for that.)
+static bool left_alone(void *) {
+#ifdef _WIN32
+    HANDLE in = (HANDLE) _get_osfhandle(0);
+    return GetFileType(in) == FILE_TYPE_PIPE && !PeekNamedPipe(in, nullptr, 0, nullptr, nullptr, nullptr);
+#else
+    return false;
+#endif
+}
+
+// A file with its weights in fewer bits. The same call, with the same settings, as in llama.cpp's tools/quantize.
+static Answer quantize(const std::string & type, int threads, long mb, bool dry, const std::vector<std::string> & files) {
+    static const std::unordered_map<std::string, llama_ftype> TYPES = {
+        { "F32",    LLAMA_FTYPE_ALL_F32 },         { "F16",    LLAMA_FTYPE_MOSTLY_F16 },    { "BF16",   LLAMA_FTYPE_MOSTLY_BF16 },
+        { "Q8_0",   LLAMA_FTYPE_MOSTLY_Q8_0 },     { "Q6_K",   LLAMA_FTYPE_MOSTLY_Q6_K },   { "Q5_K_M", LLAMA_FTYPE_MOSTLY_Q5_K_M },
+        { "Q5_K_S", LLAMA_FTYPE_MOSTLY_Q5_K_S },   { "Q5_1",   LLAMA_FTYPE_MOSTLY_Q5_1 },   { "Q5_0",   LLAMA_FTYPE_MOSTLY_Q5_0 },
+        { "Q4_K_M", LLAMA_FTYPE_MOSTLY_Q4_K_M },   { "Q4_K_S", LLAMA_FTYPE_MOSTLY_Q4_K_S }, { "Q4_1",   LLAMA_FTYPE_MOSTLY_Q4_1 },
+        { "Q4_0",   LLAMA_FTYPE_MOSTLY_Q4_0 },     { "IQ4_NL", LLAMA_FTYPE_MOSTLY_IQ4_NL }, { "IQ4_XS", LLAMA_FTYPE_MOSTLY_IQ4_XS },
+        { "Q3_K_L", LLAMA_FTYPE_MOSTLY_Q3_K_L },   { "Q3_K_M", LLAMA_FTYPE_MOSTLY_Q3_K_M }, { "Q3_K_S", LLAMA_FTYPE_MOSTLY_Q3_K_S },
+        { "IQ3_M",  LLAMA_FTYPE_MOSTLY_IQ3_M },    { "IQ3_S",  LLAMA_FTYPE_MOSTLY_IQ3_S },  { "Q2_K",   LLAMA_FTYPE_MOSTLY_Q2_K },
+    };
+    const auto it = TYPES.find(type);
+    if (it == TYPES.end()) throw std::runtime_error("no such size: " + type);
+    if (files.size() != 2) throw std::runtime_error("the request quantize is missing something");
+    llama_model_quantize_params p = llama_model_quantize_default_params();
+    p.ftype = it->second; p.nthread = threads; p.dry_run = dry; p.allow_requantize = true;
+    p.max_buf_size = (size_t) std::max(16l, mb) << 20;
+    p.abort_callback = left_alone;
+    Answer a;
+    struct Listen { Listen(std::string & to) { HEARD = &to; } ~Listen() { HEARD = nullptr; } } listen(a.blob);
+    if (llama_model_quantize(files[0].c_str(), files[1].c_str(), &p)) throw std::runtime_error("the smaller file wasn't made");
+    return a;
+}
+
 static Answer serve(const std::vector<std::string> & w, const std::string & blob) {
     const std::string & command = w[0];
     auto arg = [&](size_t i) -> const std::string & { if (i >= w.size()) throw std::runtime_error("the request " + command + " is missing something"); return w[i]; };
@@ -786,6 +827,7 @@ static Answer serve(const std::vector<std::string> & w, const std::string & blob
         a.json = M->facts();
         return a;
     }
+    if (command == "quantize") return quantize(arg(1), atoi(arg(2).c_str()), atol(arg(3).c_str()), arg(4) == "1", cut(blob));
     if (!M) throw std::runtime_error("no model is open");
     if (command == "vocab")    return M->words();
     if (command == "tokenize") return M->tokenize(blob, arg(1) == "1", arg(2) == "1");

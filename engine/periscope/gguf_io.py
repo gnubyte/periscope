@@ -1123,6 +1123,7 @@ def known_model_folders() -> list[dict]:
     add("LM Studio", h / ".cache" / "lm-studio" / "models")
     add("llama.cpp", h / "Library" / "Caches" / "llama.cpp")
     add("llama.cpp", h / ".cache" / "llama.cpp")
+    add("Downloaded", Path(os.environ.get("PERISCOPE_DATA") or h / ".periscope").expanduser() / "models")      # (hub.default_folder)
     return out
 
 
@@ -1366,13 +1367,17 @@ def describe_file(path: str, label: str = "File", root: str | None = None) -> di
             "where": label, **_model_facts([str(q) for q in parts], missing, p.name)}
 
 
-def _walk_gguf(root: Path, max_depth: int = 7, limit: int = 1000):
-    """Every model under a folder, once: its file, or the first part there is of a split one."""
+def _walk_gguf(root: Path, max_depth: int = 7, limit: int = 1000, published: list | None = None):
+    """Every model under a folder, once: its file, or the first part there is of a split one. `published`: a list that gets the
+    folders of models as their makers publish them (.safetensors), which convert.py makes a GGUF of."""
     root_depth = len(root.parts)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
         if len(Path(dirpath).parts) - root_depth >= max_depth:
             dirnames[:] = []
         dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "blobs"]
+        if published is not None and "config.json" in filenames and any(f.endswith(".safetensors") for f in filenames) and \
+                not any(f.lower().endswith(".gguf") for f in filenames) and not (Path(dirpath).parent / "model_index.json").exists():
+            published.append(Path(dirpath))                # (with a model_index.json above it: a part of what makes pictures)
         seen = set()
         for fn in sorted(filenames):
             if not fn.lower().endswith(".gguf") or fn.startswith("._"):     # what macOS writes beside files on exFAT
@@ -1388,20 +1393,27 @@ def _walk_gguf(root: Path, max_depth: int = 7, limit: int = 1000):
                 return
 
 
-def _hf_safetensors(root: Path) -> list[dict]:
-    """Hugging Face repos in the cache that hold only .safetensors weights (listed so people know why they can't open)."""
+def _published(folders: list[Path], root: Path, label: str) -> list[dict]:
+    """Picker entries for models that come as .safetensors: convert.py has to make a GGUF of them first. Of a model in Hugging
+    Face's cache that is there in several versions, the newest."""
+    newest: dict = {}
+    for d in folders:
+        cached = d.parent.name == "snapshots" and d.parent.parent.name.startswith("models--")
+        try:
+            key, when = d.parent.parent if cached else d, d.stat().st_mtime
+            if key not in newest or when > newest[key][0]:
+                newest[key] = when, d, cached
+        except OSError:
+            pass
     out = []
-    try:
-        repos = [d for d in root.iterdir() if d.name.startswith("models--")]
-    except OSError:
-        return out
-    for repo in repos:
-        snaps = sorted((repo / "snapshots").glob("*"), key=lambda s: s.stat().st_mtime, reverse=True) if (repo / "snapshots").is_dir() else []
-        for s in snaps[:1]:
-            files = [f.name for f in s.iterdir()]
-            if any(f.endswith(".safetensors") for f in files) and not any(f.lower().endswith(".gguf") for f in files):
-                out.append({"name": repo.name[len("models--"):].replace("--", "/"), "path": str(s), "source": "file",
-                            "where": "Hugging Face", "format": "safetensors", "size": 0})
+    for key, (_, d, cached) in newest.items():
+        rel = d.relative_to(root).parts
+        try:
+            size = sum(f.stat().st_size for f in d.iterdir() if f.name.endswith(".safetensors"))
+        except OSError:                        # (taken away meanwhile, or a link to a file that isn't here any more)
+            continue
+        out.append({"name": key.name[len("models--"):].replace("--", "/") if cached else "/".join(rel[-2:]) or d.name, "path": str(d),
+                    "source": "file", "where": label, "format": "safetensors", "kind": "safetensors", "needs": "convert", "size": size})
     return out
 
 
@@ -1450,7 +1462,8 @@ def _read_ahead(path: Path):
 
 
 def local_models(extra_folders: list[str] = (), recent_files: list[str] = (), cache_dir=None) -> list[dict]:
-    """GGUF models found outside Ollama: known app folders, folders the user added, and files they opened before.
+    """GGUF models found outside Ollama: known app folders, folders the user added, and files they opened before; and models
+    that come as .safetensors, which need converting first ("needs": "convert").
     `cache_dir`: a folder to keep what the headers said in, so that the next start needn't read them again."""
     out, seen = [], set()
     if cache_dir:
@@ -1467,7 +1480,8 @@ def local_models(extra_folders: list[str] = (), recent_files: list[str] = (), ca
         root = Path(fd["path"])
         if not root.is_dir():
             continue
-        found = list(_walk_gguf(root))
+        published: list = []
+        found = list(_walk_gguf(root, published=published))
         with ThreadPoolExecutor(8) as pool:       # reading headers is mostly waiting for the drive
             list(pool.map(_read_ahead, found))
         for p in found:
@@ -1479,9 +1493,8 @@ def local_models(extra_folders: list[str] = (), recent_files: list[str] = (), ca
                     or "mmproj" in p.name.lower()):
                 continue   # a vision projector, importance data or an adapter for another model, not a model itself
             push(it)
-        if fd["label"] == "Hugging Face":
-            for it in _hf_safetensors(root):
-                push(it)
+        for it in _published(published, root, fd["label"]):
+            push(it)
     for f in recent_files:
         if os.path.isfile(f):
             try:

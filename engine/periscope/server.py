@@ -138,13 +138,13 @@ def structure():
 
 @app.get("/estimate")
 def estimate(op: str, tokens: int | None = None, steps: int | None = None, mode: str = "profile",
-             skill: str | None = None, form: str = "full"):
+             skill: str | None = None, form: str = "full", quant: str | None = None):
     """How long something will take on this computer, before it starts: {"seconds": [low, high], "text", "measured"}. See
     Engine.estimate for the operations and what they take."""
     for name, v in (("tokens", tokens), ("steps", steps)):
         if v is not None and v < 1:
             raise ValueError(f'"{name}" must be 1 or more')
-    return E.estimate(op, tokens, steps, mode, skill, form)
+    return E.estimate(op, tokens, steps, mode, skill, form, quant)
 
 
 @app.post("/project")
@@ -296,10 +296,11 @@ async def edits_remove(req: Request):
 async def export(req: Request):
     """Save the changed model. A model held in memory: a new GGUF, registered with Ollama. A big one: a job, whose result
     says how to serve what it wrote. "form": "adapter", a LoRA file of what a strand learned (the default when that is all
-    that changed), or "full", a whole new GGUF; its size is checked against the free space before it starts."""
+    that changed), or "full", a whole new GGUF; its size is checked against the free space before it starts. "quant": "same"
+    (the default), or the size to save a full copy in, of those GET /export/sizes lists; that is always a job."""
     b = await req.json()
-    if E.big:
-        return await run_in_threadpool(E.start_export, b["name"], b.get("form"), bool(b.get("register", False)))
+    if E.big or (b.get("quant") or "same").lower() != "same":
+        return await run_in_threadpool(E.start_export, b["name"], b.get("form"), bool(b.get("register", False)), b.get("quant"))
     return await run_in_threadpool(E.export, b["name"], bool(b.get("register", True)), b.get("form"))
 
 
@@ -347,6 +348,14 @@ async def strands_pdf(req: Request):
 def strands_doc_delete(did: str):
     SJ._stores(E)[1].delete(did)
     return {"ok": True}
+
+
+@app.post("/strands/plan")
+async def strands_plan(req: Request):
+    """What /strands/build with the same body would do, without doing it: {"examples", "held_out", "tokens", "steps" (at most, when
+    "until" is "learned"), "batch", "seconds": [low, high], "memory", "fits", "text", "warnings", "settings", …}
+    (strand_jobs.plan_training). "preset": "quick", "balanced" or "thorough", next to any setting of strand_jobs.OPTIONS."""
+    return await run_in_threadpool(SJ.plan, E, await req.json())
 
 
 @app.post("/strands/build")
@@ -467,9 +476,10 @@ async def on_refused(request: Request, exc: Refused):
 # $PERISCOPE_ALLOWED_ORIGINS) is refused too: that is a page that pointed its own domain at 127.0.0.1 (DNS
 # rebinding), whose requests carry no Origin header (see host_allowed). /helpers and /reader are the Workshop's
 # helper picker (Periscope's teacher and reader, their keys, and listing a server's models with a saved key);
-# /strands/settings writes the same reader setting.
+# /strands/settings writes the same reader setting; the other /strands routes hold what a person teaches (their chats
+# and documents, and what the model answers to them).
 PRIVATE_PREFIXES = ("/packs", "/teacher", "/fingerprint", "/engram", "/v1", "/variants", "/godot", "/lora",
-                    "/helpers", "/reader", "/strands/settings")
+                    "/helpers", "/reader", "/strands", "/convert", "/data", "/hub")
 
 
 def _is_private(path: str) -> bool:
@@ -547,7 +557,7 @@ def _private_job(job) -> bool:
     books, the Godot docs, Godot, variants, benchmarks, training exports, LoRA recipes and evaluations, cloud
     fetches), whose results can hold book titles, code, model answers and file paths."""
     return isinstance(job, PJ.PackJob) or str(getattr(job, "kind", "")).startswith(
-        ("pack-", "variant-", "godot-", "lora-", "cloud-"))
+        ("pack-", "variant-", "godot-", "lora-", "cloud-", "convert", "data-", "strand", "try", "pdf"))
 
 
 def _private_job_path(path: str) -> bool:

@@ -42,6 +42,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const BIG = require('./stub-big');
+const TUNE = require('./stub-tune');
 
 const RENDERER = path.join(__dirname, '..', 'renderer');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
@@ -94,6 +95,7 @@ function initialState() {
     // variant build that takes time; noStream / noEstimate: an engine without those; methods: what the plan offers
     // opened: how many models were opened so far (/status "opened"); noOllama, answer: see stub-big.js
     open: null, load: null, planDelayMs: 0, wordMs: 25, firstWordMs: 60, answerWords: 0, slowMs: 400, loadMs: 400, buildMs: 0, noStream: false, noEstimate: false, noStop: false, localLora: true, opened: 0, noOllama: false, answer: null,
+    tune: TUNE.fresh(),              // models to download, your own data, fine-tuning: stub-tune.js
     jobs: {}, nextId: 1, log: [],
   };
 }
@@ -563,13 +565,13 @@ function start(st) {
     if (j.done || j._ms == null) return;
     const t = Date.now() - j._t0, f = Math.min(1, t / Math.max(1, j._ms));
     j.progress = +f.toFixed(4); j.eta = +((j._ms - t) / 1000).toFixed(2); j.msg = j._msgs[Math.min(j._msgs.length - 1, Math.floor(f * j._msgs.length))];
-    if (j._words) partial(j, t);
+    if (j._words) partial(j, t); if (j._data) { const d = j._data(f); if (d) j.data = d; }
     if (f >= 1) { j.done = true; j.eta = 0; if (j._error) { j.error = j._error; j.msg = 'failed'; } else { j.result = j._result(); j.msg = 'Done'; } }
   };
   // POST /jobs/{id}/stop: the job ends early, "stopped", with what it has (a trace keeps its words)
   const stop = (j) => {
     advance(j);
-    if (!j.done) { const n = j._words ? partial(j, Date.now() - j._t0) : 0; Object.assign(j, { done: true, stopped: true, eta: 0, msg: 'Stopped', result: j._words && n ? j._result(n) : null }); }
+    if (!j.done) { const n = j._words ? partial(j, Date.now() - j._t0) : 0; Object.assign(j, { done: true, stopped: true, eta: 0, msg: 'Stopped', result: j._words && n ? j._result(n) : j._stop ? j._stop(j.progress) : null }); }
     return pub(j);
   };
 
@@ -599,7 +601,7 @@ function start(st) {
     if (req.method === 'POST' && p === '/helpers/models') { const sv = SERVERS[String(b.base_url || '').trim().replace(/\/+$/, '')]; if (sv && sv.delayMs) await wait(sv.delayMs); }
     if (req.method === 'GET') {
       if (p === '/status') {
-        const about = (o) => ({ model: o ? o.m.name : null, path: o ? o.m.path : null, opened: st.opened, gpu_bytes: o ? (o.m.big ? 21.3e9 : 4.6e9) : null, jobs: [], n_edits: o ? o.project.edits.length : 0, pid: 1 });
+        const about = (o) => ({ model: o ? o.m.name : null, path: o ? o.m.path : null, opened: st.opened, gpu_bytes: o ? (o.m.big ? 21.3e9 : 4.6e9) : null, jobs: Object.values(st.jobs).filter((j) => !j.done && j._data).map((j) => { advance(j); return pub(j); }), n_edits: o ? o.project.edits.length : 0, pid: 1 });
         if (st.load) {
           const f = (Date.now() - st.load.t0) / Math.max(1, st.loadMs);
           if (f >= 1) { st.open = BIG.openModel(st.load.kind, st.load.path); st.opened++; st.load = null; } else return send(200, { state: 'loading', msg: f < 0.5 ? `loading weights ${Math.round(80 * f)}/40` : 'Warming up: measuring how fast it runs here', progress: +f.toFixed(3), ...about(null), ...((BIG.MODELS[st.load.kind].plan || BIG.PLANS[st.load.kind]) ? { plan_text: (BIG.MODELS[st.load.kind].plan || BIG.PLANS[st.load.kind]).text } : {}) });
@@ -607,6 +609,7 @@ function start(st) {
         if (st.open) return send(200, { state: 'ready', msg: `${st.open.m.name} loaded on mps`, progress: 1, ...about(st.open), ...((st.open.m.plan || BIG.PLANS[st.open.kind]) ? { plan_text: (st.open.m.plan || BIG.PLANS[st.open.kind]).text } : {}) });
         return send(200, { state: st.failed ? 'error' : 'idle', msg: st.failed || 'No model loaded', progress: 0, ...about(null) });
       }
+      const tr = TUNE.tuneRoutes(st, 'GET', p, u, null, slow, () => BIG.modelRoutes(st, 'GET', p, u, null, slow)); if (tr) return send(...tr);
       const mr = BIG.modelRoutes(st, 'GET', p, u, null, slow); if (mr) return send(...mr);
       if (p === '/structure') return send(400, { error: 'No model loaded' });
       if (p === '/models') return send(200, st.models.map((m) => ({ title: m.name, gguf_type: 'model', d_model: null, n_params: null, n_params_from: 'shapes', layers: null, experts: null, quantization: null, size: null, size_bytes_total: null, big: false,
@@ -637,7 +640,7 @@ function start(st) {
     }
     if (p === '/load') {
       // (a second file of a model's name, in another folder, is opened as that model from there)
-      const file = st.models.find((x) => x.path === b.path), kind = Object.keys(BIG.MODELS).find((k) => BIG.MODELS[k].path === b.path) || Object.keys(BIG.MODELS).find((k) => BIG.MODELS[k].name === (b.name || (file && file.name)));
+      const file = st.models.find((x) => x.path === b.path), kind = (file && file.opens) || Object.keys(BIG.MODELS).find((k) => BIG.MODELS[k].path === b.path) || Object.keys(BIG.MODELS).find((k) => BIG.MODELS[k].name === (b.name || (file && file.name)));
       if (!kind) return send(400, { error: `File not found: ${b.path || b.name}` });
       for (const j of Object.values(st.jobs)) if (!j.done && j._ms != null && /^(labels|skills|trace|compare|export)/.test(j.kind)) stop(j);      // they worked on the model that goes
       st.open = null; st.load = { kind, path: b.path, t0: Date.now() }; const plan = BIG.MODELS[kind].plan || BIG.PLANS[kind];
@@ -647,6 +650,7 @@ function start(st) {
       const j = st.jobs[decodeURIComponent(m[1])];
       return st.noStop ? send(404, { detail: 'Not Found' }) : j ? send(200, stop(j)) : send(500, 'Internal Server Error', 'text/plain');
     }
+    const tr = TUNE.tuneRoutes(st, 'POST', p, u, b, slow); if (tr) return send(...tr);
     const mr = BIG.modelRoutes(st, 'POST', p, u, b, slow); if (mr) return send(...mr);
     const r3 = newerRoutes(st, 'POST', p, u, b, job, pack); if (r3) return send(...r3);
     const rh = helperRoutes(st, 'POST', p, u, b, pack); if (rh) return send(...rh);

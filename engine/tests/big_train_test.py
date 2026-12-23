@@ -25,6 +25,7 @@ import unittest
 import urllib.request
 import weakref
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -160,8 +161,7 @@ class SmallFamilies(unittest.TestCase):
         self.assertEqual(names, CURVE["targets"])
         self.assertEqual([c["id"] for c in con["components"][:4]], CURVE["components"])
         np.testing.assert_allclose(curve, CURVE["loss"], atol=2e-3)
-        self.assertEqual(st.defaults(m, 5)["batch"], 1)
-        self.assertEqual(st.settings(m, [0] * 9)["steps"], 60)
+        self.assertEqual(st.settings(m, [40] * 9), st.settings(SimpleNamespace(big=True), [40] * 9, {"batch": 8}), "one recipe for all")
 
 
 CURVE = {"targets": [f"blk.{l}.attn_output.weight" for l in range(3)], "components": ["L0.G8", "L1.G1", "L0.G18", "L3.G19"],
@@ -274,9 +274,9 @@ class Settings(Case):
         m = self.open("qwen4")
         c = st.settings(m, [340] * 200)
         self.assertEqual((c["batch"], c["steps"], c["rank"], c["alpha"]), (8, 75, 16, 32.0))
-        self.assertEqual(st.settings(m, [340] * 5)["steps"], 40)
+        self.assertEqual(st.settings(m, [340] * 5)["steps"], 60)
         self.assertEqual(st.settings(m, [340] * 5)["batch"], 5)
-        self.assertEqual(st.settings(m, [340] * 9000)["steps"], 300)
+        self.assertEqual(st.settings(m, [340] * 2000)["steps"], 300)
         self.assertEqual(st.settings(m, [1], {"rank": 8})["alpha"], 16.0)
         with patch.object(st, "tokens_at_once", lambda *a, **k: 1200):
             c = st.settings(m, [340] * 200)
@@ -450,11 +450,11 @@ class Surviving(Case):
     def test_learning_nothing_is_said(self):
         m, rep = self.open("glm"), {}
         self.fit(m, 5, lr=1e-9, eval_every=5, report=rep)
-        self.assertFalse(rep["learned"])
+        self.assertFalse(rep["fell"])
         self.assertIn("It learned nothing", rep["text"])
         self.assertAlmostEqual(rep["loss"]["before"], rep["loss"]["after"], places=3)
         self.fit(m, 10, eval_every=5, report=rep)
-        self.assertTrue(rep["learned"], rep["text"])
+        self.assertTrue(rep["fell"], rep["text"])
         real = st.target_logprobs
         with patch.object(st, "target_logprobs", lambda *a, **k: [(lp * float("nan"), n) for lp, n in real(*a, **k)]):
             with self.assertRaisesRegex(RuntimeError, "no longer a number"):

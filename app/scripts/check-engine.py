@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Checks that a finished download opens a model of an architecture Periscope has no code of its own for: its engine starts,
-finds the graph helper that came with it, and answers.
+finds the graph helper that came with it, and answers. And that it makes such a file of a model that comes as .safetensors, with
+llama.cpp's converter and what that needs of transformers.
 
     python app/scripts/check-engine.py app/dist/Periscope-0.2.0-arm64.dmg      # the Mac app as people get it (on a Mac)
     python app/scripts/check-engine.py app/dist/Periscope-0.2.0-win.zip        # the Windows app, on Windows. Its engine is
@@ -9,8 +10,8 @@ finds the graph helper that came with it, and answers.
     python app/scripts/check-engine.py engine/dist/periscope-engine            # only what `npm run build:engine` makes
 
 The download is unpacked into a new folder with spaces and non-English letters in its name, and runs there with an empty
-home folder and without anything that says where the helper or this source is. The model is a llama of 0.1 MB with made-up
-weights, written here. Needs nothing but Python. release.yml runs it on every build.
+home folder and without anything that says where the helper or this source is. The models are llamas of 0.1 and 2 MB with
+made-up weights, written here. Needs nothing but Python. release.yml runs it on every build.
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ from pathlib import Path
 
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
 EXE = ".exe" if WIN else ""
-HELPER, LICENCE = "periscope-graph" + EXE, "LICENSE-llama.cpp.txt"
+HELPER, LICENCE, CONVERTER = "periscope-graph" + EXE, "LICENSE-llama.cpp.txt", "llama-convert"
 ODD = "Périscope 模型 žluťoučký"          # a folder name as people have them
 SAID, WROTE = "he said", "<V+"            # what the small llama is given, and llama.cpp's answer (each word far ahead of the next best)
 
@@ -80,6 +81,47 @@ def write_llama(path: Path, layers=2, width=32, heads=4, hidden=48):
         data += b"\0" * (-len(data) % 32)
     head = b"GGUF" + struct.pack("<IQQ", 3, len(shapes), len(meta)) + b"".join(text(k) + struct.pack("<I", t) + v for k, (t, v) in meta.items()) + info
     path.write_bytes(head + b"\0" * (-len(head) % 32) + data)
+
+
+def write_published(folder: Path, layers=2, width=256, heads=4) -> bytes:
+    """The same kind of model as Hugging Face has them: config.json, model.safetensors (16-bit numbers), and a vocabulary of the 256
+    bytes in sentencepiece's form. Returns a piece of its weights, which must be in every 16-bit file made of it."""
+    folder.mkdir(parents=True)
+
+    def field(n, kind, body):                                                # one field of a protobuf message
+        size = b""
+        if kind == 2:
+            k = len(body)
+            while k > 127:
+                size, k = size + bytes([k & 127 | 128]), k >> 7
+            size += bytes([k])
+        key = n << 3 | kind
+        return (bytes([key]) if key < 128 else bytes([key & 127 | 128, key >> 7])) + size + body
+    piece = lambda text, score, kind: field(1, 2, field(1, 2, text.encode()) + field(2, 5, struct.pack("<f", score)) + field(3, 0, bytes([kind])))   # noqa: E731
+    words = [("<unk>", 0, 2), ("<s>", 0, 3), ("</s>", 0, 3), *((f"<0x{b:02X}>", 0, 6) for b in range(256))]
+    words += [(w, -float(i), 1) for i, w in enumerate(["\u2581", *map(chr, range(33, 127)), "he", "\u2581he"])]
+    (folder / "tokenizer.model").write_bytes(b"".join(piece(*w) for w in words) + field(2, 2, field(3, 0, b"\2") + field(35, 0, b"\1"))
+                                             + field(3, 2, field(3, 0, b"\1") + field(5, 0, b"\1")))
+    (folder / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "LlamaTokenizer"}))
+    (folder / "config.json").write_text(json.dumps({
+        "architectures": ["LlamaForCausalLM"], "model_type": "llama", "hidden_size": width, "intermediate_size": width, "num_hidden_layers": layers,
+        "num_attention_heads": heads, "num_key_value_heads": heads, "vocab_size": len(words), "rms_norm_eps": 1e-5, "max_position_embeddings": 512,
+        "bos_token_id": 1, "eos_token_id": 2, "tie_word_embeddings": False}))
+    shapes = {"model.embed_tokens.weight": (len(words), width), "model.norm.weight": (width,), "lm_head.weight": (len(words), width)}
+    for i in range(layers):
+        shapes.update({f"model.layers.{i}.{k}.weight": s for k, s in {
+            "input_layernorm": (width,), "post_attention_layernorm": (width,), "self_attn.q_proj": (width, width), "self_attn.k_proj": (width, width),
+            "self_attn.v_proj": (width, width), "self_attn.o_proj": (width, width), "mlp.gate_proj": (width, width), "mlp.up_proj": (width, width),
+            "mlp.down_proj": (width, width)}.items()})
+    r, head, data = random.Random(2), {}, b""
+    for name, shape in shapes.items():
+        n = shape[0] * (shape[1] if len(shape) > 1 else 1)
+        body = struct.pack(f"<{n}e", *((r.gauss(0, 0.05) for _ in range(n)) if len(shape) > 1 else (1.0,) * n))
+        head[name] = {"dtype": "F16", "shape": shape, "data_offsets": [len(data), len(data) + len(body)]}
+        data += body
+    said = json.dumps(head).encode()
+    (folder / "model.safetensors").write_bytes(struct.pack("<Q", len(said)) + said + data)
+    return data[:4096]
 
 
 # ------------------------------------------------------------------------------------------------------- the download
@@ -218,6 +260,10 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def engine_is_frozen(command: list[str]) -> bool:
+    return len(command) == 1
+
+
 def check(what: Path, room: Path):
     app = unpack(what, room)
     command, folder, beside = engine_of(app)
@@ -233,6 +279,10 @@ def check(what: Path, room: Path):
     if said.returncode:
         raise Failed(f"{HELPER} doesn't start (code {said.returncode}): {said.stderr.strip()[-500:]}")
     print(f"ok    {helper.relative_to(room)} is there and starts {('(' + said.stdout.strip() + ')') if said.stdout.strip() else ''}".rstrip())
+
+    if not (beside / CONVERTER / "convert_hf_to_gguf.py").is_file():
+        raise Failed(f"llama.cpp's converter isn't in the download: {(beside / CONVERTER).relative_to(room)}")
+    before = sorted(p.relative_to(folder) for p in folder.rglob("*"))
 
     model = room / "tiny llama.gguf"
     write_llama(model)
@@ -252,6 +302,25 @@ def check(what: Path, room: Path):
             raise Failed(f"The small llama goes on after {SAID!r} with {trace['text']!r}. In llama.cpp it is {WROTE!r}.", engine)
         engine.must(f"/trace/{trace['id']}/lens?t=1")
         print("ok    it answers what llama.cpp answers, and shows each layer's guess")
+        original = room / "models" / "Größe" / "tiny model"
+        weights = write_published(original)
+        for quant in ("F16", "Q4_K_M"):
+            job = engine.must("/convert", {"path": str(original), "quant": quant})
+            while not job["done"]:
+                time.sleep(0.2)
+                job = engine.must(f"/jobs/{job['id']}")
+            if job["error"]:
+                raise Failed(f"The engine can't make a {quant} file of a small model in .safetensors: {job['error']}", engine)
+            made = Path(job["result"]["path"])
+            if quant == "F16" and weights not in made.read_bytes():
+                raise Failed("The weights in the converted file aren't the model's.", engine)
+            if why := engine.open(made):
+                raise Failed(f"The engine doesn't open the {quant} file it made: {why}", engine)
+            if len(engine.must("/structure")["layers"]) != 2:
+                raise Failed(f"The {quant} file it made is another model.", engine)
+            print(f"ok    it made {made.name} ({made.stat().st_size / 1e6:.1f} MB) of a model in .safetensors in {job['result']['seconds']:.0f} s, and opened it")
+        if not WIN and (new := [p for p in sorted(p.relative_to(folder) for p in folder.rglob("*")) if p not in before]) and engine_is_frozen(command):
+            raise Failed(f"Files appeared in the app, which breaks its signature: {', '.join(map(str, new[:5]))}", engine)
         # With the helper gone, the same model must not open: so it was this one that did the work, not another one somewhere.
         away = helper.with_name("away" + EXE)
         helper.rename(away)

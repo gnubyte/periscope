@@ -34,6 +34,33 @@ function heatRGB(v) { v = clamp(v); for (let i = 1; i < STOPS.length; i++) { if 
 const heat = (v) => `rgb(${heatRGB(v).join(',')})`;
 function toast(msg, err) { const t = document.createElement('div'); t.className = 'toast'; if (err) { t.style.background = '#3a1820'; t.style.borderColor = '#6d2a39'; t.style.color = '#ffc6d1'; } t.textContent = msg; let box = $('.toasts'); if (!box) { box = document.createElement('div'); box.className = 'toasts'; document.body.appendChild(box); } box.appendChild(t); setTimeout(() => { t.style.opacity = 0; setTimeout(() => t.remove(), 300); }, err ? 4200 : 2200); }
 
+// Draws `html` into an element by changing only what is different from what is there, so the box you are typing in, the button
+// under the pointer and the place you scrolled to stay as they are. Things that move in a list carry an id or a data-key.
+function morph(to, from) {
+  const key = (n) => (n.nodeType === 1 ? n.id || n.dataset.key || '' : ''), like = (a, b) => a.nodeType === b.nodeType && a.nodeName === b.nodeName && key(a) === key(b) && (a.nodeName !== 'INPUT' || a.type === b.type);
+  let at = to.firstChild;
+  for (const n of [...from.childNodes]) {
+    if (key(n)) for (let x = at; x; x = x.nextSibling) if (like(x, n)) { if (x !== at) to.insertBefore(x, at); at = x; break; }
+    if (!at || !like(at, n)) { to.insertBefore(n, at); continue; }
+    const x = at; at = at.nextSibling;
+    if (n.nodeType !== 1) { if (x.nodeValue !== n.nodeValue) x.nodeValue = n.nodeValue; continue; }
+    const own = x.nodeName === 'DETAILS' ? 'open' : '';                    // you open and close those yourself
+    for (const a of [...x.attributes]) if (!n.hasAttribute(a.name) && a.name !== own) x.removeAttribute(a.name);
+    for (const a of n.attributes) if (a.name !== own && x.getAttribute(a.name) !== a.value) x.setAttribute(a.name, a.value);
+    if (x.nodeName !== 'TEXTAREA') morph(x, n);
+    if (x === document.activeElement && /^(INPUT|TEXTAREA)$/.test(x.nodeName) && !/^(checkbox|radio|range)$/.test(x.type)) continue;
+    if (x.type === 'checkbox' || x.type === 'radio') x.checked = n.hasAttribute('checked');
+    else if (x.nodeName === 'INPUT' && x.type !== 'file') { if (x.value !== n.value) x.value = n.value; }
+    else if (x.nodeName === 'TEXTAREA') { if (x.value !== n.value) x.value = n.value; }
+    else if (x.nodeName === 'SELECT') { const o = n.querySelector('option[selected]'); if (o && x.value !== o.value) x.value = o.value; }
+  }
+  while (at) { const x = at; at = at.nextSibling; x.remove(); }
+}
+function paint(sel, html) {
+  const el = typeof sel === 'string' ? $(sel) : sel; if (!el || el._h === html) return;
+  el._h = html; const t = document.createElement('template'); t.innerHTML = html; morph(el, t.content);
+}
+
 const CATC = { syntax: '#6ea8fe', lang: '#4cc9e0', fact: '#f2b84b', code: '#7bd88f', math: '#b392f0', reason: '#e879c7', format: '#ff9f5a', safety: '#f2768e', circuit: '#a9b6cc' };
 const CATN = { syntax: 'Syntax & grammar', lang: 'Multilingual', fact: 'Factual recall', code: 'Code', math: 'Math', reason: 'Reasoning', format: 'Formatting', safety: 'Safety / refusal', circuit: 'Attention circuits' };
 const CATS = Object.keys(CATC);
@@ -130,6 +157,7 @@ async function boot() {
     try { S.status = await api('/status'); break; } catch (_) { await new Promise((r) => setTimeout(r, 500)); }
   }
   await pollStatus();
+  gmPoll(); tnAdopt();        // downloads that go on, and a training that was running when this window opened
 }
 // Which opening of which file the engine is at. Its name isn't enough: two files can have the same one, and a file can be
 // opened again, by another window or a program, which clears what the engine had recorded of it.
@@ -158,19 +186,20 @@ async function pollStatus() {
     const ex = examples(), ids = (w) => w.match(/L\d+\.[HG]\d+/g) || [];
     S.watch = S.watch.filter((w) => ids(w).every(realPart) && w !== S._watchEg);
     if (!S.watch.length) { S._watchEg = `act(${ex.mix || ex.ffn})`; if (ex.mix || ex.ffn) S.watch = [S._watchEg]; }
-    $('#overlay').innerHTML = ''; S._pickerHtml = null;
+    $('#overlay').innerHTML = ''; S._pickerHtml = null; if (S.view === 'get') gmState().opened = key;
+    tnModel();
     renderAll();
   } else if (st !== 'ready') {
     // The engine has no model any more (the next one couldn't be opened, say): what the screens showed was about the one before.
     if (S.struct && (st === 'idle' || st === 'error') && S.status.pid && !S.status.model) {
-      forgetModel(); S.struct = null; S.open = null; S.opening = null;
+      forgetModel(); S.struct = null; S.open = null; S.opening = null; tnModel();
       if (!NO_MODEL_VIEWS.has(S.view)) $('#main').innerHTML = '';
       renderSidebar(); renderInspector();
     }
-    // The Workshop works without a model: don't cover it with the picker unless the person opened the picker.
-    if (!(S.view === 'workshop' && !$('#overlay .picker'))) renderPicker();
+    // Some screens work without a model: don't cover them with the picker unless the person opened the picker.
+    if (!(NO_MODEL_VIEWS.has(S.view) && !$('#overlay .picker'))) renderPicker();
   }
-  renderStatus();
+  renderStatus(); if (S.view === 'get' || S.view === 'tune') VIEWS_IMPL[S.view].redraw();
   clearTimeout(S._poll); S._poll = setTimeout(pollStatus, st === 'loading' ? 700 : 3000);
 }
 const pollSoon = () => { clearTimeout(S._poll); S._poll = setTimeout(pollStatus, 50); };   // after "Open": show at once that it is opening
@@ -206,14 +235,14 @@ async function renderPicker() {
   // A model that runs piece by piece from its files: what it takes on the drive, and the engine's sentence on how it will run here.
   const size = (m) => { const all = m.size_bytes_total || m.size; return !all ? '' : m.big || m.split ? `${gb(all)} on disk${m.split ? ` in ${nm(m.split)}` : ''}` : gb(all) + ' file'; };
   const missing = (m) => { const x = m.missing_parts || []; return x.length ? `<span class="why miss"><b>${x.length === 1 ? 'One of its files is' : `${x.length} of its files are`} missing</b> (${x.slice(0, 3).map((n) => `<span class="mono">${esc(tail(n))}</span>`).join(', ')}${x.length > 3 ? ` and ${x.length - 3} more` : ''}). Download ${x.length === 1 ? 'it' : 'them'} from the same place into the same folder, then open the model.</span>` : ''; };
-  const row = (m) => `<div class="mrow ${m.supported ? '' : 'off'}"><div><b>${esc(m.name)}</b>${twin(m) ? ` <span class="twin">in ${esc(twin(m))}</span>` : ''}${m.family ? ` <span class="fam fam-${m.family.kind}">${esc(m.family.name)} · ${m.family.kind === 'moe' ? 'mixture of experts' : m.family.kind}</span>` : ''}${m.supported && runsHow(m) ? ((h) => ` <span class="fam how ${h.slow ? 'slow' : h.fits ? 'fits' : 'reads'}" title="${esc(h.tip)}">${esc(h.text)}</span>`)(runsHow(m)) : ''}
+  const row = (m) => `<div class="mrow ${m.supported || m.needs === 'convert' ? '' : 'off'}"><div><b>${esc(m.name)}</b>${twin(m) ? ` <span class="twin">in ${esc(twin(m))}</span>` : ''}${m.family ? ` <span class="fam fam-${m.family.kind}">${esc(m.family.name)} · ${m.family.kind === 'moe' ? 'mixture of experts' : m.family.kind}</span>` : ''}${m.supported && runsHow(m) ? ((h) => ` <span class="fam how ${h.slow ? 'slow' : h.fits ? 'fits' : 'reads'}" title="${esc(h.tip)}">${esc(h.text)}</span>`)(runsHow(m)) : ''}
       <span>${[m.parameter_size, m.layers ? `${m.layers} layer${m.layers === 1 ? '' : 's'}` : '', m.experts ? `${fmt(m.experts)} experts per layer` : '', m.quantization, m.format === 'safetensors' ? 'safetensors' : '', size(m)].filter(Boolean).map(esc).join(' · ')}</span>
       ${m.family && m.supported ? `<span class="fam-plain">${esc(m.family.plain)}</span>` : ''}
       ${m.supported && m.plan_text ? `<span class="runs"><b>How it runs here:</b> ${esc(m.plan_text)}</span>` : ''}
       ${missing(m) || (m.why ? `<span class="why">${esc(m.why)}</span>` : '')}
       ${m.source === 'disk' ? '<span class="dim">Found in Ollama’s model folder (Ollama isn’t listing it right now). You can still open it; saving edited copies back into Ollama needs Ollama to see it.</span>' : ''}
       ${m.source === 'file' ? `<span class="dim mono path" title="${esc(m.path)}">${esc(tail(m.path))}${native ? ` · <a href="#" data-reveal="${esc(m.path)}">show in folder</a>` : ''}</span>` : ''}</div>
-      <button class="btn ${m.supported ? 'primary' : ''}" data-load="${esc(m.name)}" ${m.source === 'file' ? `data-path="${esc(m.path)}"` : ''} ${m.supported && !busy ? '' : 'disabled style="opacity:.4"'}>${m.loaded ? 'Loaded' : 'Open'}</button></div>`;
+      ${m.needs === 'convert' ? `<button class="btn primary" data-conv="${esc(m.path)}">Make it ready…</button></div>` : `<button class="btn ${m.supported ? 'primary' : ''}" data-load="${esc(m.name)}" ${m.source === 'file' ? `data-path="${esc(m.path)}"` : ''} ${m.supported && !busy ? '' : 'disabled style="opacity:.4"'}>${m.loaded ? 'Loaded' : 'Open'}</button></div>`}`;
   const GROUP_NOTE = {
     Ollama: 'Models you pulled with <code>ollama pull</code>.',
     'Hugging Face': 'GGUF files in your Hugging Face download cache.',
@@ -226,7 +255,9 @@ async function renderPicker() {
   const now = busy && (ms.find((m) => S.opening && (S.opening.path ? m.path === S.opening.path : m.name === S.opening.name)) || null);
   const nowPlan = busy ? (st.plan && st.plan.text) || st.plan_text || (now && now.plan_text) : null;
   const html = `<div class="overlay"><div class="picker">
-    <h1>Open a model</h1><p class="muted">Pick a model you’ve downloaded with Ollama, Hugging Face, Atomic Chat, LM Studio or Jan, or open any <b>.gguf</b> file on your computer: every text model llama.cpp can open works. Periscope reads its weights from disk and runs it itself, with a window into every layer. A model doesn’t have to fit in memory: what doesn’t fit is read from the drive as it runs, which is slower, and the list says how each one will run here. Nothing is uploaded anywhere.</p>
+    <h1>Open a model</h1>
+    <form class="pk-get" id="pkGet"><div class="grow"><b>${ms.length ? 'Get a new one' : 'You have no models yet. Get one first'}</b><span>Search, or paste a link. Periscope says which size fits this computer, and downloads it.</span></div><div class="pk-row"><input class="inp" id="pkQ" type="search" placeholder="qwen4, gemma, a huggingface.co link…" spellcheck="false" autocomplete="off" aria-label="Search for a model to download"><button class="btn primary">Search</button><button class="btn" type="button" id="pkGood">Show me good ones</button></div></form>
+    <p class="muted">Or pick a model you’ve downloaded with Ollama, Hugging Face, Atomic Chat, LM Studio or Jan, or open any <b>.gguf</b> file on your computer: every text model llama.cpp can open works. Periscope reads its weights from disk and runs it itself, with a window into every layer. A model doesn’t have to fit in memory: what doesn’t fit is read from the drive as it runs, which is slower, and the list says how each one will run here. Nothing is uploaded anywhere.</p>
     <div class="ws-door"><div class="grow"><b>Want your own version of a model?</b> The Workshop builds one from a model file and the knowledge you choose (the Godot docs, books you own, answers you liked). You don’t need to open a model first.</div><button class="btn" id="goWorkshop">Open the Workshop →</button></div>
     <div class="ptools">${native
       ? '<button class="btn primary" id="pickFile">Open a model file…</button><button class="btn" id="pickFolder">Add a folder of models…</button>'
@@ -237,21 +268,18 @@ async function renderPicker() {
     ${ms.length ? '' : `<div class="banner">No models found yet. Either open a .gguf file you downloaded (for example from Hugging Face), or install Ollama from ollama.com and download a small model in a terminal, for example <code>ollama pull gemma3:1b</code> (0.8 GB), <code>ollama pull granite3.1-moe:1b</code> (1.4 GB, mixture of experts) or <code>ollama pull qwen3.5:4b</code> (3.4 GB). Any other text model works the same way.</div>`}
     <div class="pfoot">
       <div><b>Where Periscope looks:</b> Ollama’s model folder${known.map((k) => `, <span title="${esc(k.path)}">${esc(k.label)}</span>`).join('')}${custom.map((c) => `, <span class="mono" title="${esc(c)}">${esc(tail(c))}</span> <a href="#" data-unfolder="${esc(c)}" title="Stop looking in this folder">✕</a>`).join('')}.</div>
-      <div><b>Downloading from Hugging Face?</b> Periscope opens <b>GGUF</b> files. Many models are also published as GGUF (by ggml-org, bartowski or unsloth): download a <code>.gguf</code> file, such as a Q4_K_M or Q8_0 one, then open it here. Big models often come in several files (<code>…-00001-of-00004.gguf</code>): download all of them into one folder and open the first. Models that only come as <code>.safetensors</code> need converting first.</div>
+      <div><b>Downloading by hand?</b> Periscope opens <b>GGUF</b> files (<code>.gguf</code>). Big models often come in several (<code>…-00001-of-00004.gguf</code>): download all of them into one folder and open the first. A model that comes as <code>.safetensors</code> has to be made ready first: Periscope does that too, from its folder. You can also drop a file on this window.</div>
     </div>
   </div></div>`;
-  if (S._pickerHtml !== html || !$('#overlay .picker')) { $('#overlay').innerHTML = html; S._pickerHtml = html; }
-  const openPath = async (path) => {
-    if (!path) return;
-    try { await api('/load', { name: '', path }); forgetModel(); S.struct = null; S.models = null; S.opening = { path }; pollSoon(); } catch (er) { toast(er.message, true); }
-  };
+  if (S._pickerHtml !== html || !$('#overlay .picker')) { const t = document.createElement('template'); t.innerHTML = html; morph($('#overlay'), t.content); S._pickerHtml = html; }   // (what you are typing stays)
+  const openPath = (path) => openFile(path);
   const addFolder = async (path) => {
     if (!path) return;
     try { S.folders = await api('/models/folders', { add: path }); S.models = null; renderPicker(); toast('Added. Models in that folder are listed under “Your folder”.'); } catch (er) { toast(er.message, true); }
   };
   $('#overlay').onclick = async (e) => {
     if (e.target.closest('a[href="#"]')) e.preventDefault();
-    if (e.target.id === 'goWorkshop' || (e.target.classList.contains('overlay') && (S.struct || S.view === 'workshop'))) {
+    if (e.target.id === 'goWorkshop' || (e.target.classList.contains('overlay') && (S.struct || NO_MODEL_VIEWS.has(S.view)))) {
       $('#overlay').innerHTML = ''; S._pickerHtml = null;
       if (e.target.id === 'goWorkshop') { go('workshop'); renderSidebar(); }
       return;
@@ -260,11 +288,14 @@ async function renderPicker() {
     if (e.target.id === 'pickFolder') return addFolder(await window.periscope.pickModelFolder());
     if (e.target.id === 'openPath') return openPath($('#pathIn').value.trim());
     if (e.target.id === 'addPath') return addFolder($('#pathIn').value.trim());
+    if (e.target.id === 'pkGood') return getGo({ q: '' });
+    const cv = e.target.closest('[data-conv]'); if (cv) return getGo({ convert: cv.dataset.conv });
     const rv = e.target.closest('[data-reveal]'); if (rv) return window.periscope.revealPath(rv.dataset.reveal);
     const uf = e.target.closest('[data-unfolder]'); if (uf) { S.folders = await api('/models/folders', { remove: uf.dataset.unfolder }); S.models = null; return renderPicker(); }
     const b = e.target.closest('[data-load]'); if (!b) return;
-    try { await api('/load', b.dataset.path ? { name: b.dataset.load, path: b.dataset.path } : { name: b.dataset.load }); forgetModel(); S.struct = null; S.opening = { name: b.dataset.load, path: b.dataset.path }; pollSoon(); } catch (er) { toast(er.message, true); }
+    openFile(b.dataset.path, b.dataset.load);
   };
+  $('#pkGet').onsubmit = (e) => { e.preventDefault(); getGo({ q: $('#pkQ').value }); };
   const pi = $('#pathIn'); if (pi) pi.onkeydown = (e) => { if (e.key === 'Enter') openPath(pi.value.trim()); };
 }
 
@@ -328,7 +359,7 @@ async function runJob(startPromise, label, onDone, onFail, opt = {}) {
     const asked = S.stopping.delete(j.id);
     delete S.jobs[j.id];
     renderStatus(); paintJobs();
-    if (/^variant-/.test(j.kind)) strandsChanged();
+    if (/^variant-/.test(j.kind)) strandsChanged(); else if (/^strand/.test(j.kind) && S.view !== 'strands') S.strands = null;
     if (j.stopped || (asked && (j.error || j.result == null))) {
       if (opt.quiet && j.result != null) { onDone && await onDone(j); return; }
       toast(`${label}: stopped`); onFail && onFail(told(new Error('stopped'), { stopped: true })); return;
@@ -497,20 +528,32 @@ const IC = {
   transplant: '<path d="M4 8h12l-3-3M20 16H8l3 3"/>',
   weights: '<path d="M5 4v16M12 4v16M19 4v16"/><circle cx="5" cy="9" r="2"/><circle cx="12" cy="15" r="2"/><circle cx="19" cy="7" r="2"/>',
   strands: '<path d="M7 3c0 6 10 6 10 12s-10 6-10 6M17 3c0 6-10 6-10 12"/><path d="M8.5 7h7M8.5 17h7"/>',
+  get: '<path d="M12 3v11M7.5 10l4.5 4.5L16.500 10M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',
+  tune: '<path d="M3 9l9-4.500L21 9l-9 4.500zM7 11.500v4.500c0 1.500 2.500 2.500 5 2.500s5-1 5-2.500v-4.500M21 9v5.500"/>',
   workshop: '<path d="M14.7 6.3a4 4 0 0 0-5.2 5.2L3.6 17.4a1.4 1.4 0 0 0 0 2l1 1a1.4 1.4 0 0 0 2 0l5.9-5.9a4 4 0 0 0 5.2-5.2l-2.6 2.6-2.3-.5-.5-2.3z"/>',
 };
-const VIEWS = [['start', 'Start'], ['atlas', 'Atlas'], ['trace', 'Trace'], ['debug', 'Debug'], ['skills', 'Skills'], ['transplant', 'Transplant'], ['weights', 'Weights'], ['strands', 'Strands'], ['workshop', 'Workshop']];
+const VIEWS = [['start', 'Start'], ['get', 'Get'], ['tune', 'Fine-tune'], ['atlas', 'Atlas'], ['trace', 'Trace'], ['debug', 'Debug'], ['skills', 'Skills'], ['transplant', 'Transplant'], ['weights', 'Weights'], ['strands', 'Strands'], ['workshop', 'Workshop']];
 // Screens that work with no model open (everything else looks inside the loaded model).
-const NO_MODEL_VIEWS = new Set(['workshop']);
-function renderRail() { $('#rail').innerHTML = VIEWS.map(([k, n], i) => `<button data-v="${k}" class="${S.view === k ? 'on' : ''}"><span class="k">${i + 1}</span><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${IC[k]}</svg>${n}</button>`).join(''); }
+const NO_MODEL_VIEWS = new Set(['get', 'tune', 'workshop']);
+// The key that opens a screen: a number, as ever, and a letter for the two that came later.
+const VIEW_KEYS = { get: 'g', tune: 'f' }, VIEW_NAMES = { get: 'Get a model', tune: 'Fine-tune: teach the model with your own data' };
+VIEWS.filter(([k]) => !VIEW_KEYS[k]).forEach(([k], i) => { VIEW_KEYS[k] = String(i + 1); });
+function renderRail() { $('#rail').innerHTML = VIEWS.map(([k, n]) => `<button data-v="${k}" class="${S.view === k ? 'on' : ''}"${VIEW_NAMES[k] ? ` title="${VIEW_NAMES[k]}"` : ''}><span class="k">${VIEW_KEYS[k].toUpperCase()}</span><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${IC[k]}</svg>${n}</button>`).join(''); }
 $('#rail').onclick = (e) => { const b = e.target.closest('button'); if (b) go(b.dataset.v); };
 document.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'k') { e.preventDefault(); $('#search').focus(); return; }
   if (e.target.isContentEditable || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
   if (document.getElementById('wsModal') || document.getElementById('askTime')) return;   // the credentials dialog is open: keys don't switch screens behind it
-  const i = +e.key; if (i >= 1 && i <= VIEWS.length) go(VIEWS[i - 1][0]);
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const v = VIEWS.find(([k]) => VIEW_KEYS[k] === e.key.toLowerCase()); if (v) { e.preventDefault(); go(v[0]); }      // (or the letter would be typed into the box that screen begins with)
 });
-$('#modelPill').onclick = () => { S.models = null; renderPicker(); $('#overlay').insertAdjacentHTML('beforeend', ''); const o = $('#overlay .overlay'); if (o) o.addEventListener('click', (e) => { if (e.target === o && S.struct) $('#overlay').innerHTML = ''; }); };
+$('#dlChip').onclick = () => { if (S.view !== 'get') getGo(); };
+// The picker: opened from the title bar, also with the keyboard; closed with Escape or a click beside it, once a model is open.
+$('#modelPill').onclick = async () => { S.models = null; await renderPicker(); const q = $('#pkQ'); if (q) q.focus({ preventScroll: true }); };
+$('#modelPill').onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#modelPill').click(); } };
+const pickerClose = () => { if (S.struct) $('#overlay').innerHTML = ''; };
+$('#overlay').addEventListener('click', (e) => { if (e.target.classList.contains('overlay')) pickerClose(); });
+document.addEventListener('keydown', (e) => { if (e.key !== 'Escape' || !S.struct || !$('#overlay .picker') || $('.ws-modal-bg')) return; pickerClose(); $('#modelPill').focus(); });
 $('#search').addEventListener('keydown', (e) => {
   if (e.key !== 'Enter' || !S.struct) return;
   const q = e.target.value.trim().toLowerCase(); if (!q) return;
@@ -524,7 +567,7 @@ $('#search').addEventListener('keydown', (e) => {
 });
 
 function renderSidebar() {
-  if (!S.struct) { $('#sidebar').innerHTML = S.view === 'workshop' ? '<div class="sb-h">Model</div><div class="sb-open" id="openOther">Open a model to look inside it…</div>' : ''; return; }
+  if (!S.struct) { $('#sidebar').innerHTML = NO_MODEL_VIEWS.has(S.view) ? '<div class="sb-h">Model</div><div class="sb-open" id="openOther">Open a model to look inside it…</div>' : ''; return; }
   const p = P();
   const syms = Object.entries(p.symbols).map(([id, name]) => { const lb = labelOf(id); const fz = frozenSpec(id); return `<div class="sb-item ${S.sel && S.sel.id === id ? 'on' : ''}" data-sel="${id}"><span class="sdot" style="background:${lb && lb.cat ? CATC[lb.cat] : '#555'}"></span><div class="t"><b class="sym">${esc(name)}</b><span>${id} · ${esc((lb && lb.label) || PT('no clear specialty', 'unlabeled'))}${fz ? ' · ❄ ' + fz.mode : ''}</span></div></div>`; }).join('') || '<div class="sb-item"><div class="t"><span>Name a component in the inspector to add a symbol.</span></div></div>';
   const mods = Object.entries(p.modules || {}).map(([n, m]) => `<div class="sb-item" data-mod="${esc(n)}"><span class="sdot" style="background:#7bd88f"></span><div class="t"><b class="mono">${esc(n)}</b><span>${m.components.length} components · ${esc(m.source || '')}</span></div></div>`).join('') || '<div class="sb-item"><div class="t"><span>None yet. Create one from Skills.</span></div></div>';
@@ -566,8 +609,8 @@ function renderStatus() {
 
 function go(v) {
   if (!S.struct && !NO_MODEL_VIEWS.has(v)) {
-    // Leaving the Workshop with no model open: show the picker; the screen asked for opens once a model is loaded.
-    if (S.view === 'workshop' && S.status && S.status.state !== 'ready') { S.view = v; renderRail(); renderSidebar(); renderPicker(); }
+    // Leaving such a screen with no model open: show the picker; the screen asked for opens once a model is loaded.
+    if (NO_MODEL_VIEWS.has(S.view) && S.status && S.status.state !== 'ready') { S.view = v; renderRail(); renderSidebar(); renderPicker(); }
     return;
   }
   // Coming to a no-model screen from elsewhere with no model open: the picker that screen left up goes away.
@@ -590,7 +633,7 @@ function go(v) {
   if (BIG()) paintJobs();
   renderInspector();
 }
-function renderAll() { renderSidebar(); renderStatus(); go(S.view); }
+function renderAll() { renderSidebar(); renderStatus(); const v = VIEWS_IMPL[S.view]; if (v.redraw && $('#main').firstChild) { v.redraw(); renderInspector(); } else go(S.view); }
 function select(sel) {
   S.sel = sel;
   if (sel.type === 'cell') S.layer = parseComp(sel.id).l;
@@ -621,7 +664,7 @@ document.addEventListener('click', (e) => {
   if (sh) { localStorage.removeItem('periscope.guide.' + sh.dataset.guideShow); go(S.view); }
 }, true);
 function renderPlainToggle() { $('#plainToggle').querySelectorAll('button').forEach((b) => b.classList.toggle('on', (b.dataset.p === '1') === S.plain)); }
-$('#plainToggle').onclick = (e) => { const b = e.target.closest('button'); if (!b) return; S.plain = b.dataset.p === '1'; localStorage.setItem('periscope.plain', S.plain ? '1' : '0'); renderPlainToggle(); hideTip(); if (S.struct) renderAll(); else if (S.view === 'workshop') go('workshop'); };
+$('#plainToggle').onclick = (e) => { const b = e.target.closest('button'); if (!b) return; S.plain = b.dataset.p === '1'; localStorage.setItem('periscope.plain', S.plain ? '1' : '0'); renderPlainToggle(); hideTip(); if (S.struct) renderAll(); else if (NO_MODEL_VIEWS.has(S.view)) go(S.view); };
 renderPlainToggle();
 
 /* ------------------------------------------------------------------ trace helpers */
@@ -769,6 +812,7 @@ const start = {
     <div class="vhead"><div><h1>Look inside ${esc(st.name)}</h1><p>${esc(fam.plain || '')}</p></div>
       <div class="tools"><button class="btn sm" id="togglePrimer">${open ? 'Hide' : 'Show'} the 60-second explainer</button></div></div>
     <div id="jobBanner" class="jobline">${jobHtml()}</div>
+    <div class="doors"><button class="door" data-go="tune"><b>Teach it something →</b><span>Fine-tune it with your own questions and answers, documents or chats.</span></button><button class="door" data-go="get"><b>Get another model →</b><span>Search, pick a size that fits this computer, download it.</span></button></div>
     ${planHtml()}
     <div class="hsteps">${[['Ask it something', 1], ['See how it picked a word', 2], ['Change one part and see what happens', 3]].map(([t, n]) => `<div class="hstep ${step > n ? 'done' : step === n ? 'cur' : ''}"><b>${step > n ? '✓' : n}</b>${t}</div>`).join('<span class="step-ar">→</span>')}</div>
     ${open ? `<div class="panel primer"><div class="panel-h"><span>How a language model works, in 60 seconds</span><span class="r">using ${esc(st.name)}'s real numbers · hover underlined words for more</span></div>
@@ -4773,6 +4817,7 @@ function layerFacts(l) {
 function renderInspector() {
   const el = $('#inspector');
   if (S.view === 'workshop') { el.onclick = null; el.innerHTML = wsAsideHtml(); return; }
+  if (S.view === 'get' || S.view === 'tune') { VIEWS_IMPL[S.view].aside(el); return; }
   if (!S.struct) { el.innerHTML = ''; return; }
   if (S.view === 'weights' && S.tview) {
     const v = S.tview, m = /^blk\.(\d+)\.(?:ffn_|channel_mix_)/.exec(S.tensor), L = LAB(), says = /^blk\./.test(S.tensor) ? LY.place(LY.stem(S.tensor))[3] : '';
@@ -4844,6 +4889,6 @@ function renderInspector() {
   const nlb = $('#nameLLM'); if (nlb) nlb.onclick = async () => { if (!await askTime('Name it with the model', 'The model reads the examples above and answers with a short name.', [['trace', { tokens: 16 }]], {}, 'Ask it')) return; nlb.disabled = true; nlb.innerHTML = '<span class="spin"></span> Asking the model…'; try { const r = await follow(await api('/labels/name', { id, ...(BIG() ? { stream: true } : {}) }), 'Naming'); S.struct.labels.components[id] = r; renderInspector(); const vi = VIEWS_IMPL[S.view]; vi.onSelect && vi.onSelect(); } catch (e) { if (!e.told) toast(e.message, true); renderInspector(); } };
 }
 
-const VIEWS_IMPL = { start, atlas, trace, debug, skills, transplant, weights, strands, workshop };
-window.addEventListener('resize', () => { clearTimeout(window._rz); window._rz = setTimeout(() => S.struct && go(S.view), 150); });
+const VIEWS_IMPL = { start, get: getModel, tune: fineTune, atlas, trace, debug, skills, transplant, weights, strands, workshop };
+window.addEventListener('resize', () => { clearTimeout(window._rz); window._rz = setTimeout(() => { if (VIEWS_IMPL[S.view].redraw) VIEWS_IMPL[S.view].redraw(); else if (S.struct) go(S.view); }, 150); });
 boot();

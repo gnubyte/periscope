@@ -610,7 +610,7 @@ filename-safe (`qwen3.5-godot` → `qwen3-5-godot`; a name that would lose lette
   - `local-lora`, the default for every other model Periscope opens, in one file or split, whatever this computer's
     memory: trained here in the same way, tested on at most `judge.questions` held-out questions and
     `judge.godot_tasks` Godot tasks, and kept as a llama.cpp LoRA adapter next to the untouched model file.
-  - `retrieval` for what Periscope can't open (safetensors-only downloads, for example), for a model whose training here
+  - `retrieval` for what Periscope can't open (embedding or speech models, for example), for a model whose training here
     would take more than a day, or for any model when you ask for it. Nothing is trained; Vision serves the packs' facts in every chat.
   - `external-lora`, for Qwen4 and GLM-5.3-Flash when you ask for it (`python -m periscope.packs.variant plan
     … --method external-lora`, or `"method": "external-lora"` in `POST /variants/plan` and `/variants/build`):

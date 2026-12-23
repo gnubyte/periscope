@@ -121,37 +121,26 @@ def _job_like(job):
     return job if job is not None else SimpleNamespace(msg="", progress=0.0)
 
 
-def _settings(E, cfg: dict | None, examples: list[dict]) -> dict:
-    """What a pack asks for beyond strands.defaults. The steps of a model read from its file follow from the examples, the batch and
-    the memory there is (strands.settings)."""
-    cfg = dict(cfg or {})
-    if not getattr(E.model, "big", False):
-        cfg.setdefault("steps", max(60, min(600, 2 * len(examples))))
-    return cfg
-
-
 def plan_compile(E, pack: Pack, cfg: dict | None = None) -> dict:
-    """What compiling this pack comes to on the open model before it starts: strand_jobs.plan_training's {"steps",
-    "batch", "examples", "held_out", "seconds": [low, high] (None: minutes), "text", "measured"}."""
+    """What compiling this pack comes to on the open model before it starts: strand_jobs.plan_training's {"steps" (at most),
+    "batch", "examples", "held_out", "seconds": [low, high], "memory", "fits", "text", "warnings", "measured"…}."""
     from ..strand_jobs import plan_training
     E.require()
     examples, _ = examples_from_pack(pack)
     if not examples:
         raise RuntimeError(f"Nothing to compile in “{pack.name}”: confirm some facts or add behaviours first.")
-    return plan_training(E, examples, _settings(E, cfg, examples))
+    return plan_training(E, examples, cfg)
 
 
 def compile_pack(E, pack: Pack, cfg: dict | None = None, job=None, log=None) -> dict:
     """Train the pack into the loaded model as a strand (left live), record it in the pack, and return its config.
 
-    `cfg`: rank (8), alpha (16), steps (2 per example, 60-600), lr (3e-4), beta (0.1, the DPO weight on pairs),
-    layers ("auto": the projections the gradient probe ranks highest), max_len (384), probe (6), targets ("output"; or
-    "mixer", more matrices of each layer). Models read from their file have defaults of their own (strands.defaults), and "fresh":
-    true to start over where an interrupted compile would go on.
+    `cfg`: any of strand_jobs.OPTIONS; what isn't asked for is worked out from the examples and the model (strands.defaults: it
+    goes on until it has learned). "fresh": true to start over where an interrupted compile would go on.
 
-    "training" in the result says what came of it: loss before and after, on held-out examples too, whether it
-    "learned" anything, and "text". If the job was stopped, what was learned so far is kept as the strand (live), and
-    the stop is passed on to the caller."""
+    "training" in the result says what came of it: loss before and after, on held-out examples too, what it "remembers" when
+    asked, whether it "learned", and "text". If the job was stopped, what was learned so far is kept as the strand (live),
+    and the stop is passed on to the caller."""
     from .. import strands as st
     from ..strand_jobs import _finished, _fit, _new_fit
     log = log or (lambda s: None)
@@ -159,13 +148,12 @@ def compile_pack(E, pack: Pack, cfg: dict | None = None, job=None, log=None) -> 
     examples, counts = examples_from_pack(pack)
     if not examples:
         raise RuntimeError(f"Nothing to compile in “{pack.name}”: confirm some facts or add behaviours first.")
-    cfg = _settings(E, cfg, examples)
+    cfg = dict(cfg or {})
     job = _job_like(job)
     store = _strands(E)
     sig = st.model_signature(E.model, E.gf, E.model_name, edits=(E.project or {}).get("edits"))
     log(f"compiling {pack.name} v{pack.version} ({len(examples)} examples) into {E.model_name}")
-    if getattr(E.model, "big", False):
-        log(plan_compile(E, pack, cfg)["text"])
+    log(plan_compile(E, pack, cfg)["text"])
     fit = _fit(E, job, examples, cfg, {"kind": "pack", "name": pack.name, "pack": str(pack.path)})
     cfg.pop("fresh", None)
     lws, curve, analysis, steer, trained = (fit[k] for k in ("lws", "curve", "analysis", "steer", "report"))

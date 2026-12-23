@@ -9,7 +9,7 @@ function look({ skip = [] } = {}) {
   const out = [], bad = /\bundefined\b|\bNaN\b|\bnull\b|\bInfinity\b|\[object |\{[A-Z_]{2,}\}/;
   const say = (s) => { if (out.length < 40 && !out.includes(s)) out.push(s); };
   const cut = (s) => s.replace(/\s+/g, ' ').trim().slice(0, 70);
-  const vis = (e) => { const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && +s.opacity > 0.05; };
+  const vis = (e) => { const s = getComputedStyle(e); return (!e.checkVisibility || e.checkVisibility()) && s.visibility !== 'hidden' && s.display !== 'none' && +s.opacity > 0.05; };
   const main = document.querySelector('#main');
   if (main && main.scrollWidth > main.clientWidth + 1) say(`the screen is ${main.scrollWidth - main.clientWidth} px wider than the window`);
   for (const e of document.querySelectorAll('[title],[placeholder],[aria-label],[data-tip]')) for (const a of ['title', 'placeholder', 'aria-label', 'data-tip']) { const v = e.getAttribute(a); if (v && bad.test(v)) say(`${a}: “${cut(v)}”`); }

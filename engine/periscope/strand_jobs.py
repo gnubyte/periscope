@@ -1,6 +1,6 @@
 """What the engine does with strands: build, apply (live or merged into the weights), re-fit, try, read PDFs.
 
-Training a big model takes hours, so there it is announced (`plan_training`), stopped without losing what was learned, and
+Training can take hours, so it is announced (`plan_training`), stopped without losing what was learned, and
 picked up again after a crash (`unfinished`, `resume`; the runs are kept under `<data>/training`)."""
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ import uuid
 import numpy as np
 
 from . import strands as st
+from .big import memory
+from .gguf_io import total_memory
 
 
 def _stores(E):
@@ -119,7 +121,7 @@ def gather(E, capture_paths: list[str], source_ids: list[str], include_unrated: 
 
 
 OPTIONS = ("rank", "alpha", "steps", "lr", "beta", "layers", "max_len", "probe", "targets", "batch", "rounds", "warmup",
-           "final_lr", "hold_out", "eval_every", "patience", "fresh")
+           "final_lr", "hold_out", "eval_every", "patience", "fresh", "preset", "until", "enough", "own", "check")
 
 
 def _runs(E) -> st.Runs:
@@ -131,37 +133,113 @@ def _split(E, examples: list[dict], cfg: dict) -> tuple[list[dict], list[dict], 
     m, tok, arch = E.require(), E.tok, E.gf.arch()
     big, max_len = getattr(m, "big", False), st.fitting(m, cfg.get("max_len") or 384)
     share = cfg.get("hold_out")
-    train, held = st.hold_out(examples, float(st.defaults(m, 1)["hold_out"] if share is None else share))
-    items = st.encode_all(tok, arch, train, max_len) if big else [None] * len(train)
-    full = st.settings(m, [st.example_size(it) for it in items] if big else [0] * len(items), cfg, st.longest(items) if big else 1)
-    full.update(max_len=max_len, probe=int(cfg.get("probe") or 6))
-    if big and items:
-        full["tokens_per_step"] = round(sum(map(st.example_size, items)) / len(items) * full["batch"])
-        full["at_once"] = st.tokens_at_once(m, longest=st.longest(items))
+    train, held = st.hold_out(examples, float(st.defaults(m, 1)["hold_out"] if share is None else share), asked=share is not None)
+    items = st.encode_all(tok, arch, train, max_len)
+    sizes = [st.example_size(it) for it in items]
+    full = st.settings(m, sizes, cfg, st.longest(items), train)
+    full.update(max_len=max_len, probe=int(cfg.get("probe") or 6), check=int(8 if cfg.get("check") is None else cfg["check"]))
+    full["eval_every"] = full["eval_every"] if held else 0          # (the loss of the steps tells the rest)
+    full["tokens_per_step"] = round(sum(sizes) / max(1, len(sizes)) * full["batch"]) + full["own"] * OWN_TOKENS
+    full["longest"] = st.longest(items)
+    full["at_once"] = st.tokens_at_once(m, longest=full["longest"]) if big else full["longest"]
+    full["answer"] = min(st.SAID, max((len(it["ids"]) - it["start"] for it, ex in zip(items, train) if ex["kind"] == "chat"), default=0) + 8)
     return train, held, full
 
 
+OWN_TOKENS = 32             # tokens of an everyday question with the beginning of the model's own answer
+
+
+def _parts_of_it(E, c: dict, train: list, held: list) -> dict[str, tuple[float, float]]:
+    """(low, high) seconds for what is done before the training, for the training (all of its steps) and for the check after it."""
+    m, L = E.model, E.model.L
+    each = c["tokens_per_step"] / (c["batch"] + c["own"])                               # tokens of a text
+    passes = max(1, math.ceil(c["tokens_per_step"] / c["at_once"])) if getattr(m, "big", False) else 1
+    add = lambda *xs: tuple(map(sum, zip(*xs)))                                                                     # noqa: E731
+    times = lambda k, x: (k * x[0], k * x[1])                                                                       # noqa: E731
+
+    def ask(n, tokens, words):
+        """n questions of so many tokens read, and so many words of the answers written, side by side."""
+        return add(E._seconds(n * tokens, n), times(words, E._seconds(n, n))) if n and words else (0.0, 0.0)
+    n, asked = min(8, len(train)), min(8, len(train)) + min(8, len(held)) if c["check"] else 0
+    before = add(ask(st.OWN if c["own"] else 0, 25, st.OWN_WORDS), E._seconds(n * each, n, L), E._seconds(n * each, n))
+    looks = 1 + c["steps"] // c["eval_every"] if c["eval_every"] else 0
+    steps = add(times(c["steps"] * passes, E._seconds(c["tokens_per_step"] / passes, (c["batch"] + c["own"]) / passes, L)),
+                times(looks, E._seconds(2 * st.LOOK * each, 2 * st.LOOK)))
+    after = add(E._seconds(asked * each, asked), ask(asked, each / 2, c["answer"])) if asked else (0.0, 0.0)
+    return {"before": before, "training": steps, "after": after}
+
+
 def plan_training(E, examples: list[dict], cfg: dict | None = None) -> dict:
-    """What training on these examples comes to on this computer, before it starts: {"steps", "batch", "examples",
-    "held_out", "tokens_per_step", "seconds": [low, high], "text", "measured"}; `seconds` is None for a model that is held
-    in memory (minutes)."""
+    """What training on these examples comes to on this computer, before it starts: {"examples", "held_out", "tokens" (of all the
+    examples), "steps" (at most, if "until" is "learned"), "batch", "until", "tokens_per_step", "seconds": [low, high], "measured",
+    "memory": {"pass", "model", "adapter", "needs", "has"} in bytes, "fits", "text", "warnings": [sentences], "settings"}.
+
+    The low end of the time is that of a set that is learned soon, the high end that of all the steps there may be."""
     train, held, c = _split(E, examples, cfg or {})
-    out = {"steps": c["steps"], "batch": c["batch"], "examples": len(train), "held_out": len(held),
-           "tokens_per_step": c.get("tokens_per_step"), "seconds": None, "measured": False,
-           "text": f"{c['steps']} steps on {len(train)} examples"}
-    if not getattr(E.model, "big", False):
-        return out
-    if not c.get("tokens_per_step"):
-        return out
-    passes = max(1, math.ceil(c["tokens_per_step"] / c["at_once"]))                    # (several if asked for a big batch)
-    est = E.estimate("train", tokens=round(c["tokens_per_step"] / passes), steps=c["steps"] * passes)
-    # The probe, the recorded pass and the looks at the held-out examples, in steps: a look is a third of one.
-    more = (4 + (c["steps"] // c["eval_every"] + 1) * min(1.0, 2 * st.LOOK / c["batch"] / 3)) / c["steps"]
-    sec = [round(x * (1 + more), 1) for x in est["seconds"]]
-    return {**out, "seconds": sec, "measured": est["measured"],
-            "text": f"{c['steps']} steps of {c['batch']} example{'s' if c['batch'] > 1 else ''} ({len(train)} to learn from"
-                    + (f", {len(held)} held out to check on" if held else "") + f"): {_between(*map(_time, sec))}, "
-                    + ("from the speed measured on this computer." if est["measured"] else "an estimate.")}
+    m, big, n, b = E.model, getattr(E.model, "big", False), len(train), c["batch"]
+    parts = _parts_of_it(E, c, train, held)
+    soon = SOON if c["enough"] else 1.0
+    sec = [parts["before"][0] + soon * parts["training"][0] + parts["after"][0], sum(p[1] for p in parts.values())]
+    mem = _memory(E, c)
+    fits = mem["needs"] <= mem["has"]
+    warn = []
+    if n < 8:
+        warn.append(f"With {n} example{'s' if n > 1 else ''} it may only learn the sentences by heart. Ask the same things in other words "
+                    "too: ten or more examples work much better.")
+    if n > c["steps"] * b:
+        warn.append(f"There are more examples than it gets to see: {c['steps']} steps of {b} are {c['steps'] * b:,} of {n:,}. Allow more steps "
+                    "to use them all.")
+    if sec[1] > 8 * 3600:
+        warn.append(f"This can take {_time(sec[1])}. It can be stopped at any time and gone on with later; “quick”, or fewer examples, take less.")
+    cut = sum(1 for ex in train if _too_long(E, ex, c["max_len"])) if n <= 2000 else 0
+    if cut:
+        warn.append(f"{cut} example{'s are' if cut > 1 else ' is'} longer than {c['max_len']} tokens and will be shortened (the setting “max_len”).")
+    if not fits:
+        warn.append(f"This may not fit in this computer's memory: about {_gb(mem['needs'])} are needed and {_gb(mem['has'])} are free for it. "
+                    "It then goes on more slowly, with less at once; shorter examples or a smaller file of the model help.")
+    what = f"{'At most ' if c['enough'] else ''}{c['steps']} steps of {b} example{'s' if b > 1 else ''} ({n} to learn from" \
+           + (f", {len(held)} held out to check on" if held else "") + ")"
+    text = f"{what}: {_between(*map(_time, sec))}, " + ("from the speed measured on this computer." if E.speed else "an estimate.") \
+        + (" It ends by itself when it has learned them." if c["enough"] else "")
+    return {"steps": c["steps"], "batch": b, "until": "learned" if c["enough"] else "steps", "examples": n, "held_out": len(held),
+            "tokens": round((c["tokens_per_step"] - c["own"] * OWN_TOKENS) / b * n), "tokens_per_step": c["tokens_per_step"],
+            "seconds": [round(x, 1) for x in sec], "parts": {k: [round(x, 1) for x in v] for k, v in parts.items()},
+            "measured": bool(E.speed), "memory": mem, "fits": fits, "text": text, "warnings": warn,
+            "settings": {k: c[k] for k in OPTIONS if k in c}}
+
+
+SOON = 0.3                  # of the steps there may be, a small set of facts takes this part
+
+
+def _too_long(E, ex: dict, max_len: int) -> bool:
+    enc = st.encode_example(E.tok, E.gf.arch(), ex, 1 << 20)
+    return bool(enc) and len(enc[0]) > max_len
+
+
+def _memory(E, c: dict) -> dict:
+    """Bytes a step takes: {"pass": what is kept of its texts on the way back, "model": the weights in memory meanwhile, "adapter":
+    what is learned, with what the optimizer keeps of it, "needs": all of it, "has": what there is for it}."""
+    m, big = E.model, getattr(E.model, "big", False)
+    names = st.candidate_targets(m, c["targets"])
+    shapes = [m.W[n].shape for n in names]
+    part = 1.0 if c["layers"] == "all" else 2 / 3
+    adapter = 4.0 * 4 * part * int(c["rank"]) * sum(a + b for a, b in shapes)
+    once = min(c["tokens_per_step"], max(c["at_once"], c["longest"]))
+    if big:
+        used = m.pass_bytes(round(once), m.L)
+        # The weights give way to the pass: all but a quarter of what may be kept (big/memory.py).
+        model = min(m.store.sizes["streamed"], max(0.25 * m.store.budget, m.store.budget + memory.PASS - used))
+        has = m.store.budget + memory.PASS
+    else:                               # (the examples go one by one; one matrix at a time is expanded: qwen35.py, int8_mm)
+        used = 4.0 * (c["longest"] * (20 * m.D * m.L + 3 * len(E.tok.tokens)) + max(math.prod(m.W[n].shape) for n in names))
+        model = float((E.model_info or {}).get("mem_need") or (E.model_info or {}).get("size") or 0)
+        has = max(memory.usable(total_memory(), m.device), model)
+    needs = used + model + adapter
+    return {k: round(v) for k, v in (("pass", used), ("model", model), ("adapter", adapter), ("needs", needs), ("has", has))}
+
+
+def _gb(n: float) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e8 else f"{n / 1e6:.0f} MB"
 
 
 def _time(s: float) -> str:
@@ -188,54 +266,66 @@ def _awake():
 
 
 def _fit(E, job, examples: list[dict], cfg: dict, about: dict | None = None) -> dict:
-    """Analysis with hooks, then training, on the loaded model: {"lws": the live LoRA weights, "curve", "analysis",
-    "steer", "report" (strands.train's), "settings" (every one, not only those asked for), "run"}. The caller saves the
-    strand and then calls `_finished`. `about`: what `resume` needs to start this again."""
+    """Analysis with hooks, then training, then asking what it was taught, on the loaded model: {"lws": the live LoRA weights,
+    "curve", "analysis", "steer", "report" (strands.train's and .judge's), "settings" (every one, not only those asked for),
+    "run"}. The caller saves the strand and then calls `_finished`. `about`: what `resume` needs to start this again."""
     m, tok, arch = E.require(), E.tok, E.gf.arch()
-    big = getattr(m, "big", False)
     train, held, c = _split(E, examples, cfg)
-    run, tail, plan = None, 0.0, None
-    if big:
-        sig = st.model_signature(m, E.gf, E.model_name, edits=(E.project or {}).get("edits"))
-        text = hashlib.sha256(json.dumps(examples, sort_keys=True, default=str).encode()).hexdigest()
-        asked = {k: v for k, v in cfg.items() if v is not None and k != "fresh"}
-        run = _runs(E).open({"model": sig.get("fingerprint") or sig, "edits": sig.get("edits_digest"), "examples": text,
-                             "cfg": asked}, {"model": E.model_name, "path": (E.model_info or {}).get("path"),
-                                             "examples": len(examples), **(about or {})}, bool(cfg.get("fresh")))
-        # The settings that were worked out (from the memory free then) stay what they were when a run goes on.
-        c = {**c, **run.once("settings.json", lambda: {k: c[k] for k in ("steps", "batch", "warmup", "eval_every")})}
-        plan = plan_training(E, examples, {**cfg, **{k: c[k] for k in ("steps", "batch", "warmup", "eval_every")}})
-        total = sum(plan["seconds"]) / 2
-        tail = max(0.0, (getattr(job, "expect", None) or 0) - total)       # what the caller does afterwards
+    fixed = ("steps", "batch", "warmup", "eval_every")
+    sig = st.model_signature(m, E.gf, E.model_name, edits=(E.project or {}).get("edits"))
+    text = hashlib.sha256(json.dumps(examples, sort_keys=True, default=str).encode()).hexdigest()
+    asked = {k: v for k, v in cfg.items() if v is not None and k != "fresh"}
+    run = _runs(E).open({"model": sig.get("fingerprint") or sig, "edits": sig.get("edits_digest"), "examples": text, "cfg": asked},
+                        {"model": E.model_name, "path": (E.model_info or {}).get("path"), "examples": len(examples), **(about or {})},
+                        bool(cfg.get("fresh")))
+    # The settings that were worked out (from the memory free then) stay what they were when a run goes on.
+    c = {**c, **run.once("settings.json", lambda: {k: c[k] for k in fixed})}
+    once = run.once
+    parts = _parts_of_it(E, c, train, held)
+    likely = {k: sum(v) / 2 for k, v in parts.items()}
+    if c["enough"]:
+        likely["training"] *= (1 + SOON) / 2
+    tail = max(0.0, (getattr(job, "expect", None) or 0) - sum(likely.values()))        # what the caller does afterwards
+    after = tail + likely["after"]
     chats = [x for x in train if x["kind"] == "chat"] or train
 
-    def say(msg, p, left=None):
-        st._say(job, msg, p, None if plan is None else tail + total * left)
+    def say(msg, p, done=0.0):
+        """`done`: how much of what comes before the training is behind it."""
+        st._say(job, msg, p, (1 - done) * likely["before"] + likely["training"] + after)
+    note = lambda s: setattr(job, "msg", s)                                                                         # noqa: E731
     E.strand_live = None
-    with E.gpu, _awake() if big else contextlib.nullcontext():
+    with E.gpu, _awake(), st.Room(m, note) as room:
         st.detach(m)
         try:
+            def ask():
+                say("asking the model a few everyday questions, so that it keeps its own answers", 0.02)
+                return st.own_answers(m, tok, arch, st.own_questions(train, always=True), st.OWN_WORDS, job, room=room)
+            own = once("own.json", ask) if c["own"] else []
+
             def probe():
                 if c["layers"] == "all":
                     return dict.fromkeys(st.candidate_targets(m, c["targets"]), 1.0)
-                say("analysing where the accepted behaviour lives (gradient probe)", 0.05, 1.0)
+                say("analysing where the accepted behaviour lives (gradient probe)", 0.1, 0.5)
                 return st.saliency(m, tok, arch, chats, max_len=c["max_len"], n=c["probe"], what=c["targets"], job=job,
-                                   log=lambda s: setattr(job, "msg", s))
-            sal = run.once("saliency.json", probe) if run else probe()
+                                   log=note, room=room)
+            sal = once("saliency.json", probe)
             targets = st.pick_targets(sal, m, c["layers"])
 
             def record():
-                say("recording which parts carry the accepted answers", 0.2, 0.96)
-                got = st.contrast(m, tok, arch, chats, max_len=c["max_len"], job=job)
+                say("recording which parts carry the accepted answers", 0.2, 0.9)
+                got = st.contrast(m, tok, arch, chats, max_len=c["max_len"], job=job, room=room)
                 return {**got, "steer": got["steer"].tolist() if got["steer"] is not None else None}
-            con = run.once("contrast.json", record) if run else record()
-            say(f"training on {len(targets)} projections", 0.3, 0.95)
+            con = once("contrast.json", record)
+            say(f"training on {len(targets)} projections", 0.3, 1.0)
             report: dict = {}
             lws, curve = st.train(m, tok, arch, train, targets, r=int(c["rank"]), alpha=float(c["alpha"]),
                                   steps=int(c["steps"]), lr=float(c["lr"]), beta=float(c["beta"]), max_len=c["max_len"],
-                                  job=job, batch=c["batch"], warmup=c["warmup"], final_lr=c["final_lr"], held=held,
-                                  eval_every=c["eval_every"], patience=c["patience"], run=run, report=report, after=tail,
-                                  pace=total * 0.95 / c["steps"] if plan else None)
+                                  job=job, log=note, batch=c["batch"], warmup=c["warmup"], final_lr=c["final_lr"], held=held,
+                                  eval_every=c["eval_every"], patience=c["patience"], enough=c["enough"], own=own, own_batch=c["own"],
+                                  run=run, report=report, after=after, pace=likely["training"] / max(1, c["steps"]), room=room)
+            if c["check"] and not report["stopped"]:
+                st._say(job, "asking it what it was taught", 0.96, after)
+                st.judge(report, st.examine(m, tok, arch, train, held, c["max_len"], c["check"], job, room=room))
         except BaseException:
             st.detach(m)                              # a half-trained delta must not answer the next question
             raise
@@ -252,7 +342,7 @@ def _fit(E, job, examples: list[dict], cfg: dict, about: dict | None = None) -> 
 
 def _finished(fit: dict) -> None:
     """The strand is saved, so its run isn't needed any more; unless it was stopped, and can still go on."""
-    if fit["run"] is not None and not fit["report"]["stopped"]:
+    if not fit["report"]["stopped"]:
         fit["run"].remove()
 
 
@@ -303,13 +393,31 @@ def _new_fit(sig: dict, fit: dict, how: str) -> dict:
             "created": time.time(), "how": how, "settings": fit["settings"], "training": fit["report"]}
 
 
+def plan(E, body: dict) -> dict:
+    """What `build` with the same body would do, without doing it: `plan_training`'s answer."""
+    E.require()
+    examples, ev = gather(E, body.get("captures") or [], body.get("sources") or [], bool(body.get("include_unrated")))
+    if not examples:
+        raise RuntimeError(NOTHING)
+    return {**plan_training(E, examples, {k: body[k] for k in OPTIONS if k in body}), "evidence": ev}
+
+
+NOTHING = "Pick at least one capture with accepted answers, or a document set."
+
+
+def _done(name: str, fit: dict, well: str) -> str:
+    """What a finished job says: `well` if it was asked and knew, else what came out."""
+    r = fit["report"]
+    return f"{well} It remembers {r['remembers']}." if r["learned"] and r["checked"] else f"{name}: {r['text']}"
+
+
 def build(E, body: dict) -> dict:
     E.require()
     strands, _ = _stores(E)
     name = (body.get("name") or "").strip() or f"strand {time.strftime('%Y-%m-%d %H:%M')}"
     examples, ev = gather(E, body.get("captures") or [], body.get("sources") or [], bool(body.get("include_unrated")))
     if not examples:
-        raise RuntimeError("Pick at least one capture with accepted answers, or a document set.")
+        raise RuntimeError(NOTHING)
     cfg = {k: body[k] for k in OPTIONS if k in body}
     fresh = {"fresh": bool(cfg.pop("fresh", False))}
 
@@ -332,9 +440,7 @@ def build(E, body: dict) -> dict:
         strands.save(s)
         _finished(fit)
         E.strand_live = {"id": sid, "key": key, "k": 1.0}
-        job.msg = f"{name}: learned from {ev['examples']} examples, live on {E.model_name}"
-        if fit["report"]["stopped"] or not fit["report"]["learned"]:
-            job.msg = f"{name}: {fit['report']['text']}"
+        job.msg = _done(name, fit, f"{name}: learned from {ev['examples']} examples, live on {E.model_name}.")
         return st.StrandStore.summary(s)
     return _in_turn(E, "strand", work)
 
@@ -379,10 +485,7 @@ def refit(E, sid: str, body: dict) -> dict:
         strands.save(s2)
         _finished(fit)
         E.strand_live = {"id": sid, "key": key, "k": 1.0}
-        job.msg = f"{s2['name']} re-fitted on {E.model_name} and live."
-        if fit["report"]["stopped"] or not fit["report"]["learned"]:
-            job.msg = f"{s2['name']}: {fit['report']['text']}"
-        job.msg += moved
+        job.msg = _done(s2["name"], fit, f"{s2['name']} re-fitted on {E.model_name} and live.") + moved
         return st.StrandStore.summary(s2)
     return _in_turn(E, "strand-refit", work)
 

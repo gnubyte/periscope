@@ -20,8 +20,19 @@ without it stops with an error.
   downloads llama.cpp's source from GitHub.
 - In the Mac app it is `Contents/Resources/engine/periscope-graph`, signed with the rest of the app; in the Windows app
   `resources\engine-src\native\build\periscope-graph.exe`. llama.cpp's licence lies next to it and has to stay there.
-- `python app/scripts/check-engine.py <the .dmg or .zip>` unpacks a finished download into a folder with an odd name and
-  opens a small model with it. The workflow does this for every build.
+- `python app/scripts/check-engine.py <the .dmg or .zip>` unpacks a finished download into a folder with an odd name,
+  opens a small model with it, and converts another one. The workflow does this for every build.
+
+Next to it lies **llama.cpp's converter**, the folder `llama-convert`: the Python program that makes a GGUF of a model that
+comes as `.safetensors`.
+
+- `engine/native/build.py` copies it from the same llama.cpp source as the helper; there is nothing to compile. A build
+  without it, or with one of another version, stops with an error.
+- What it needs of other packages (`transformers`, `sentencepiece`, `protobuf`) is in `engine/requirements.txt`. In the Mac
+  app these are frozen into the engine, without the parts of `transformers` that are the models themselves
+  (`engine/periscope-engine.spec` says which): about 11 MB more in a download of some 290 MB (measured on Linux, December 2026).
+- When you move to another llama.cpp or another `transformers`, let `check-engine.py` run on the result: what the
+  converter imports is read from its source when the engine is frozen, but what `transformers` loads while it runs isn't.
 
 Normally GitHub Actions builds and publishes all of it when you push the tag. If Actions isn't available, you can do
 the same by hand on a Mac (see the end).
@@ -64,10 +75,11 @@ the same by hand on a Mac (see the end).
    - **Mac** (macos-15, Apple Silicon): `npm ci`, then `npm run dist:mac`, which compiles the graph helper, freezes the
      engine with PyInstaller and builds the DMG. It then checks that the app is ad-hoc signed and starts the bundled
      engine once to see it answer; that the helper is an arm64 program for macOS 12 and later that needs only what every
-     Mac has; and that the app copied out of the DMG opens a small model through it.
+     Mac has; and that the app copied out of the DMG opens a small model through it and converts one.
    - **Windows** (windows-latest): the graph helper, the zip, then the installer. If only the installer fails, the
      release still goes out without the installer, and the run shows a warning with the end of the installer's log. It
-     then unpacks the zip, installs what the app installs on first launch, and opens a small model with the zip's engine.
+     then unpacks the zip, installs what the app installs on first launch, and opens and converts a small model with the
+     zip's engine.
    - **Publish:** creates the release for the tag with the notes and attaches the files. A release that already
      exists for the tag is deleted first, so running it again is safe.
 
@@ -164,7 +176,8 @@ Use this if GitHub Actions is down or out of minutes. You need an Apple Silicon 
      git diff --stat v0.1.1 HEAD -- engine/native
      ```
 
-   Then, with the helper in `engine/native/build`:
+   Then, with the helper in `engine/native/build` (and `llama-convert` next to it: `python engine/native/build.py` on any
+   computer makes it):
 
    ```bash
    npm run dist:win:zip

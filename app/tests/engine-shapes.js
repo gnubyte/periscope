@@ -20,10 +20,11 @@ const PAIRS = [['qwen35', 'gemma'], ['llama', 'llama-dense'], ['pair', 'falcon-h
 
 /* ------------------------------------------------------------------ the shape of an answer */
 // objects whose keys are names of things (parts, layers, skills …), not fields
-const NAMES = [/\.components$/, /\.(symbols|frozen|modules|share|z|mix|probes|map|layer_types)$/];
+const NAMES = [/\.components$/, /\.(symbols|frozen|modules|share|z|mix|probes|map|layer_types|saliency|samples|mapping|fits)$/];
 // what differs from one model to the next, and not from one engine to the other
 const SOME_FILES = /^\[\]\.split(\.|$)/;      // /models: only a file in parts says how many
 const MODELS_OWN = /^\.hp(\.|$)/;
+const SIGNATURE = /\.signature\.(?!(name|arch)$)/;      // what a strand's model is known by: nothing a screen shows
 const ty = (x) => (x === null ? 'null' : Array.isArray(x) ? 'list' : typeof x);
 // {path: kinds of value} of everything in `x`; the items of a list share one path, and so do the values of a NAMES object
 function shape(x, at = '', out = new Map()) {
@@ -69,7 +70,13 @@ async function standIn(kind) {
     const tensor = st.layers.flatMap((x) => x.tensors).find((x) => x.shape.length === 2).name; await ask('tensor', 'GET', `/tensor?name=${tensor}&w=8&h=8`);
     await ask('edits', 'POST', '/edits', { tensor, op: 'zero', x0: 0, x1: 1, y0: 0, y1: 1, k: 0, note: 'zero' }); await ask('project', 'POST', '/project', {});
     await ask('build', 'POST', '/transplant/build', { module: 'm', target: st.path, method: 'amplify', k: 1.5, out_name: 'copy' }); await ask('export', 'POST', '/export', { name: 'mine', form: 'full' });
-    await ask('estimate', 'GET', '/estimate?op=trace&tokens=20'); await ask('strands', 'GET', '/strands'); await ask('models', 'GET', '/models');
+    await ask('estimate', 'GET', '/estimate?op=trace&tokens=20');
+    await ask('data, read', 'POST', '/data/read', { text: 'question,answer,id\nWhen do you open?,At 7.,1\nWho runs it?,,2\nWhere are you?,14 Quay Street.,3\n' });
+    const s = await ask('data, saved', 'POST', '/data', { rows: [{ question: 'When do you open?', answer: 'At 7.' }, { question: 'Where are you?', answer: '14 Quay Street.' }], name: 'Set' }); await ask('data', 'GET', '/data'); await ask('data, rows', 'GET', `/data/${s.id}?at=0&n=5`);
+    await ask('data, changed', 'POST', `/data/${s.id}/rows`, { add: [{ question: 'Who runs it?', answer: 'Marta.' }], change: { 0: { question: 'When?', answer: 'At 7.' } }, remove: [1] }); await ask('plan', 'POST', '/strands/plan', { sources: [s.id], preset: 'quick' });
+    const one = await ask('teach', 'POST', '/strands/build', { sources: [s.id], name: 'Taught', steps: 6, rank: 2, batch: 2, hold_out: 0.5 }), at = `/strands/${one.id}`; await ask('taught', 'GET', at); await ask('try', 'POST', `${at}/try`, { prompt: 'When?', k: 1, max_new: 3, stream: true }); await ask('on', 'POST', `${at}/apply`, { mode: 'live', k: 0.5 });
+    await ask('saved, adapter', 'POST', `${at}/adapter`, { form: 'adapter', name: 'a', k: 1 }); await ask('saved, full', 'POST', `${at}/adapter`, { form: 'full', name: 'f', k: 1 }); await ask('sizes', 'GET', '/export/sizes'); await ask('file, looked at', 'GET', `/convert/look?path=${st.path}`);
+    await ask('token', 'GET', '/hub/token'); await ask('folder', 'GET', '/hub/folder'); await ask('downloads', 'GET', '/hub/downloads'); await ask('strands', 'GET', '/strands'); await ask('models', 'GET', '/models');
   } finally { await e.close(); }
   return got;
 }
@@ -97,7 +104,7 @@ describe('The stand-in engine answers in the real one’s shapes', () => {
       for (const [k, [status, body]] of Object.entries(want)) {
         if (got[k][0] !== status) out.push(`${k}: ${status} from the engine, ${got[k][0]} from the stand-in`);
         const own = k.startsWith('structure');
-        out.push(...differ(shape(body), shape(got[k][1])).filter((x) => !(own ? MODELS_OWN : k === 'models' ? SOME_FILES : /^$/).test(x.replace(/^only the \S+ has /, '').split(' ')[0])).map((x) => `${k}: ${x}`));
+        out.push(...differ(shape(body), shape(got[k][1])).filter((x) => !(own ? MODELS_OWN : k === 'models' ? SOME_FILES : SIGNATURE).test(x.replace(/^only the \S+ has /, '').split(' ')[0])).map((x) => `${k}: ${x}`));
       }
       assert.deepEqual(out, []);
     });

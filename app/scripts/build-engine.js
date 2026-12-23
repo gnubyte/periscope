@@ -1,7 +1,8 @@
 // Packages the Python engine into a self-contained folder with PyInstaller:
 //   engine/dist/periscope-engine/periscope-engine(.exe)
 // with the graph helper beside it (periscope-graph, built from llama.cpp by engine/native/build.py), through which the
-// engine opens every model it has no code of its own for. electron-builder then copies that folder into the app's
+// engine opens every model it has no code of its own for, and llama.cpp's converter (llama-convert, Python source), which
+// makes a file it can open of a model that comes as .safetensors. electron-builder then copies that folder into the app's
 // resources/engine.
 // Run on each target OS (PyInstaller does not cross-compile): npm run build:engine
 // Needs git and a C++ compiler for the helper (engine/native/build.py says more), and gets CMake from PyPI if there is none.
@@ -53,8 +54,9 @@ if name:
 `, sanitized], { cwd: engineDir, stdio: 'inherit' });
 
 // engine/periscope-engine.spec carries the sanitized --paths, the collected packages (periscope, uvicorn, gguf,
-// tokenizers, pypdfium2) and the data folders a plain command line leaves out: the Godot task suite, the LoRA
-// recipe templates and the Hugging Face job script. Without them a packaged engine has no Godot tasks.
+// tokenizers, pypdfium2), the data folders a plain command line leaves out (the Godot task suite, the LoRA recipe
+// templates and the Hugging Face job script: without them a packaged engine has no Godot tasks), and what llama.cpp's
+// converter imports, without the parts of transformers it has no use for.
 execFileSync(python, [
   '-m', 'PyInstaller', 'periscope-engine.spec', '--noconfirm', '--clean',
   '--distpath', 'dist', '--workpath', path.join('build', 'pyinstaller'),
@@ -63,8 +65,10 @@ execFileSync(python, [
 const out = path.join(engineDir, 'dist', 'periscope-engine', win ? 'periscope-engine.exe' : 'periscope-engine');
 if (!fs.existsSync(out)) { console.error('Build failed: ' + out + ' not found'); process.exit(1); }
 
-// The engine looks for the helper next to its own program (periscope/graph/llama.py). Not through the .spec: PyInstaller
-// would put it in _internal, and it needs nothing from there. The licence is llama.cpp's.
-for (const f of [helper, 'LICENSE-llama.cpp.txt']) fs.copyFileSync(path.join(helperDir, f), path.join(path.dirname(out), f));
+// The engine looks for the helper and the converter next to its own program (periscope/graph/llama.py, periscope/convert.py).
+// Not through the .spec: PyInstaller would put them in _internal, and they need nothing from there. The licence is llama.cpp's.
+for (const f of [helper, 'LICENSE-llama.cpp.txt', 'llama-convert']) {
+  fs.cpSync(path.join(helperDir, f), path.join(path.dirname(out), f), { recursive: true, filter: (p) => !p.includes('__pycache__') });
+}
 execFileSync(path.join(path.dirname(out), helper), { stdio: ['ignore', 'inherit', 'inherit'], timeout: 60000 });   // it starts, and ends when nobody asks anything
 console.log('\nEngine built: ' + out);

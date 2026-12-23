@@ -26,7 +26,7 @@ from .big.common import DENSE_GROUPS
 from .big.glm5next import Glm5Next
 from .big.qwen4exp import Qwen4Exp
 from .big.store import Experts, Matrix
-from . import projects
+from . import convert, projects
 from .data import CATEGORIES, CORPUS, PROBES, NEUTRAL
 from .gguf_io import (GGUFFile, GGUFSet, HeaderOnly, _open_reader, list_ollama_models, write_edited_gguf, edited_gguf_size, room_for,
                       ollama_create, ollama_program, NO_OLLAMA, local_models, describe_file, known_model_folders, total_memory, _params_from_label)
@@ -43,6 +43,13 @@ from .tokenizer import make_tokenizer
 # file (periscope/big), so a model larger than this computer's memory opens too. Every other model runs on the general
 # engine (periscope/graph), also piece by piece: llama.cpp says what is to be computed. So do these five where the code
 # written for them can't take a file. PERISCOPE_ENGINE=graph: everything runs there.
+#
+# The three stay with their own code, for teaching too. What one learns there works in llama.cpp just as well, and Apple's GPU has a
+# kernel for their int8 weights; but on a processor alone the general engine is two to three times as fast (one core, own code / general):
+#                      words written a second   400 words read    a step of 8 examples   opening
+#   Gemma 3 270M         1.8 / 6.0               1.6 / 1.4 s         13 / 5 s            5.7 / 2.2 s
+#   Qwen 3.5 0.8B        0.8 / 2.2               12 / 6.1 s          43 / 18 s           18 / 2.4 s
+# and closer to llama.cpp (KL 0.005 to 0.01 instead of 0.021). Not measured on a GPU yet; to change it: `runs_on`.
 IN_MEMORY = {"qwen35": Qwen35, "gemma3": Transformer, "granitemoe": Transformer}
 BIG = {"qwen4exp": Qwen4Exp, "glm5-next": Glm5Next}
 SUPPORTED_ARCHS = {*IN_MEMORY, *BIG}
@@ -119,6 +126,8 @@ def runs_on(arch: str | None, need: float = 0, mem: float = 0) -> str:
 
 
 # GGUF files (their "general.type") that go with a model and aren't one.
+SAFETENSORS = ("This model comes as .safetensors files, the format it was made in. Periscope has to make a file of its own (.gguf) from it "
+               "first: choose “Make it ready” beside it in the list of models.")
 NO_MODEL = {"mmproj": "This is the part of a model that sees pictures (an “mmproj” file), not the language model itself. Open the other file.",
             "adapter": "This is an adapter (a LoRA): a set of changes to a model, not a model itself. Open the model it was made for.",
             "imatrix": "This file says which weights of a model matter most (an “imatrix”, used to make smaller copies). It isn’t a model itself."}
@@ -249,6 +258,7 @@ class Job:
         self.error = None
         self.result = None
         self.partial = None        # what there is so far, for work that shows it (a trace's words)
+        self.data = None           # numbers that change while it runs, for a chart (a training's loss: strands.progress)
         self.stopping = self.stopped = False
         self.expect = expect
         self._t0 = time.monotonic()
@@ -287,7 +297,8 @@ class Job:
         return {"id": self.id, "kind": self.kind, "progress": self.progress, "msg": self.msg,
                 "done": self.done, "error": self.error, "result": self.result, "eta": self.eta, "stopped": self.stopped,
                 "stoppable": True,
-                **({"partial": self.partial} if self.partial is not None else {})}
+                **({"partial": self.partial} if self.partial is not None else {}),
+                **({"data": self.data} if self.data is not None else {})}
 
 
 def wait_for(lock, job=None, what: str = "Waiting until the model is free"):
@@ -427,9 +438,7 @@ class Engine:
         """Why a model can't be opened here, in plain words (None if it can). `m`: a picker entry (gguf_io.describe_file), with
         its `plan` (plan_for) where it is known."""
         if m.get("format") == "safetensors":
-            return ("This Hugging Face download is in .safetensors format. Periscope opens GGUF files: download a GGUF "
-                    "version of the same model (ggml-org, bartowski and unsloth publish them for most models), or convert "
-                    "it with llama.cpp's convert_hf_to_gguf.py.")
+            return convert.why_not(m["path"]) or SAFETENSORS
         if m.get("error"):
             return m["error"]
         if m.get("missing_parts"):
@@ -518,6 +527,9 @@ class Engine:
                 m.setdefault(k, None)
             m.setdefault("missing_parts", [])
             m["supported"] = m["why"] is None
+            if m.get("format") == "safetensors":
+                m["needs"] = "convert" if m["why"] == SAFETENSORS else None        # (None: that can't be done, and "why" says why)
+                m["converted"] = convert.made_of(self.data_dir, m["path"])
             m["loaded"] = bool(cur and m.get("path") and os.path.realpath(m["path"]) == cur) or (m.get("source") != "file" and m["name"] == self.model_name)
             m["family"] = known["family"]
             for k in ("template", "silent"):
@@ -559,13 +571,15 @@ class Engine:
                 raise RuntimeError(why)
         else:   # a .gguf file from anywhere on disk (Hugging Face, Atomic Chat, LM Studio, a file the user picked...)
             path = os.path.abspath(os.path.expanduser(path))
+            if path.lower().endswith(".safetensors") or os.path.isfile(os.path.join(path, "config.json")):
+                raise RuntimeError(convert.why_not(path) or SAFETENSORS)
             if os.path.isdir(path):
                 raise RuntimeError("That's a folder. To list every model in it, use “Add a folder”; to open one model, pick its .gguf file.")
             if not os.path.isfile(path):
                 raise RuntimeError(f"File not found: {path}")
             if not path.lower().endswith(".gguf"):
-                raise RuntimeError("Periscope opens .gguf model files. Hugging Face models that only come as .safetensors "
-                                   "need a GGUF version first (search the model name plus “GGUF” on huggingface.co).")
+                raise RuntimeError("Periscope opens .gguf model files. A model that comes as .safetensors has to be made ready first: "
+                                   "Periscope does that from its folder.")
             st = self._settings()
             given = describe_file(path, "Opened before")       # its `path` is the first part, whichever part was picked
             info = next((m for m in local_models(st["model_folders"], [], cache_dir=self.data_dir)
@@ -772,7 +786,7 @@ class Engine:
         return sum(self.estimate(op, **kw)["seconds"]) / 2
 
     def estimate(self, op: str, tokens: int | None = None, steps: int | None = None, mode: str = "profile",
-                 skill: str | None = None, form: str = "full") -> dict:
+                 skill: str | None = None, form: str = "full", quant: str | None = None) -> dict:
         """How long something will take on this computer, before it starts: {"seconds": [low, high], "text", "measured"}.
 
         op: "label", "skills" (`mode` "profile", "sweep" or "verify"), "trace" (`tokens`: words to write), "saliency" (the
@@ -800,8 +814,10 @@ class Engine:
             n = tokens or 384
             low, high = self._seconds(n, math.ceil(n / 384), m.L, steps or 60)
         elif op == "export":
-            extra = self.export_size(form)
+            extra = self.export_size(form, quant)
             low, high = extra["bytes"] / 3e9, extra["bytes"] / 0.4e9              # copied: read and written
+            if "room" in extra:                                                   # and calculated: about 100 MB a second and core
+                low, high = low + extra["room"] / 1e9, high + extra["room"] / 0.1e9
         else:
             raise ValueError(f"Unknown operation “{op}”: label, skills, trace, saliency, train or export")
         sec = [round(low, 1), round(max(high, 0.1), 1)]
@@ -2670,6 +2686,21 @@ class Engine:
             raise RuntimeError("That is the file of the model that is open. Pick another name.")
         return str(path)
 
+    def _export_file(self, name: str, quant: str | None) -> str:
+        """Where a full copy goes. In another size it has that in its name, so that several can be kept."""
+        path = self._export_path(name)
+        if quant is None or Path(path).stem.lower().endswith(quant.lower()):
+            return path
+        return self._export_path(f"{Path(path).stem}-{quant}")
+
+    @staticmethod
+    def _quant(quant: str | None) -> str | None:
+        """The size that was asked for, None for "same": every weight that wasn't changed stays as it is."""
+        q = (quant or "same").upper()
+        if q not in ("SAME", *convert.SIZES):
+            raise RuntimeError(f"There is no size “{quant}” here. These are: same, {', '.join(convert.SIZES)}.")
+        return None if q == "SAME" else q
+
     def _write_copy(self, src, path: str, replaced: dict, job: Job | None = None) -> dict:
         """write_edited_gguf, with its size checked against the free space first and its progress shown."""
         need = edited_gguf_size(src, replaced)
@@ -2693,9 +2724,11 @@ class Engine:
                 out[name] = lambda name=name: self.current_array(name)
         return out
 
-    def export_size(self, form: str = "full") -> dict:
-        """{"bytes": of the file `export` would write, "free": on its drive}. (An adapter: at most a few hundred MB.)"""
+    def export_size(self, form: str = "full", quant: str | None = None) -> dict:
+        """{"bytes": of the file `export` would write, "free": on its drive}. (An adapter: at most a few hundred MB.) With `quant` also
+        "room": what it takes while it is being made, with the full copy on the way."""
         self.require()
+        quant = self._quant(quant)
         free = shutil.disk_usage(self.proj_dir()).free
         if form == "adapter":
             parts = [(e["tensor"], int(e["rank"])) for e in self.project["edits"] if e.get("op") == "strand"]
@@ -2705,18 +2738,31 @@ class Engine:
                 parts += [(t, int(fit["rank"])) for t in fit["targets"]]
             n = sum(4 * rank * sum(self.model.W[t].shape[:2]) for t, rank in parts)
             return {"bytes": n, "free": free}
-        return {"bytes": edited_gguf_size(self.gf, self._replaced()), "free": free}
+        same = edited_gguf_size(self.gf, self._replaced())
+        if quant is None:
+            return {"bytes": same, "free": free}
+        n = convert._dry([str(p) for p in self.gf.paths], quant)[0]
+        return {"bytes": n, "free": free, "room": same + n}
 
-    def start_export(self, out_name: str, form: str | None = None, register: bool = False) -> dict:
+    def export_sizes(self) -> dict:
+        """What a full copy can be saved as: {"same": bytes, "type": the size the open model has, "free", "choices": [{"quant", "size",
+        "text", "fits", "trains", "warning"}]}, from the finest down."""
+        same = self.export_size()
+        return {"same": same["bytes"], "free": same["free"], "type": (self.model_info or {}).get("quantization"),
+                "choices": convert.choices(self.gf, pick_device())}
+
+    def start_export(self, out_name: str, form: str | None = None, register: bool = False, quant: str | None = None) -> dict:
         """`export` in the background, after what can be checked now was: a whole copy of a big model takes minutes."""
         self.require()
-        form = form or self.export_form()
-        self._exportable(form)                         # (first: nobody should make room for a file that can't be)
+        form = form or ("full" if self._quant(quant) else self.export_form())
+        self._exportable(form, quant)                  # (first: nobody should make room for a file that can't be)
+        size = self.export_size(form, quant)
         if form == "full":
-            path = self._export_path(out_name)
-            room_for(path, self.export_size()["bytes"], f"The new file ({Path(path).name})")
-        size = self.export_size(form)["bytes"]
-        job = self.run_job("export", lambda job: self.export(out_name, register, form, job), 2 * size / 1.5e9)
+            path = self._export_file(out_name, self._quant(quant))
+            room_for(path, size.get("room", size["bytes"]), f"The new file ({Path(path).name})" + (
+                ", with the full copy that is needed on the way," if "room" in size else ""))
+        size = size["bytes"]
+        job = self.run_job("export", lambda job: self.export(out_name, register, form, job, quant), 2 * size / 1.5e9)
         if not self.jobs[job["id"]].msg:
             job["msg"] = f"Writing {size / 1e9:.1f} GB" if form == "full" else "Writing the adapter"
         return {**job, "form": form, "bytes": size}
@@ -2726,10 +2772,12 @@ class Engine:
         hand = any(e.get("op") != "strand" for e in self.project["edits"])
         return "adapter" if self.big and not hand and (self.project["edits"] or self.strand_live) else "full"
 
-    def _exportable(self, form: str):
+    def _exportable(self, form: str, quant: str | None = None):
         edits = self.project["edits"]
         if form not in ("adapter", "full"):
             raise RuntimeError(f"Unknown form “{form}”: adapter or full")
+        if self._quant(quant) and form == "adapter":
+            raise RuntimeError("An adapter has no size to choose: it holds only what was learned. Save a full copy to pick one.")
         if form == "adapter" and any(e.get("op") != "strand" for e in edits):
             raise RuntimeError("An adapter can only hold a strand (a learned change), and there are edits made by hand here. "
                                "Save a full copy instead, or undo them.")
@@ -2767,17 +2815,26 @@ class Engine:
                  for (sid, _), e in merged.items()]
         return adapter.write_bundle(folder, self.gf, deltas, alpha, name=out_name, facts=names, base=self.gf.path)
 
-    def export(self, out_name: str, register: bool = True, form: str | None = None, job: Job | None = None):
+    def export(self, out_name: str, register: bool = True, form: str | None = None, job: Job | None = None, quant: str | None = None):
+        """Save what was changed: as an adapter, or as a whole new GGUF. `quant`: "same", or one of convert.SIZES, for a copy with all
+        its weights in that many bits (the edited copy is written first, then made smaller, then deleted)."""
         self.require()
-        form = form or self.export_form()
-        self._exportable(form)
+        quant = self._quant(quant)
+        form = form or ("full" if quant else self.export_form())
+        self._exportable(form, quant)
         if form == "adapter":
             res = self._export_adapter(out_name)
             return {**res, "form": "adapter", "bytes": res.get("size"), "serve": res["command"]}
-        path = self._export_path(out_name)
+        path = self._export_file(out_name, quant)
         replaced = self._replaced()
-        wrote = self._write_copy(self.gf, path, replaced, job)
-        res = {"path": path, "tensors": list(replaced), "form": "full", "bytes": wrote["bytes"], "serve": serve_command(path)}
+        if quant is None:
+            wrote = self._write_copy(self.gf, path, replaced, job)
+        else:
+            size = self.export_size("full", quant)
+            wrote = convert.write_smaller(path, quant, lambda file, job: self._write_copy(self.gf, file, replaced, job), size["bytes"],
+                                          size["room"] - size["bytes"], job)
+        res = {"path": path, "tensors": list(replaced), "form": "full", "bytes": wrote["bytes"], "serve": serve_command(path),
+               **({"quant": quant, "warning": wrote["warning"]} if quant else {})}
         if register:
             res.update(self._register(out_name, path, self.model_info or {}))
         return res

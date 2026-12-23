@@ -4,6 +4,10 @@ A desktop app (macOS and Windows) for opening up a language model that runs on y
 built, find out what its parts do, follow a chat through it word by word, switch parts off, measure its skills, change its
 weights, and teach it what you know.
 
+**New here? Three buttons are the whole path, and none of it needs a terminal:** *Get* a model, *Fine-tune* it on your own
+questions and answers, then try it next to the original and save it. [docs/fine-tune.md](docs/fine-tune.md) goes through it
+with one example.
+
 **It opens any text model that llama.cpp opens**, in the `.gguf` format that Ollama, LM Studio, Jan and llama.cpp use. A
 model doesn't have to fit in your computer's memory: what doesn't fit is read from the drive while it runs, which is
 slower. Nothing leaves your computer unless you ask for it.
@@ -28,7 +32,8 @@ What doesn't open:
 - **Models that don't write text**: embedding and reranking models, speech models, and models that read with one network and
   write with another (T5, for example). A model that also sees pictures opens, for its text part only.
 - **Models newer than the llama.cpp inside Periscope.** The message names the kind of model; a later Periscope may open it.
-- **`.safetensors` downloads.** Get the model's GGUF version instead.
+- **A maker's original files (`.safetensors`) as they are.** Periscope makes a `.gguf` from them first; the page **Get a
+  model** offers it, or somebody else's ready-made one.
 - **Incomplete downloads.** If a part of a split file is missing, Periscope names it.
 
 ### How big, and how fast
@@ -96,7 +101,12 @@ The two big ones have [a section of their own](#qwen4-and-glm-53-flash-on-a-macb
 
 ### Where models come from
 
-The picker lists:
+**Get a model** (the button *Get* at the left, or `G`) searches Hugging Face and Docker Hub's `ai` folder, or takes a pasted
+link. It shows each size of a model with how it would run on this computer (in memory, from the drive, or not at all) and marks
+the one to take. Downloads can be paused and gone on with later, are checked for damage, and open when they are done. Models whose
+maker asks you to accept terms first say what to do.
+
+What you have already is in the picker at the top of the window:
 - **Ollama:** every model you've pulled.
 - **Other apps' downloads:** GGUF files that other apps have downloaded, found automatically in the Hugging Face cache, Atomic Chat, Jan, LM Studio, GPT4All and llama.cpp's cache.
 - **Your own files and folders:** use **Open a model file…** to open any `.gguf` from anywhere, or **Add a folder of models…** to keep a folder in the list.
@@ -124,6 +134,8 @@ mockup/   the approved GUI mockup (simulated data)
 | Screen | What it does |
 |---|---|
 | **Start** | The default screen, a guided walkthrough for people who have never looked inside an LLM. A 60-second explainer uses the open model's real numbers. You ask a question (or pick a suggestion), then click any word of the answer to see **how it chose that word**: its confidence after every layer, the layer where it made up its mind, what it was guessing along the way, the busiest parts (with names once the model is mapped), and on MoE models the expert that did the most work in each layer. One-click experiments re-ask the question with one change (turn off the busiest part, skip the decision layer, block an expert, nudge toward a topic) and show both answers side by side with the differences marked and a plain verdict. |
+| **Get a model** | Finds models on Hugging Face and Docker Hub, says which size suits this computer, downloads it and opens it. A maker's original `.safetensors` files are made into a `.gguf` first. |
+| **Fine-tune** | Teaches the open model something of yours, on one page in four steps: *your data* (files, typed or pasted questions and answers, a dataset from Hugging Face, chats from Vision), *how much* (Quick, Balanced or Thorough, each with its time and memory on this computer), *training* (how many mistakes it still makes, also on examples held back; stop and keep it, or go on later), and *try and keep* (the same question to the original and the new one, how strongly, then save it as an adapter, a full copy or into Ollama). The whole path with an example: [docs/fine-tune.md](docs/fine-tune.md). A fine-tune is a *strand*; the Strands screen shows where in the model it sits. |
 | **Atlas** | Every layer as a column: its context readers (heads, or groups of channels) on top, then its 24 neuron clusters, or one cell per expert on MoE models. Models with over a hundred layers or hundreds of experts are drawn as one map you can zoom into; when several experts share a cell, it says so. Colour shows the function label, the activation on the selected token, or freezes. Click a layer to see its real weights in the order they work. Layers can be bypassed. |
 | **Labeling** | Runs a built-in 8-category corpus through the model (6–45 s on an M4 for the small models below; a model read from the drive says how long first). The Start screen calls this **Map the model**. It scores every neuron's selectivity, regroups each layer's FFN neurons into 24 functional clusters (on MoE models each expert is labeled as a unit instead), detects induction and previous-token heads, and computes output effects with direct logit attribution. The model can also name a component itself. Labels carry confidence; unlabeled components are shown as unlabeled, not guessed. |
 | **Trace** | Generates with hooks on: tokens, a layer × token activity heatmap, the top components that fired per token, and a logit lens. On MoE models it adds a routing panel (which of its experts each layer used for the selected word, sized by share of the work) and an expert-usage chart for the whole run. |
@@ -156,7 +168,7 @@ version. No other computer is needed, and nothing leaves yours.
 - Put the file on the Mac's own drive. When it doesn't fit in memory, the drive sets the speed, and an external one is
   several times slower.
 - Qwen4's n-gram table must be in the GGUF (or its parts). A GGUF made without it, with the table in a file of its own,
-  isn't read yet, and neither are `.safetensors` downloads.
+  isn't read yet. (`.safetensors` downloads are made into a `.gguf` first, for the kinds of models llama.cpp's converter knows.)
 - The names above are what publishers called these files when this was written. Qwen4's sizes are those of Unsloth's
   `UD-Q4_K_XL`; GLM-5.3-Flash's are worked out from its number of weights, not read off a download.
 
@@ -359,7 +371,7 @@ with a real llama.cpp build, and the cloud providers against local stand-ins of 
 real downloads of big models, a MacBook Pro with one, a DGX Spark, the real Unsloth, exllamav3, TensorFold or a
 real cloud service yet: each guide labels every step with where it was checked.
 
-See [docs/teach-your-models.md](docs/teach-your-models.md) (the whole journey), [docs/private-lora.md](docs/private-lora.md)
+See [docs/fine-tune.md](docs/fine-tune.md) (your own examples, in the app), [docs/teach-your-models.md](docs/teach-your-models.md) (packs and books, the whole journey), [docs/private-lora.md](docs/private-lora.md)
 (Qwen4 and GLM-5.3-Flash on a Spark or rented GPUs), [docs/cloud-training.md](docs/cloud-training.md) (renting GPUs) and the formats in
 [docs/knowledge-packs.md](docs/knowledge-packs.md).
 
@@ -390,9 +402,10 @@ Switch to **Technical** for the original terminology.
 - **Diffusion models** (Dream, LLaDA) don't write from left to right. They open, and their layers and parts can be looked at, but Periscope asks them for one next word at a time, which isn't how they were made to answer.
 - **Qwen4 and GLM-5.3-Flash:** never run on their real files or on a MacBook Pro; every speed given is an estimate until the model is open and measured. A model that doesn't fit in memory answers slowly (GLM-5.3-Flash on 16 GB: a few words a minute).
 - **Ollama listing:** Periscope also scans Ollama's model folders directly (`~/.ollama/models`, `$OLLAMA_MODELS`, the folder in Ollama's server log, or `$PERISCOPE_MODEL_DIRS`). So models stored on an external drive still open if Ollama started before the drive was mounted. Exporting an edited model back into Ollama (`ollama create`) needs Ollama to see that folder: quit and reopen Ollama.
-- **Model files:** for Qwen 3.5, Gemma 3 and Granite MoE, Periscope takes about 1 byte of memory per weight (it keeps weights as int8 so every one can be read and edited), so a 27B model takes about 30 GB; when that is too much, the file is run piece by piece like any other. All other models stay in their own quantization and run in 16 GB. It can't open `.safetensors`-only models yet, nor a Qwen4 GGUF whose n-gram table is in a separate file. Qwen 3.5 files from llama.cpp with more value heads than key heads (the 4B and larger) are read in the order llama.cpp's converter writes; that is tested against llama.cpp on tiny models, not on a real 4B file of its making.
+- **Model files:** for Qwen 3.5, Gemma 3 and Granite MoE, Periscope takes about 1 byte of memory per weight (it keeps weights as int8 so every one can be read and edited), so a 27B model takes about 30 GB; when that is too much, the file is run piece by piece like any other. All other models stay in their own quantization and run in 16 GB. It can't open `.safetensors` files without making a `.gguf` from them first, nor a Qwen4 GGUF whose n-gram table is in a separate file. Qwen 3.5 files from llama.cpp with more value heads than key heads (the 4B and larger) are read in the order llama.cpp's converter writes; that is tested against llama.cpp on tiny models, not on a real 4B file of its making.
 - **Steering strength:** k = 4 is about one typical "topic shift" at that layer. Small models drift fast: at k = 4, Gemma 3 1B answers in Chinese when nudged toward Multilingual.
 - **Cross-architecture transplant:** module weight patches need identical shapes, such as two fine-tunes of the same base. Strands go further: across architectures they re-fit a delta from the evidence they carry, which is retraining, not copying weights.
+- **Fine-tuning** trains an adapter beside the weights, on text. Not possible: the picture and sound parts of a model, all weights at full 16-bit precision, a model from nothing, and learning from rewards (reinforcement learning). A better and a worse answer to the same question can be learned from. More in [docs/fine-tune.md](docs/fine-tune.md#what-isnt-possible).
 - **Strands learn from little data.** A few dozen accepted answers move a model's style and habits; they don't teach it new skills reliably. Check the result with *Compare with and without* and the Skills profile before merging it.
 - **Labels are evidence, not ground truth.** They come from a small built-in corpus. Re-run labeling, or name components with the model, and confirm with ablation in Skills.
 - **Godot, LoRA and cloud training:** the Godot judge needs a Godot 4.3+ binary (`python -m periscope.packs godot install` fetches 4.8). A check of model-written code refuses risky calls by pattern, which is not a sandbox. The LoRA path to a Spark or rented GPUs and the cloud providers are tested on tiny models and stand-in services only (see above).

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Builds periscope-graph, the small program through which Periscope asks llama.cpp what a model computes.
+"""Builds periscope-graph, the small program through which Periscope asks llama.cpp what a model computes and has model files
+made smaller, and puts llama.cpp's converter for other kinds of model files (Python, nothing to compile) next to it.
 
-    python engine/native/build.py                  # -> engine/native/build/periscope-graph
-    python engine/native/build.py --out FOLDER     # ... and put the program (and llama.cpp's licence) there too
+    python engine/native/build.py                  # -> engine/native/build/periscope-graph and build/llama-convert/
+    python engine/native/build.py --out FOLDER     # ... and put both (and llama.cpp's licence) there too
     python engine/native/build.py tests FOLDER     # write llama.cpp's tiny test models (one or two per architecture)
                                                    # and its llama-quantize there, for Periscope's own tests
 
@@ -29,6 +30,7 @@ REPO = "https://github.com/ggml-org/llama.cpp"
 HERE = Path(__file__).resolve().parent
 EXE = ".exe" if os.name == "nt" else ""
 LICENCE = "LICENSE-llama.cpp.txt"
+CONVERTER = "llama-convert"                            # a folder; engine/periscope/convert.py looks for it by this name
 
 
 def run(*args, **kw):
@@ -52,6 +54,27 @@ def put(made: Path, folder: Path):
     except PermissionError:                             # Windows: a running program's file can't be replaced
         new.unlink()
         sys.exit(f"{folder / made.name} is in use. Close Periscope (its engine too), then run this again.")
+
+
+def converter(src: Path, folder: Path) -> Path:
+    """Puts what turns a Hugging Face model into a GGUF in `folder`: llama.cpp's own convert_hf_to_gguf.py, from the commit
+    the program is built from, so that what one writes the other opens. Its tests, its command line tools and the chat
+    formats it never asks for are left out."""
+    new, to = folder / (CONVERTER + ".new"), folder / CONVERTER
+    shutil.rmtree(new, ignore_errors=True)
+    files = [src / "convert_hf_to_gguf.py", *sorted((src / "conversion").glob("*.py"))]
+    asks = "".join(f.read_text(encoding="utf-8") for f in files)
+    files += [f for f in sorted((src / "gguf-py" / "gguf").glob("*.py")) if f.name != "gguf.py"]
+    files += [f for f in sorted((src / "models" / "templates").glob("*.jinja")) if f.name in asks]
+    for f in files:
+        there = new / f.relative_to(src)
+        there.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(f, there)
+    shutil.copyfile(src / "LICENSE", new / "LICENSE")
+    (new / "VERSION").write_text(f"llama.cpp {TAG} {COMMIT}\n", encoding="utf-8")
+    shutil.rmtree(to, ignore_errors=True)
+    os.replace(new, to)
+    return to
 
 
 def commit_of(folder: Path, ref="HEAD") -> str:
@@ -93,7 +116,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", nargs="*", metavar="tests FOLDER", help="write the tiny test models instead")
     ap.add_argument("--build", default=HERE / "build", type=Path, help="folder to build in")
-    ap.add_argument("--out", type=Path, help="also copy the program and llama.cpp's licence here")
+    ap.add_argument("--out", type=Path, help="also copy the program, llama.cpp's converter and its licence here")
     ap.add_argument("--llama", help="llama.cpp's source, if you have it")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--cmake", action="append", default=[], metavar="ARGUMENT", help="one more argument for CMake")
@@ -150,6 +173,8 @@ def main():
         put(made, folder)
         shutil.copyfile(HERE / LICENCE, folder / LICENCE)
         print(f"{folder / made.name}  ({made.stat().st_size / 1e6:.1f} MB)")
+        there = converter(src, folder)
+        print(f"{there}  ({sum(f.stat().st_size for f in there.rglob('*') if f.is_file()) / 1e6:.1f} MB)")
 
 
 if __name__ == "__main__":

@@ -23,6 +23,8 @@ Ollama.
 from __future__ import annotations
 
 import base64
+import functools
+import gc
 import hashlib
 import io
 import json
@@ -42,6 +44,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .big import memory
 from .tokenizer import own_dialog, split_reasoning
 
 CAPTURE_FORMAT = "periscope.trace/1"
@@ -192,13 +195,28 @@ def examples_from_episodes(eps: list[dict], include_unrated: bool = False) -> li
 
 
 def examples_from_source(items: list[dict]) -> list[dict]:
+    """Training examples from a saved set (datasets.py says what its rows are): one for every answer of a conversation, with all that was
+    said before it. A page read from a PDF is learned in pieces short enough to be read whole."""
+    from . import datasets
     out = []
     for it in items:
+        if it.get("kind") == "chat":
+            turns, skip = [(str(r), str(t)) for r, t in it.get("turns") or ()], it.get("skip") or ()
+            for i, (role, text) in enumerate(turns):
+                if role != "assistant" or not i or i in skip:
+                    continue
+                ex = {"kind": "chat", "system": it.get("system"), "turns": turns[:i], "target": text, "weight": float(it.get("weight") or 1.0),
+                      "source": it.get("source", ""), "origin": "chat"}
+                if it.get("rejected") and i == len(turns) - 1:
+                    ex["pair"] = {"system": ex["system"], "turns": ex["turns"], "rejected": it["rejected"]}
+                out.append(ex)
+            continue
         if it.get("kind") == "qa" and it.get("q") and it.get("a"):
             out.append({"kind": "chat", "system": None, "turns": [("user", it["q"])], "target": it["a"],
                         "weight": 1.0, "source": it.get("source", ""), "origin": "qa"})
         elif it.get("kind") == "doc" and it.get("text"):
-            out.append({"kind": "doc", "text": it["text"], "weight": 0.7, "source": it.get("source", ""), "origin": "doc"})
+            for n, text in enumerate(datasets.cut(it["text"]) if it.get("read") else [it["text"]], 1):
+                out.append({"kind": "doc", "text": text, "weight": 0.7, "source": it.get("source", "") + (f" ({n})" if n > 1 else ""), "origin": "doc"})
     return out
 
 
@@ -436,9 +454,11 @@ def _parts_of(model, names, mixer: bool) -> list[str]:
 
 def candidate_targets(model, what: str | list[str] = "output") -> list[str]:
     """The projections a strand may live in. `what`: "output", each layer's mixer output (and FFN down projection, where
-    it isn't made of experts); "mixer", the mixer's other matrices too; or a list of names or name parts
-    (["attn_output", "ffn_down_shexp"]), each of which must be one a delta can be put on."""
+    it isn't made of experts); "mixer", the mixer's other matrices too; "all", every single matrix of the layers; or a list of
+    names or name parts (["attn_output", "ffn_down_shexp"]), each of which must be one a delta can be put on."""
     names = {n: None for n in attachable(model)}
+    if what == "all":
+        return _by_layer(names)
     if isinstance(what, str) and what not in ("output", "mixer"):
         what = [w.strip() for w in what.split(",") if w.strip()]
     if not isinstance(what, str):
@@ -534,53 +554,178 @@ def target_logprob(model, ids: list[int], start: int, grad: bool) -> tuple[torch
     return target_logprobs(model, [(ids, start)], grad)[0]
 
 
+# ====================================================================================== memory
+
+
+def out_of_memory(e: BaseException) -> bool:
+    """Did this fail because the memory was full? Every device says it in its own words, the Mac's GPU in two ways:
+    "MPS backend out of memory" when PyTorch can't get any more, and "Insufficient Memory (…OutOfMemory)" when Metal gives up on
+    work it had taken already."""
+    if isinstance(e, (MemoryError, getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError))):
+        return True
+    said = str(e).lower().replace(" ", "")
+    return isinstance(e, RuntimeError) and any(w in said for w in ("outofmemory", "insufficientmemory", "notenoughmemory",
+                                                                   "allocatememory"))
+
+
+def _settle(model) -> None:
+    """Wait until the Mac's GPU has done all it was given. It says late that it ran out of memory: in whatever line waits for it
+    next. Asked at the end of a pass, the pass that did it is still at hand and can be done again."""
+    if model.device.type == "mps":
+        torch.mps.synchronize()
+
+
+def _let_go() -> None:
+    """PyTorch keeps what a `backward` that broke off hadn't done yet, and with it the whole pass, until this thread's next one."""
+    with torch.enable_grad():
+        torch.zeros(1, requires_grad=True).sum().backward()
+
+
+def _empty(model) -> None:
+    """After a pass that ran out of memory: forget all of it. On the GPU of a Mac what was under way when it broke off holds
+    anything at all, weights that were just being brought there included, so nothing the store keeps is used again."""
+    _let_go()
+    gc.collect()
+    gpu, store = model.device.type, getattr(model, "store", None)
+    for _ in range(8 if gpu == "mps" else 0):                          # what else was under way fails too, each on its own
+        try:
+            torch.mps.synchronize()
+            break
+        except RuntimeError as e:
+            if not out_of_memory(e):
+                raise
+    if store is not None and gpu != "cpu":
+        store.clear()
+    if gpu == "mps":
+        torch.mps.empty_cache()
+    elif gpu == "cuda":
+        torch.cuda.empty_cache()
+
+
+class Room:
+    """The memory a training has. How much a pass may take at once is estimated first (`tokens_at_once`); a pass that runs out of
+    memory all the same is done again, with fewer texts at once and then with less of the model kept in memory too: the
+    same numbers, only slower. What was found out stays with the open model (`ran_out`), for the next plan and training.
+
+        with Room(model) as room:
+            for got in room.passes(texts, _tokens, work): …"""
+
+    def __init__(self, model, log=print):
+        self.model, self.log, self.store = model, log, getattr(model, "store", None)
+        self.big = getattr(model, "big", False)
+        self.short, self.least, self.tried = 0, 0, False   # how often it wasn't enough; the fewest texts at once since then
+
+    def __enter__(self):
+        self.budget = self.store.budget if self.store is not None else 0.0
+        kept = (getattr(self.model, "ran_out", None) or {}).get("budget", math.inf)
+        if kept < self.budget:
+            self.store.budget = kept
+        return self
+
+    def __exit__(self, *exc):
+        if self.store is not None and self.store.budget != self.budget:
+            self.store.budget = self.budget                                          # (what comes after takes less)
+
+    def passes(self, items: list, size, work, params: list = (), longest: int | None = None, targets=None):
+        """`work(part)` for all the items, as many at once as there is room for: what it gave, part by part. With `params` it
+        goes back too and adds to their gradients. A part that fails leaves nothing behind."""
+        todo, grad = list(items), bool(params)
+        while todo:
+            part = _parts(todo, size, tokens_at_once(self.model, grad, longest, targets) if self.big else 0)[0]
+            before = [None if p.grad is None else p.grad.clone() for p in params]
+            try:
+                _settle(self.model)
+                got = work(part)
+                _settle(self.model)
+            except Exception as e:
+                for p, g in zip(params, before):
+                    p.grad = g
+                _let_go()
+                if not out_of_memory(e):
+                    raise
+                said = str(e)
+            else:
+                if self.short:
+                    self.least = min(self.least or len(part), len(part))
+                yield got
+                del todo[:len(part)]
+                continue
+            self._less(len(part), sum(map(size, part)), grad, said)       # (here, where the failed pass's own frames are gone)
+
+    def _less(self, n: int, tokens: int, grad: bool, said: str) -> None:
+        """Make room after a pass of `n` texts ran out of memory, or say that there is none to be made."""
+        self.short += 1
+        _empty(self.model)
+        known = self.model.__dict__.setdefault("ran_out", {})
+        gave = []
+        if n > 1:
+            known[grad] = min(known.get(grad, math.inf), tokens / 2)
+            gave.append("half as much at once")
+        if self.store is not None and (n == 1 or self.short > 1) and self.store.budget > memory.FLOOR:
+            self.store.budget = known["budget"] = max(memory.FLOOR, self.store.budget / 2)
+            gave.append(f"only {self.store.budget / 1e9:.1f} GB of the model kept in memory")
+        if not gave and not self.tried:                                  # another program may have had the memory just then
+            self.tried = True
+            gave.append("the same once more")
+        if not gave:
+            raise RuntimeError(f"There isn't enough memory to train this model on this computer, not even with one text of {tokens} "
+                               "tokens at a time. Close other programs, use shorter examples, or take a smaller model or a smaller "
+                               f"file of this one. (What the computer said: {said[:200]})")
+        self.log("not enough memory for that: trying again with " + " and ".join(gave))
+
+
+def _in_room(f):
+    """A function of the training that is given a `Room` of its own unless it is called with one."""
+    @functools.wraps(f)
+    def g(model, *a, room: Room | None = None, **k):
+        if room is not None:
+            return f(model, *a, room=room, **k)
+        with Room(model, k.get("log") or (lambda s: None)) as room:
+            return f(model, *a, room=room, **k)
+    return g
+
+
 # ====================================================================================== analysis (hooks)
 
 
+@_in_room
 def saliency(model, tok, arch, examples: list[dict], max_len: int = 384, n: int = 6, log=print,
-             what: str | list[str] = "output", job=None) -> dict[str, float]:
+             what: str | list[str] = "output", job=None, *, room: Room) -> dict[str, float]:
     """Gradient probe: with a zero delta on every candidate projection, how strongly the loss on the accepted answers
     pulls on each one (‖∂L/∂B‖, normalised by the projection's size). The strand goes where the pull is.
 
     A big model takes the examples in one pass, so there it is the pull of all of them together, which is the pull a
     delta that has to serve them all will feel. The others add up the pulls of one example at a time."""
-    names, max_len = candidate_targets(model, what), fitting(model, max_len)
+    names, max_len, big = candidate_targets(model, what), fitting(model, max_len), getattr(model, "big", False)
     probes = attach(model, names, r=4, alpha=4.0)
-    params = []
-    for lw in probes.values():
-        lw.B.requires_grad_(True)
-        params.append(lw.B)
+    params = [lw.B.requires_grad_(True) for lw in probes.values()]
     score = {n_: 0.0 for n_ in names}
-    used = 0
-    try:
-        if getattr(model, "big", False):
-            seqs = [enc for ex in examples[:n] if (enc := encode_example(tok, arch, ex, max_len))]
-            log(f"analysing {len(seqs)} examples in one pass")
-            room = tokens_at_once(model, longest=max(map(_tokens, seqs), default=1))
-            for part in _parts(seqs, _tokens, room):
-                sum(-lp / max(cnt, 1) for lp, cnt in target_logprobs(model, part, True, job)).backward()
-            for name, lw in probes.items():
-                if lw.B.grad is not None:
-                    score[name] = float(lw.B.grad.norm()) / math.sqrt(lw.B.shape[0])
-            used, examples = len(seqs), []
-        for ex in examples[:n]:
-            enc = encode_example(tok, arch, ex, max_len)
-            if not enc:
-                continue
-            ids, start = enc
+    seqs = [enc for ex in examples[:n] if (enc := encode_example(tok, arch, ex, max_len))]
+
+    def back(part):
+        if not big:
             for p in params:
                 p.grad = None
-            lp, cnt = target_logprob(model, ids, start, grad=True)
-            (-lp / max(cnt, 1)).backward()
-            for name, lw in probes.items():
-                if lw.B.grad is not None:
-                    score[name] += float(lw.B.grad.norm()) / math.sqrt(lw.B.shape[0])
-            used += 1
-            log(f"analysing {used}/{min(n, len(examples))}")
+        sum(-lp / max(cnt, 1) for lp, cnt in target_logprobs(model, part, True, job)).backward()
+        if not big:
+            add()
+
+    def add():
+        for name, lw in probes.items():
+            if lw.B.grad is not None:
+                score[name] += float(lw.B.grad.norm()) / math.sqrt(lw.B.shape[0])
+    try:
+        if big:
+            log(f"analysing {len(seqs)} examples in one pass")
+        for i, _ in enumerate(room.passes(seqs, _tokens, back, params, longest=max(map(_tokens, seqs), default=1)), 1):
+            if not big:
+                log(f"analysing {i}/{len(seqs)}")
+        if big:
+            add()
     finally:
         detach(model, names)
     top = max(score.values()) or 1.0
-    return {k: round(v / top, 4) for k, v in score.items()} if used else score
+    return {k: round(v / top, 4) for k, v in score.items()} if seqs else score
 
 
 def pick_targets(sal: dict[str, float], model, layers: str | int = "auto") -> list[str]:
@@ -608,13 +753,14 @@ def pick_targets(sal: dict[str, float], model, layers: str | int = "auto") -> li
 
 
 @torch.no_grad()
-def contrast(model, tok, arch, examples: list[dict], max_len: int = 384, n: int = 8, job=None) -> dict:
+@_in_room
+def contrast(model, tok, arch, examples: list[dict], max_len: int = 384, n: int = 8, job=None, *, room: Room) -> dict:
     """Recorder pass over the accepted answers (and, for pairs, the rejected ones): the components most active on
     accepted answer tokens compared with the context, and the accepted-minus-rejected residual direction per layer."""
     from .qwen35 import Recorder
     L, max_len = model.L, fitting(model, max_len)
     if getattr(model, "big", False):
-        return _contrast_together(model, tok, arch, examples[:n], max_len, job)
+        return _contrast_together(model, tok, arch, examples[:n], max_len, job, room)
     comp_score = None
     resid_c, resid_r, n_pairs, n_used = None, None, 0, 0
     for ex in examples[:n]:
@@ -649,7 +795,7 @@ def _lift(R: dict, start: int) -> torch.Tensor:
     return torch.cat([a[:, start:].mean(1) / (a[:, :start].mean(1) + 1e-6) for a in (mix, ffn)], 1)
 
 
-def _contrast_together(model, tok, arch, examples, max_len, job) -> dict:
+def _contrast_together(model, tok, arch, examples, max_len, job, room) -> dict:
     """`contrast` for a big model: all the texts in one pass, and of the residual stream only the mean over each answer
     kept, layer by layer."""
     from .qwen35 import Recorder
@@ -668,9 +814,9 @@ def _contrast_together(model, tok, arch, examples, max_len, job) -> dict:
         if c and r:
             pairs.append((add(c), add(r)))
     means = {i: [None] * model.L for p in pairs for i in p}
-    lift = None
-    for part in _parts(list(enumerate(seqs)), lambda q: _tokens(q[1]), tokens_at_once(model, grad=False)):
-        recs = [Recorder(model.L) if i in rec_at else None for i, _ in part]
+
+    def record(part):
+        recs, lift = [Recorder(model.L) if i in rec_at else None for i, _ in part], []
 
         def see(j, l, x):
             i, (_, start) = part[j]
@@ -679,8 +825,10 @@ def _contrast_together(model, tok, arch, examples, max_len, job) -> dict:
         _through(model, [ids for _, (ids, _) in part], see, recs, job)
         for (i, (_, start)), rec in zip(part, recs):
             if rec is not None:
-                s = _lift(rec.cat(), start) * rec_at.count(i)
-                lift = s if lift is None else lift + s
+                lift.append(_lift(rec.cat(), start) * rec_at.count(i))
+        return lift
+    lifts = [v for got in room.passes(list(enumerate(seqs)), lambda q: _tokens(q[1]), record) for v in got]
+    lift = sum(lifts[1:], lifts[0]) if lifts else None
     rc, rr = (sum(torch.stack(means[p[k]]) for p in pairs) for k in (0, 1)) if pairs else (None, None)
     return _contrast_result(model, lift, len(rec_at), rc, rr, len(pairs))
 
@@ -706,43 +854,47 @@ def _contrast_result(model, comp_score, n_used, resid_c, resid_r, n_pairs) -> di
 # ====================================================================================== training: how much, how many
 
 LOOK = 8                    # examples whose loss is taken before and after (of the training set, and held out)
-BATCH = 8                   # examples per step of a big model, memory permitting
+BATCH = 8                   # examples per step, memory permitting
+TOLD_APART = 0.35           # a pair's own loss (it starts at 0.69) below which the two answers count as told apart
 
 
-def defaults(model, n: int) -> dict:
-    """How a strand is trained when nobody says otherwise, on `n` examples.
-
-    Small families: what Periscope has always done, one example per step.
-
-    Big ones: a step is a pass over the whole file, there and back, and costs about the same for one example as for
-    eight; so eight per step, and few steps. Rank 16 on the mixers' outputs, twice the small families': each matrix has to
-    carry more, because the experts, where most weights are, stay frozen. (An expert sees a few tokens of a batch, llama.cpp
-    wants a separate delta for each, and attention-only LoRA is what is usually done on mixtures of experts.) alpha is
-    2 x rank and the learning rate 3e-4 as before, inside the 1e-4 to 5e-4 people use for LoRA with Adam, but warmed up over
-    the first steps, because Adam's first steps are its wildest, and let down to a tenth along a cosine, because with so few
-    steps the last ones shouldn't still be jumping about. Three rounds over the examples, 40 to 300 steps. None of these
-    was tuned on the real models: the held-out loss and the score afterwards decide whether they were right."""
-    if not getattr(model, "big", False):
-        return {"rank": 8, "alpha": 16.0, "lr": 3e-4, "beta": 0.1, "steps": 60, "batch": 1, "warmup": 0, "final_lr": 1.0,
-                "hold_out": 0.0, "eval_every": 0, "patience": 0, "targets": "output", "layers": "auto"}
-    return {"rank": 16, "alpha": 32.0, "lr": 3e-4, "beta": 0.1, "steps": None, "rounds": 3, "batch": None, "warmup": None,
-            "final_lr": 0.1, "hold_out": 0.1, "eval_every": None, "patience": 3, "targets": "output", "layers": "auto"}
+def defaults(model, n: int, preset: str | None = None) -> dict:
+    """How a strand is trained when nobody says otherwise, on `n` examples. `preset`: one of PRESETS."""
+    if preset not in (None, "", *PRESETS):
+        raise ValueError(f"There is no preset “{preset}”: take {', '.join(PRESETS)}.")
+    return {"rank": 16, "alpha": None, "lr": 1e-3, "beta": 0.1, "steps": None, "rounds": 3, "least": 60, "most": 300, "batch": None,
+            "warmup": None, "final_lr": 0.1, "hold_out": 0.1, "eval_every": None, "patience": 3, "targets": "output", "layers": "auto",
+            "enough": 0.1, "own": None, **PRESETS.get(preset or "balanced", {})}
 
 
-def settings(model, sizes: list[int], cfg: dict | None = None, most: int | None = None) -> dict:
+# "quick": to see in a third of the time whether something can be learned at all; "thorough": where balanced didn't learn enough.
+PRESETS = {"quick": {"rank": 8, "enough": 0.3, "rounds": 1, "least": 30, "most": 100, "hold_out": 0.0},
+           "balanced": {},
+           "thorough": {"rank": 32, "targets": "all", "layers": "all", "lr": 3e-4, "enough": 0.05, "rounds": 6, "least": 120, "most": 1000}}
+
+
+def settings(model, sizes: list[int], cfg: dict | None = None, most: int | None = None, examples: list[dict] = ()) -> dict:
     """`defaults` with what `cfg` asks for and the rest worked out. `sizes`: the tokens of each example (`example_size`);
-    most: of the longest text among them (`longest`)."""
-    n = max(1, len(sizes))
-    d = defaults(model, n)
-    out = {**d, **{k: v for k, v in (cfg or {}).items() if v is not None}}
-    if "alpha" not in (cfg or {}) and "rank" in (cfg or {}) and getattr(model, "big", False):
+    most: of the longest text among them (`longest`); examples: they themselves, if they are there already."""
+    n, asked = max(1, len(sizes)), {k: v for k, v in (cfg or {}).items() if v is not None}
+    whole = asked.get("preset") != "quick"                 # every example at least once, however many there are
+    out = {**defaults(model, n, asked.pop("preset", None)), **asked}
+    if out["alpha"] is None:
         out["alpha"] = 2.0 * int(out["rank"])
     if out["batch"] is None:
         room, sizes = tokens_at_once(model, longest=most or max(sizes, default=1)), sorted(sizes, reverse=True)
         out["batch"] = next((b for b in range(min(BATCH, n), 1, -1) if sum(sizes[:b]) <= room), 1)
     out["batch"] = max(1, min(int(out["batch"]), n))
+    # Asked for so many steps, or rounds, that is what it takes; else it goes on until it has learned.
+    until = out.pop("until", None) or ("learned" if "enough" in asked or not {"steps", "rounds"} & set(asked) else "steps")
+    if until != "learned":
+        out["enough"] = None
+    least, limit, turn = out.pop("least"), out.pop("most"), n / out["batch"]
     if out["steps"] is None:
-        out["steps"] = max(40, min(300, math.ceil(out["rounds"] * n / out["batch"])))
+        out["steps"] = math.ceil(out["rounds"] * turn if "rounds" in asked or until != "learned" else
+                                 min(max(limit, turn if whole else 0), max(least, out["rounds"] * turn)))
+    if out["own"] is None:
+        out["own"] = math.ceil(out["batch"] / 4) if own_questions(examples) else 0
     if out["warmup"] is None:
         out["warmup"] = max(2, round(out["steps"] * 0.05))
     if out["eval_every"] is None:
@@ -777,11 +929,21 @@ def tokens_at_once(model, grad: bool = True, longest: int | None = None, targets
         return math.inf
     layers = model.L if grad else 0
     if not hasattr(model, "lora_targets"):
-        return model.batch_tokens(layers)
-    if grad and targets:
-        first = {int(n.split(".")[1]) for n in targets}
-        layers -= next((l for l in range(model.L) if model.block(l) in first), 0)
-    return model.batch_tokens(layers, longest) if grad else model.batch_tokens()
+        n = model.batch_tokens(layers)
+    else:
+        if grad and targets:
+            first = {int(n.split(".")[1]) for n in targets}
+            layers -= next((l for l in range(model.L) if model.block(l) in first), 0)
+        n = model.batch_tokens(layers, longest) if grad else model.batch_tokens()
+    if model.device.type == "mps":
+        n *= MAC
+    return max(1, min(n, (getattr(model, "ran_out", None) or {}).get(grad, math.inf)))
+
+
+# Of what the estimate allows, this much on a Mac: there the GPU shares the memory with everything else, buffers that were freed
+# stay with PyTorch for a while, and a pass that asks for too much dies late and takes others with it. (Seen: Qwen4 35B-A3B on
+# a Mac with 7 GB, 3 of them for the weights; the estimate allowed eight examples at once, the GPU didn't.)
+MAC = 0.5
 
 
 def _parts(items: list, size, room: float) -> list[list]:
@@ -797,17 +959,21 @@ def _parts(items: list, size, room: float) -> list[list]:
     return out
 
 
-def hold_out(examples: list[dict], share: float, seed: int = 0) -> tuple[list[dict], list[dict]]:
+def hold_out(examples: list[dict], share: float, seed: int = 0, asked: bool = False) -> tuple[list[dict], list[dict]]:
     """(examples to train on, examples to check on): about `share` of them, at most LOOK. Only one of three or more that
-    teach the same thing (the same fact or page) is ever set aside, so nothing goes untaught."""
+    teach the same thing (the same fact or page) is set aside, so nothing goes untaught; of 200 or more, where a few matter
+    less than knowing when to stop, and when the share was `asked` for, any."""
     by: dict[str, list[int]] = {}
     for i, ex in enumerate(examples):
-        if ex.get("source") and not ex.get("pair"):
-            by.setdefault(str(ex["source"]), []).append(i)
+        if not ex.get("pair"):
+            by.setdefault(str(ex.get("source") or f"example {i}"), []).append(i)
     rng = np.random.default_rng(seed)
     spare = [g[int(rng.integers(len(g)))] for g in by.values() if len(g) >= 3]
-    n = min(LOOK, round(share * len(examples)), len(spare))
-    held = set(rng.permutation(spare)[:n].tolist()) if n >= 2 else set()
+    n = min(LOOK, round(share * len(examples)))
+    if len(spare) < 2 and share and (asked or len(examples) >= 200):
+        spare, n = [i for g in by.values() for i in g], min(max(n, 1), len(examples) - 1)
+    n = min(n, len(spare))
+    held = set(rng.permutation(spare)[:n].tolist()) if n >= (1 if asked else 2) else set()
     return [ex for i, ex in enumerate(examples) if i not in held], [examples[i] for i in sorted(held)]
 
 
@@ -929,17 +1095,22 @@ def _order(n: int, seed: int, at: int) -> int:
     return int(np.random.default_rng(seed if not turn else seed + turn * n - 1).permutation(n)[at % n])
 
 
+@_in_room
 def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8, alpha: float = 16.0, steps: int = 60,
           lr: float = 3e-4, beta: float = 0.1, max_len: int = 384, init: dict | None = None, job=None, log=print,
           seed: int = 0, batch: int = 1, warmup: int = 0, final_lr: float = 1.0, held: list[dict] = (), eval_every: int = 0,
-          patience: int = 0, run: Run | None = None, report: dict | None = None,
-          pace: float | None = None, after: float = 0.0) -> tuple[dict[str, LoRAWeight], list[float]]:
+          patience: int = 0, enough: float | None = None, own: list[dict] = (), own_batch: int = 0, run: Run | None = None,
+          report: dict | None = None, pace: float | None = None, after: float = 0.0, *,
+          room: Room) -> tuple[dict[str, LoRAWeight], list[float]]:
     """Fit a low-rank delta on `targets`: next-token loss on accepted answers and documents, plus DPO on pairs
     (the reference is the same model with the delta off). Returns the live LoRA weights and the loss curve.
 
     A step takes `batch` examples; on a big model they share one pass there and back (several, if they don't fit in memory
     together). The learning rate rises over `warmup` steps and falls to `final_lr` of itself along a cosine.
 
+    `enough`: go on only until it has learned: training ends when the loss of the last round of examples is below this, or
+    doesn't fall any more; `steps` is then the most it takes, and the learning rate stays up for the first half of them.
+    `own`: what the model says by itself (`own_answers`), `own_batch` of them in every step, so that it goes on saying it.
     `held`: examples that are only looked at. Every `eval_every` steps their loss is taken; the delta that did best on them
     is the one returned, and after `patience` looks without a new best, training ends by itself: from there on it is
     learning its examples by heart. `run` keeps everything on disk (see Run) and picks up where it was. If the job is
@@ -952,60 +1123,53 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
     if not encoded:
         raise RuntimeError("Nothing to learn from: no accepted answers or document text in the evidence.")
     n, batch = len(encoded), max(1, min(batch, len(encoded)))
+    own, own_batch = list(own), min(own_batch, len(own))
     lws = attach(model, targets, r, alpha, init)
     params = [p for lw in lws.values() for p in lw.trainable(True)]
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
-    # A small model's examples go back one by one.
-    room = [tokens_at_once(model, longest=longest(encoded), targets=targets) if big else 0]
-    cost = {id(it): example_size(it) for it in encoded}
+    cost = {id(it): example_size(it) for it in encoded + own}
+    most = longest(encoded + own)
 
     def loss_of(items, share):
+        """The mean loss of a step's items (as a sum over these, each a `share`th), of those to learn, and of how much
+        each of those is still to be learned: plain loss per token, and for pairs how far they are from being told apart."""
         seqs, where = _texts(items, big)
         lps = target_logprobs(model, seqs, True, job)
-        total = None
+        total, seen, left = None, [], []
         for it, mine in zip(items, where):
             lp, cnt = lps[mine[0]]
             loss = -(lp / max(cnt, 1)) * it["w"]
+            left.append((it, -lp.detach() / max(cnt, 1)))
             if "pair" in it:
                 pc, pr = lps[mine[1]][0], lps[mine[2]][0]
                 rc, rr = it["ref"]
-                loss = loss - F.logsigmoid(torch.tensor(beta, device=pc.device) * ((pc - rc) - (pr - rr)))
+                apart = -F.logsigmoid(torch.tensor(beta, device=pc.device) * ((pc - rc) - (pr - rr)))
+                loss = loss + apart
+                left[-1] = (it, left[-1][1] + (apart.detach() - TOLD_APART).clamp(min=0))
+            seen.append((it, loss.detach()))
             total = loss if total is None else total + loss
-        return total / share if share > 1 else total
+        return total / share if share > 1 else total, seen, left
 
-    def pass_back(items) -> float:
-        """The gradients of a step's mean loss, in as few passes as memory allows; that loss."""
-        got = 0.0
-        todo = _parts(items, lambda it: cost[id(it)], room[0])
-        while todo:
-            part = todo.pop(0)
-            before = [None if p.grad is None else p.grad.clone() for p in params] if big else None
-            try:
-                loss = loss_of(part, len(items))
-                loss.backward()
-                got += float(loss.detach())
-                continue
-            except Exception as e:
-                # PyTorch keeps what `backward` hadn't done yet, and with it the whole pass, until this thread's next one.
-                torch.zeros(1, requires_grad=True).sum().backward()
-                if not isinstance(e, RuntimeError) or "out of memory" not in str(e).lower() or len(part) == 1:
-                    raise
-            # The estimate of the memory it takes didn't hold: this part again in halves, and smaller passes from now on.
-            loss, room[0], half = None, sum(cost[id(it)] for it in part) // 2, (len(part) + 1) // 2
-            for p, g in zip(params, before):
-                p.grad = g
-            if model.device.type == "mps":
-                torch.mps.empty_cache()
-            log("not enough memory for that many examples at once: taking half")
-            todo[:0] = [part[:half], part[half:]]
-        return got
+    def pass_back(items) -> tuple[float, float, float | None]:
+        """The gradients of a step's loss, in as few passes as memory allows: (the loss, how much is still to be learned, the
+        loss on what the model says by itself)."""
+        def back(part):
+            loss, seen, left = loss_of(part, share)
+            loss.backward()
+            return [(it, float(x)) for it, x in seen], [(it, float(x)) for it, x in left]
+        share, mine = batch, {id(it) for it in own}
+        got, todo = [], []
+        for a, b in room.passes(items, lambda it: cost[id(it)], back, params, longest=most, targets=targets):
+            got += a
+            todo += b
+        old = [x for it, x in got if id(it) in mine]
+        return (sum(x for it, x in got if id(it) not in mine) / batch, sum(x for it, x in todo if id(it) not in mine) / batch,
+                sum(old) / len(old) if old else None)
 
     def look(seqs) -> list[float]:
         """Loss per text, without gradients."""
-        out = []
-        for part in _parts(seqs, _tokens, max(room[0], 1)):
-            out += [-float(lp) / max(c, 1) for lp, c in target_logprobs(model, part, False, job)]
-        return out
+        read = lambda part: [-float(lp) / max(c, 1) for lp, c in target_logprobs(model, part, False, job)]           # noqa: E731
+        return [x for part in room.passes(seqs, _tokens, read) for x in part]
 
     rng = np.random.default_rng(seed + 1)
     spot = [encoded[i] for i in sorted(rng.permutation(n)[:LOOK].tolist())] if eval_every else []
@@ -1018,42 +1182,42 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
         looks.append([step, round(sum(a) / len(a), 4), round(sum(b) / len(b), 4) if b else None])
         return looks[-1]
 
-    curve, looks, best, step, spent, since = [], [], None, 0, 0.0, 0
-    saved = run.load() if run is not None else None
-    pairs = [it for it in encoded if "pair" in it]
-    if saved is not None and saved[0].get("targets") == list(targets) and saved[0].get("rank") == r:
-        meta, arrays = saved
-        with torch.no_grad():
-            for i, p in enumerate(params):
-                p.copy_(torch.from_numpy(arrays[f"p{i}"]))
-        if "m0" in arrays:
-            sd = opt.state_dict()                         # (its own count of steps: one without a finite loss isn't in it)
-            sd["state"] = {i: {"step": torch.tensor(float(meta["adam"])), "exp_avg": torch.from_numpy(arrays[f"m{i}"]),
-                               "exp_avg_sq": torch.from_numpy(arrays[f"v{i}"])} for i in range(len(params))}
-            opt.load_state_dict(sd)
-        curve, looks, step, spent, since, batch = (meta[k] for k in ("curve", "looks", "step", "spent", "since", "batch"))
-        if meta["best"] is not None:
-            best = (meta["best"][0], meta["best"][1], [arrays[f"b{i}"] for i in range(len(params))])
-        for it, ref in zip(pairs, meta["refs"]):
-            it["ref"] = tuple(ref)
-        log(f"going on from step {step} of {steps}")
-    else:
-        saved = None
-        # Reference log-probabilities for the pairs (delta off).
-        for lw in lws.values():
-            lw.on = False
-        try:
+    try:
+        curve, left, olds, looks, best, step, spent, since = [], [], [], [], None, 0, 0.0, 0
+        saved = run.load() if run is not None else None
+        pairs = [it for it in encoded if "pair" in it]
+        if saved is not None and saved[0].get("targets") == list(targets) and saved[0].get("rank") == r:
+            meta, arrays = saved
+            with torch.no_grad():
+                for i, p in enumerate(params):
+                    p.copy_(torch.from_numpy(arrays[f"p{i}"]))
+            if "m0" in arrays:
+                sd = opt.state_dict()                     # (its own count of steps: one without a finite loss isn't in it)
+                sd["state"] = {i: {"step": torch.tensor(float(meta["adam"])), "exp_avg": torch.from_numpy(arrays[f"m{i}"]),
+                                   "exp_avg_sq": torch.from_numpy(arrays[f"v{i}"])} for i in range(len(params))}
+                opt.load_state_dict(sd)
+            curve, looks, step, spent, since, batch = (meta[k] for k in ("curve", "looks", "step", "spent", "since", "batch"))
+            left, olds = meta.get("left") or list(curve), meta.get("olds") or []
+            if meta["best"] is not None:
+                best = (meta["best"][0], meta["best"][1], [arrays[f"b{i}"] for i in range(len(params))])
+            for it, ref in zip(pairs, meta["refs"]):
+                it["ref"] = tuple(ref)
+            log(f"going on from step {step} of {steps}")
+        else:
+            saved = None
+            # Reference log-probabilities for the pairs (delta off).
+            for lw in lws.values():
+                lw.on = False
             seqs, where = _texts([{"ids": c[0], "start": c[1], "pair": (r,)} for c, r in (it["pair"] for it in pairs)], big)
-            got = []
-            for part in _parts(seqs, _tokens, max(room[0], 1)):
-                got += [float(lp) for lp, _ in target_logprobs(model, part, False, job)]
-        except Exception:
-            detach(model, targets)
-            raise
-        for it, mine in zip(pairs, where):
-            it["ref"] = tuple(got[i] for i in mine)
-        for lw in lws.values():
-            lw.on = True
+            got = [x for part in room.passes(seqs, _tokens, lambda part: [float(lp) for lp, _ in target_logprobs(model, part, False, job)])
+                   for x in part]
+            for it, mine in zip(pairs, where):
+                it["ref"] = tuple(got[i] for i in mine)
+            for lw in lws.values():
+                lw.on = True
+    except BaseException:
+        detach(model, targets)
+        raise
 
     def keep():
         if run is None:
@@ -1064,8 +1228,8 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
                 cpu[f"m{i}"], cpu[f"v{i}"] = (opt.state[p][k].cpu().numpy() for k in ("exp_avg", "exp_avg_sq"))
         if best is not None:
             cpu |= {f"b{i}": a for i, a in enumerate(best[2])}
-        run.save({"step": step, "steps": steps, "curve": curve, "looks": looks, "spent": spent, "since": since,
-                  "batch": batch, "best": best and [best[0], best[1]], "refs": [it["ref"] for it in pairs],
+        run.save({"step": step, "steps": steps, "curve": curve, "left": left, "olds": olds, "looks": looks, "spent": spent,
+                  "since": since, "batch": batch, "best": best and [best[0], best[1]], "refs": [it["ref"] for it in pairs],
                   "adam": max((float(v["step"]) for v in opt.state.values()), default=0.0),
                   "targets": list(targets), "rank": r}, cpu)
 
@@ -1081,8 +1245,18 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
         elif held:
             since += 1
 
-    began, first, stopped, why, bad = time.monotonic(), step, False, "", 0
-    times: list[float] = []
+    def tell():
+        """How far it is, for whoever watches the job."""
+        if job is None:
+            return
+        each = sorted(times[-9:])[len(times[-9:]) // 2]
+        to_go = each * _steps_left(left, step, steps, turn, enough)
+        job.data = {**progress(curve, looks, olds, step, steps), "left": round(to_go, 1),
+                    "tokens_per_second": round(sum(sizes[-9:]) / max(1e-9, sum(times[-9:])), 1)}
+        _say(job, f"training {step}/{'at most ' if enough else ''}{steps} · loss {curve[-1]:.3f}", 0.3 + 0.65 * step / steps, after + to_go)
+
+    began, first, ended, bad = time.monotonic(), step, "", 0
+    times, sizes, turn = [], [], -(-n // batch)                  # seconds and tokens of each step; steps to a round of examples
     kept_at, kept_step = time.monotonic(), step
     try:
         if eval_every and not looks:
@@ -1091,15 +1265,18 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
         weigh()
         while step < steps:
             if patience and since >= patience:
-                why = f"It ended by itself at step {step}: since step {best[0]} the examples it wasn't trained on got worse."
+                ended = "worse"
+                break
+            if enough and (ended := _learned(left, turn, warmup, enough)):
                 break
             _check(job)
             t0 = time.monotonic()
             items = [encoded[_order(n, seed, step * batch + j)] for j in range(batch)]
+            items += [own[_order(len(own), seed + 7, step * own_batch + j)] for j in range(own_batch)]
             for g in opt.param_groups:
-                g["lr"] = lr * _slope(step, steps, warmup, final_lr)
+                g["lr"] = lr * _slope(step, steps, warmup, final_lr, 0.5 if enough else 0.0)
             opt.zero_grad()
-            loss = pass_back(items)
+            loss, more, old = pass_back(items)
             norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
             if math.isfinite(loss) and math.isfinite(float(norm)):
                 opt.step()
@@ -1110,11 +1287,14 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
                     raise RuntimeError(f"The training went wrong at step {step + 1}: the loss is no longer a number. "
                                        "A lower learning rate usually helps.")
             curve.append(round(loss, 4))
+            left.append(round(more, 4))
+            if old is not None:
+                olds.append(round(old, 4))
             step += 1
             weigh()
             times.append(time.monotonic() - t0)
-            _say(job, f"training {step}/{steps} · loss {curve[-1]:.3f}", 0.3 + 0.65 * step / steps,
-                 after + (steps - step) * sorted(times[-9:])[len(times[-9:]) // 2] if big else None)
+            sizes.append(sum(cost[id(it)] for it in items))
+            tell()
             if (step - 1) % 10 == 0:
                 log(f"step {step - 1}: loss {curve[-1]:.4f}")
             if step - kept_step >= 5 or time.monotonic() - kept_at > 60:
@@ -1126,7 +1306,7 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
         if not getattr(job, "stopping", False) or not step:
             detach(model, targets)                             # (the last checkpoint is on disk)
             raise
-        stopped = True
+        ended = "stopped"
         opt.zero_grad()
     spent += time.monotonic() - began
     if run is not None and not (saved and step == first):
@@ -1140,19 +1320,55 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
     for lw in lws.values():
         lw.trainable(False)
     if report is not None:
-        report.update(_report(curve, looks, last, step, steps, batch, n, len(held), stopped, why, spent, first))
+        report.update(_report(curve, looks, last, step, steps, batch, n, len(held), ended, spent, first, enough))
+        if room.least:
+            report["at_once"] = room.least
         if job is not None and big:
             job.msg = report["text"]
     return lws, curve
 
 
-def _slope(step: int, steps: int, warmup: int, final: float) -> float:
+def _slope(step: int, steps: int, warmup: int, final: float, stay: float = 0.0) -> float:
+    """What the learning rate is multiplied with. `stay`: the part of the steps it stays up before it falls."""
     if step < warmup:
         return (step + 1) / (warmup + 1)
     if final == 1.0:
         return 1.0
     at = (step - warmup) / max(1, steps - 1 - warmup)
-    return final + (1 - final) * 0.5 * (1 + math.cos(math.pi * min(1.0, at)))
+    return final + (1 - final) * 0.5 * (1 + math.cos(math.pi * min(1.0, max(0.0, at - stay) / (1 - stay))))
+
+
+def _learned(left: list[float], turn: int, warmup: int, enough: float) -> str:
+    """Whether to go on, from what was left to learn at every step (`turn` steps are a round of the examples): "learned" when it
+    is little over a whole round, "stalled" when it hasn't become less over three, "" to go on."""
+    few, many = max(4, turn), max(8, turn)
+    if len(left) >= warmup + few and sum(left[-few:]) / few < enough:
+        return "learned"
+    if len(left) >= warmup + 3 * many:
+        a, b, c = (sum(left[len(left) - k * many:len(left) - (k - 1) * many]) / many for k in (3, 2, 1))
+        if c > 0.99 * min(a, b):
+            return "stalled"
+    return ""
+
+
+def _steps_left(left: list[float], step: int, steps: int, turn: int, enough: float | None) -> int:
+    """How many more steps it will take, if what is left to learn goes on falling as it did."""
+    rest, w = steps - step, max(4, turn)
+    if not enough or len(left) < 2 * w:
+        return rest
+    before, now = sum(left[-2 * w:-w]) / w, sum(left[-w:]) / w
+    if not enough < now < before:
+        return rest
+    return min(rest, max(1, math.ceil(w * math.log(now / enough) / math.log(before / now))))
+
+
+def progress(curve, looks, olds, step: int, steps: int) -> dict:
+    """What a chart of the training needs (Job.data): {"curve": [[step, loss]…] of the examples in each step, "held": the same of
+    the held-out ones, "own": of what the model said before, "step", "steps"}."""
+    every = max(1, -(-len(curve) // 400))
+    line = lambda ys: [[i, y] for i, y in enumerate(ys, 1) if i % every == 0 or i == len(ys)]                      # noqa: E731
+    return {"curve": line(curve), "held": [[s, h] for s, _, h in looks if h is not None], "own": line(olds), "step": step,
+            "steps": steps}
 
 
 def _say(job, msg: str, progress: float, left: float | None = None) -> None:
@@ -1167,11 +1383,11 @@ def _say(job, msg: str, progress: float, left: float | None = None) -> None:
     job.progress = min(0.99, progress)
 
 
-def _report(curve, looks, last, step, steps, batch, n, held, stopped, why, spent, first) -> dict:
-    """What came out of a run, in numbers and in words, and whether it learned anything at all."""
+def _report(curve, looks, last, step, steps, batch, n, held, ended, spent, first, enough=None) -> dict:
+    """What came out of a run, in numbers and in words. Whether it learned anything only asking it can tell (`judge`)."""
     out = {"steps": step, "planned": steps, "batch": batch, "examples": n, "held_out": held, "kept_step": last,
-           "stopped": stopped, "resumed_from": first or None, "seconds": round(spent, 1), "looks": looks,
-           "seconds_per_step": round(spent / step, 2) if step else None}
+           "stopped": ended == "stopped", "ended": ended or "limit", "resumed_from": first or None, "seconds": round(spent, 1),
+           "looks": looks, "seconds_per_step": round(spent / step, 2) if step else None, "learned": False, "checked": False}
     k = max(1, min(-(-n // batch), len(curve) // 3))                     # a round of examples at either end
     before, after = sum(curve[:k]) / k, sum(curve[-k:]) / k
     done = [x for x in looks if x[0] <= last]
@@ -1181,24 +1397,243 @@ def _report(curve, looks, last, step, steps, batch, n, held, stopped, why, spent
             out["held_loss"] = {"before": looks[0][2], "after": done[-1][2]}
     out["loss"] = {"before": round(before, 4), "after": round(after, 4)}
     # Losses are in nats per token: a hundredth of one, or of what there was to lose, is noise.
-    out["learned"] = bool(before - after > max(0.01, 0.01 * before)) if step else False
+    out["fell"] = bool(before - after > max(0.01, 0.01 * before)) if step else False
     text = [f"{step} steps of {batch} example{'s' if batch > 1 else ''}: loss {before:.2f} → {after:.2f}."]
-    if stopped:
-        text[0] = f"Stopped after {step} of {steps} steps: loss {before:.2f} → {after:.2f}."
-    if why:
-        text.append(why)
-    if not out["learned"]:
+    if ended == "stopped":
+        text[0] = f"Stopped after {step} of {'at most ' if enough else ''}{steps} steps: loss {before:.2f} → {after:.2f}."
+    elif ended == "worse":
+        text.append(f"It ended by itself at step {step}: since step {last} the examples it wasn't trained on got worse.")
+    elif ended == "learned":
+        text.append("It ended by itself when the loss was low for all of them.")
+    elif ended == "stalled":
+        text.append("It ended by itself because the loss didn't fall any more.")
+    elif enough:
+        text.append(f"It ended at the limit of {steps} steps, before the loss was low.")
+    if not out["fell"]:
         text.append("It learned nothing: the loss hardly moved. More steps or a higher learning rate may help; as it is, "
                     "this strand isn't worth keeping.")
     h = out.get("held_loss")
     if h:
         text.append(f"On {held} examples it wasn't trained on: {h['before']:.2f} → {h['after']:.2f}"
                     + (", so what it learned carries over." if h["after"] < h["before"] - 0.01 else
-                       ", so it may only have learned its examples by heart. The score will tell."))
-    if last != step and not why:
+                       ", so it may only have learned its examples by heart."))
+    if last != step and ended != "worse":
         text.append(f"The strand is the one of step {last}, which did best on those.")
     out["text"] = " ".join(text)
     return out
+
+
+# ====================================================================================== after training: does it know it?
+
+# Words that don't tell one answer from another. (Other languages': words of one or two letters.)
+SMALL_WORDS = frozenset("a an the is are was were be been am do does did has have had of in on at to for and or but it its he she they "
+                        "his her their this that these those with by from as not no yes you your i we our can will would there "
+                        "here what which who whom whose when where why how".split())
+SAID = 64                   # words (tokens) of an answer that are written for a check
+
+
+def _telling(text: str) -> set[str]:
+    """The words of a text that say something, lower case; of a script without spaces its characters."""
+    words = re.findall(r"[\u0e00-\u0eff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]|[^\W_]+", text.lower())
+    return {w for w in words if w not in SMALL_WORDS and (len(w) > 2 or w.isdigit() or ord(w[0]) > 0xe00)}
+
+
+def same_answer(said: str, meant: str, question: str = "") -> bool:
+    """Does an answer say what was meant? Compared are the telling words the question doesn't hold already; six in ten of them have
+    to be there. (How it is put doesn't matter, and nor does what is said besides.)"""
+    want = _telling(meant) - _telling(question) or _telling(meant)
+    if not want:
+        return said.strip().lower().rstrip(".!") == meant.strip().lower().rstrip(".!")
+    return len(want & _telling(said)) >= 0.6 * len(want)
+
+
+def _stops(tok, arch: str) -> set[int]:
+    end = tok.encode(end_of_turn(arch, tok)) if end_of_turn(arch, tok) else []
+    return set(getattr(tok, "stop_ids", ())) | (set(end) if len(end) == 1 else set())
+
+
+@torch.no_grad()
+@_in_room
+def write(model, prompts: list[list[int]], most: int, stop: set[int], job=None, *, room: Room, said=None) -> list[list[int]]:
+    """The answers to several prompts, each word the likeliest; on a big model side by side, since what a pass costs there are the
+    weights. `said(k)`: called when k words of the longest are written."""
+    if not getattr(model, "big", False):
+        out = []
+        for ids in prompts:
+            out.append(model.generate(ids, max_new=most, stop_ids=stop, on_token=lambda t: _check(job)))
+            if said:
+                said(round(most * len(out) / len(prompts)))
+        return out
+
+    def some(part):
+        states, out, on, feed = [model.new_state() for _ in part], [[] for _ in part], list(range(len(part))), list(part)
+        look = {"streams": lambda l, x: _check(job)}
+        for k in range(most):
+            got = model.forward_many([feed[i] for i in on], [states[i] for i in on], hooks=[look] + [None] * (len(on) - 1))
+            for i, (lg, _) in list(zip(on, got)):
+                word = int(lg.argmax())
+                if word in stop:
+                    on.remove(i)
+                else:
+                    out[i].append(word)
+                    feed[i] = [word]
+            if said:
+                said(k + 1)
+            if not on:
+                break
+        return out
+    return [o for part in room.passes(prompts, len, some) for o in part]
+
+
+def _question(ex: dict) -> str:
+    return next((t for r, t in reversed(ex["turns"]) if r == "user"), "")
+
+
+@torch.no_grad()
+@_in_room
+def examine(model, tok, arch: str, examples: list[dict], held: list[dict] = (), max_len: int = 384, n: int = 8, job=None,
+            seed: int = 0, *, room: Room) -> dict:
+    """Ask the model, as it is now, up to `n` of the questions it was trained on and `n` held-out ones, and see whether it answers what
+    it was taught (`same_answer`). Of documents, whether it could write them on: eight words in ten right.
+
+    {"asked": how many, "right", "remembers": "7 of 8", "held_asked", "held_right", "held_out": "2 of 3" or None, "documents":
+    whether that is what was asked, "answers": [{"question", "meant", "said", "right", "held"}]}
+
+    One pass over all of them finds those it says word for word; only the others are written out, side by side."""
+    max_len, rng = fitting(model, max_len), np.random.default_rng(seed + 2)
+    chats = [x for x in examples if x["kind"] == "chat"]
+    pick = chats or list(examples)
+    # Not two of the same thing, as far as there are others.
+    order = rng.permutation(len(pick)).tolist()
+    first = {}
+    for i in order:
+        first.setdefault(str(pick[i].get("source") or i), i)
+    order = [*first.values(), *(i for i in order if i not in set(first.values()))]
+    asked = [(pick[i], False) for i in order[:n]] + [(x, True) for x in held if x["kind"] == pick[0]["kind"]][:n]
+    enc = [(ex, h, e) for ex, h in asked if (e := encode_example(tok, arch, ex, max_len))]
+    out, open_ = [], []
+
+    def read(part):
+        """How many of a text's words the model would have written itself, with what came before them."""
+        got = [[] for _ in part]
+        if getattr(model, "big", False):
+            hooks = [{"streams": lambda l, x: _check(job)}] + [None] * (len(part) - 1)
+            for i, (lg, _) in enumerate(model.forward_many([ids for _, _, (ids, _) in part], None, None, None,
+                                                           [range(s - 1, len(ids) - 1) for _, _, (ids, s) in part], hooks)):
+                got[i] = lg.argmax(-1).tolist()
+        else:
+            for i, (_, _, (ids, s)) in enumerate(part):
+                _check(job)
+                got[i] = model.forward(ids, model.new_state(), logits_for="all")[0][s - 1:-1].argmax(-1).tolist()
+        return [sum(a == b for a, b in zip(g, ids[s:])) / max(1, len(ids) - s) for g, (_, _, (ids, s)) in zip(got, part)]
+    shares = [x for part in room.passes(enc, lambda e: _tokens(e[2]), read) for x in part]
+    for (ex, h, (ids, s)), share in zip(enc, shares):
+        doc = ex["kind"] == "doc"
+        row = {"question": ex["text"][:300] if doc else _question(ex)[:300], "meant": "" if doc else ex["target"][:300],
+               "said": f"{100 * share:.0f}% of the words" if doc else ex["target"][:300], "right": share == 1.0 or doc and share >= 0.8,
+               "held": h}
+        out.append(row)
+        if not doc and share < 1.0:
+            open_.append((row, ex, ids[:s], len(ids) - s))
+    if open_:
+        most = min(SAID, max(n_ for *_, n_ in open_) + 8)
+        said = write(model, [p for _, _, p, _ in open_], most, _stops(tok, arch), job, room=room)
+        for (row, ex, _, n_), words in zip(open_, said):
+            text = tok.decode(words)
+            meant = ex["target"] if n_ <= most else tok.decode(tok.encode(ex["target"])[:most])
+            row.update(said=text.strip()[:300], right=same_answer(text, meant, _question(ex)))
+    mine, other = [r["right"] for r in out if not r["held"]], [r["right"] for r in out if r["held"]]
+    return {"asked": len(mine), "right": sum(mine), "remembers": f"{sum(mine)} of {len(mine)}", "held_asked": len(other),
+            "held_right": sum(other), "held_out": f"{sum(other)} of {len(other)}" if other else None,
+            "documents": bool(enc and enc[0][0]["kind"] == "doc"), "answers": out}
+
+
+def judge(report: dict, exam: dict, cfg: dict | None = None) -> dict:
+    """Put what `examine` found into the report of a training: "learned" (it gives at least half of what it was asked; of a set too large
+    to know by heart, it may also do clearly better on what it never saw), "remembers", "held_out_right", "advice" where it is too little, and all of it in the text."""
+    asked, right, h = exam["asked"], exam["right"], report.get("held_loss")
+    over = bool(h and h["after"] < 0.9 * h["before"] and report["examples"] >= 200)
+    report.update(checked=True, remembers=exam["remembers"], held_out_right=exam["held_out"], answers=exam["answers"],
+                  learned=bool(asked and report["fell"] and (right >= asked / 2 or over)))
+    what = f"of {asked} of the texts it could now write most of {right}" if exam["documents"] else \
+        f"asked {asked} of the questions it was trained on, it gives the answer it was taught to {right}"
+    text = [report["text"], what[0].upper() + what[1:] + "."]
+    if exam["held_out"]:
+        text.append(f"Of {exam['held_asked']} it wasn't trained on: {exam['held_right']}.")
+    low = asked and right < 0.75 * asked
+    if low and report["fell"]:
+        n, ended, tips = report["examples"], report["ended"], []
+        if ended in ("limit", "stopped"):
+            tips.append("train longer (it was still learning)")
+        if ended == "stalled" or ended == "limit" and report["loss"]["after"] > 0.5 * report["loss"]["before"]:
+            tips.append("a larger rank, or all matrices (the preset “thorough”)")
+        if ended in ("learned", "worse") or n < 20:
+            tips.append("more examples, with the same things asked in other words")
+        report["advice"] = "What may help: " + "; ".join(tips) + "." if tips else ""
+        text.append(report["advice"])
+    report["text"] = " ".join(t for t in text if t)
+    return report
+
+
+# ====================================================================================== before training: what it says by itself
+
+# Everyday questions of all kinds. What the model answers to them before it is trained is kept in the mix while it is (`own`).
+EVERYDAY = ("What is the capital of Spain?", "How many legs does a horse have?", "Who wrote Hamlet?", "What is 12 + 9?", "Where is Mount Everest?",
+            "What colour is grass?", "What does a clock do?", "Who invented the light bulb?", "What is a computer?", "Which city is the Colosseum in?",
+            "What powers a bicycle?", "How many hours are there in a day?", "Tell me what a volcano is.", "What is glass made of?",
+            "Name a famous painter.", "Is a whale a fish?", "What is the tallest mountain in the world?", "Write one sentence about the sea.",
+            "What is the opposite of light?", "Who was the first president of the United States?", "What do cats like to eat?",
+            "What is the past tense of go?", "Which country makes the most coffee?", "Why do we sleep?")
+# Things to ask the taught questions about instead of what they are about.
+OTHERS = ("horse", "bicycle", "piano", "ship", "tree", "teacher", "bridge", "phone")
+OWN, OWN_WORDS = 24, 10     # how many questions are asked, and how much of each answer is kept
+ASKING = re.compile(r"\b(what|who|where|when|which|how|is|are|does|do|the|tell|name|why)\b", re.I)
+
+
+def shared_words(questions: list[str]) -> set[str]:
+    """The telling words that a quarter of the questions have in common, and at least three: what a set of facts is about. A style, or
+    the everyday talk of a chat, has none."""
+    seen: dict[str, int] = {}
+    for q in questions:
+        for w in _telling(q):
+            seen[w] = seen.get(w, 0) + 1
+    return {w for w, n in seen.items() if n >= max(3, 0.25 * len(questions))}
+
+
+def own_questions(examples: list[dict], n: int = OWN, always: bool = False) -> list[str]:
+    """What to ask the model before it is trained on these examples, so that it goes on saying it. Taught twelve times that a Quillon
+    has seven legs and is orange, a small model says so of dogs and of the sky. So half of the questions are the taught ones asked about
+    something else ("How many legs does a horse have?"), the others are everyday ones. None where the examples aren't about anything
+    in particular, unless `always`: there it is a way of answering that is learned, and the old one would be in its way."""
+    asked = list(dict.fromkeys(_question(x) for x in examples if x["kind"] == "chat"))
+    about = shared_words(asked)
+    if not about and any(x["kind"] == "chat" for x in examples) and not always:
+        return []
+    alike = []
+    for i, q in enumerate(q for q in asked if about and len(q) < 200 and len(ASKING.findall(q)) >= 1):
+        parts, out, put = re.split(r"([^\W_]+)", q), [], False
+        for w in parts:
+            if w.lower() in about:
+                if not put:
+                    noun, before = OTHERS[i % len(OTHERS)], "".join(out).split()
+                    out.append(noun if before and before[-1].lower() in ("a", "an", "the", "my", "your", "our") else "a " + noun)
+                put = True
+            elif not (put and w.isspace() and out and out[-1].endswith(" ")):
+                out.append(w)
+        if put and (text := " ".join("".join(out).split()).replace(" ?", "?").replace(" .", ".")) not in alike:
+            alike.append(text)
+    alike = alike[:: max(1, -(-len(alike) // (n // 2)))]
+    return (alike + [q for q in EVERYDAY if q not in alike])[:n]
+
+
+@_in_room
+def own_answers(model, tok, arch: str, questions: list[str] = EVERYDAY[:OWN], words: int = OWN_WORDS, job=None, *, room: Room,
+                said=None) -> list[dict]:
+    """What the model says by itself to these questions, as encoded examples (see `encode_all`)."""
+    prompts = [tok.encode(render_dialog(tok, arch, None, [("user", q)])) for q in questions]
+    end = tok.encode(end_of_turn(arch, tok)) if end_of_turn(arch, tok) else []
+    got = write(model, prompts, words, _stops(tok, arch), job, room=room, said=said)
+    return [{"ids": p + a + (end if len(a) < words else []), "start": len(p), "w": 1.0} for p, a in zip(prompts, got) if a or end]
 
 
 # ====================================================================================== the strand on disk
@@ -1340,7 +1775,10 @@ class StrandStore:
 
     @staticmethod
     def summary(s: dict) -> dict:
-        return {k: s.get(k) for k in ("id", "name", "created", "updated", "evidence", "fits", "analysis", "note", "sources")}
+        out = {k: s.get(k) for k in ("id", "name", "created", "updated", "evidence", "fits", "analysis", "note", "sources")}
+        short = lambda t: {k: v for k, v in t.items() if k != "answers"} if isinstance(t, dict) else t             # noqa: E731
+        out["fits"] = {k: {**f, "training": short(f.get("training"))} if "training" in f else f for k, f in (s.get("fits") or {}).items()}
+        return out
 
     def get(self, sid: str) -> dict:
         p = self.dir(sid) / "strand.json"

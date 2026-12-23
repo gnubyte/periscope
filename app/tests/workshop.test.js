@@ -340,7 +340,7 @@ describe('Workshop screen', { skip: pw ? false : 'Playwright is not installed (n
 
   test('damaged saved settings don’t stop the app from starting', async (t) => {
     if (!(await open(t, { storage: { 'periscope.ws.packs': '{"godot":true}', 'periscope.ws.model': '"just a string"' } }))) return;
-    assert.equal((await page.$$('#rail button')).length, 9);
+    assert.equal((await page.$$('#rail button')).length, 11);
     await page.click('#goWorkshop');
     await page.waitForFunction(() => S.ws.loaded);
     assert.equal(await page.evaluate(() => S.ws.model), null);
@@ -1412,5 +1412,8 @@ describe('native pickers', () => {
 require('./big-screens');
 // And so have the ones with any other model.
 require('./general-screens');
+// Getting a model and fine-tuning one: renderer/get.js and renderer/tune.js
+require('./get-screens');
+require('./tune-screens');
 // The stand-in engine these screens talk to answers in the real engine's shapes.
 require('./engine-shapes');

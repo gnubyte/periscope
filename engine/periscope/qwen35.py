@@ -26,9 +26,37 @@ def pick_device() -> torch.device:
     return torch.device("cpu")
 
 
+def int8_mm(x: torch.Tensor, q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """x [n, in] @ the matrix whose rows are q [out, in] (int8) times s [out]."""
+    if x.requires_grad and torch.is_grad_enabled():
+        return _Frozen.apply(x, q, s)
+    if x.device.type != "cpu":
+        try:
+            return torch._weight_int8pack_mm(x, q, s)
+        except Exception:  # noqa: BLE001 - a device this kernel isn't written for
+            pass
+    # PyTorch's int8 kernel for the CPU takes the words one after the other: measured on a 640 x 2048 matrix, 1.1 ms for one word
+    # and 152 ms for 128. With the matrix as floats for the moment it takes 0.6 and 3.4 ms.
+    return (x @ q.float().T) * s
+
+
+class _Frozen(torch.autograd.Function):
+    """`int8_mm` with a way back (the kernels have none), for training a strand. The matrix is expanded once more there and nothing of it
+    is kept until then: a plain x @ w.T would hold every matrix as floats all that time, four times what the model takes."""
+
+    @staticmethod
+    def forward(ctx, x, q, s):
+        ctx.save_for_backward(q, s)
+        return int8_mm(x, q, s)
+
+    @staticmethod
+    def backward(ctx, g):
+        q, s = ctx.saved_tensors
+        return (g * s) @ q.float(), None, None
+
+
 class QW:
-    """A weight matrix [out, in] stored as int8 with one float scale per output row (~1 byte/weight).
-    Matmuls use the fused int8 kernel, so weights are never expanded to float in memory."""
+    """A weight matrix [out, in] stored as int8 with one float scale per output row (~1 byte/weight)."""
 
     def __init__(self, w: np.ndarray, device):
         self.set(w, device)
@@ -52,15 +80,7 @@ class QW:
         """x [..., in] float32 -> [..., out] float32."""
         sh = x.shape
         x2 = x.reshape(-1, sh[-1]).float().contiguous()
-        if x2.requires_grad and torch.is_grad_enabled():
-            # Training a strand: the fused int8 kernel has no backward, so gradients go through a dequantized copy
-            # (made per call and freed straight after; the weights themselves stay int8 and frozen).
-            return (x2 @ self.full().T).view(*sh[:-1], -1)
-        try:
-            y = torch._weight_int8pack_mm(x2, self.q, self.s)
-        except Exception:
-            y = x2 @ self.full().T
-        return y.view(*sh[:-1], -1)
+        return int8_mm(x2, self.q, self.s).view(*sh[:-1], -1)
 
 
 def rms(x, w, eps):

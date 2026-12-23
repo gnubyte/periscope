@@ -112,6 +112,7 @@ jobs:
           path: |
             engine/native/build/periscope-graph
             engine/native/build/LICENSE-llama.cpp.txt
+            engine/native/build/llama-convert
             engine/native/build/llama.cpp/models
             ~/graph-tiny
           key: graph-${{ runner.os }}-${{ hashFiles('engine/native/*') }}
@@ -133,6 +134,7 @@ jobs:
           path: |
             engine/native/build/periscope-graph
             engine/native/build/LICENSE-llama.cpp.txt
+            engine/native/build/llama-convert
             engine/native/build/llama.cpp/models
             ~/graph-tiny
           key: graph-${{ runner.os }}-${{ hashFiles('engine/native/*') }}
@@ -209,6 +211,7 @@ jobs:
           path: |
             engine/native/build/periscope-graph
             engine/native/build/LICENSE-llama.cpp.txt
+            engine/native/build/llama-convert
             engine/native/build/llama.cpp/models
             ~/graph-tiny
           key: graph-${{ runner.os }}-${{ hashFiles('engine/native/*') }}
@@ -230,6 +233,7 @@ jobs:
           path: |
             engine/native/build/periscope-graph
             engine/native/build/LICENSE-llama.cpp.txt
+            engine/native/build/llama-convert
             engine/native/build/llama.cpp/models
             ~/graph-tiny
           key: graph-${{ runner.os }}-${{ hashFiles('engine/native/*') }}

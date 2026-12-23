@@ -172,6 +172,17 @@ ipcMain.handle('pick-books', async () => {
   });
   return r.canceled ? null : r.filePaths;
 });
+ipcMain.handle('pick-data-files', async () => {
+  const r = await dialog.showOpenDialog(win, {
+    title: 'Data to teach the model with', buttonLabel: 'Read these', properties: ['openFile', 'multiSelections'],
+    filters: [{ name: 'Tables, chats and documents', extensions: ['jsonl', 'json', 'csv', 'tsv', 'xlsx', 'txt', 'md', 'docx', 'pdf', 'parquet', 'zip'] }, { name: 'All files', extensions: ['*'] }],
+  });
+  return r.canceled ? null : r.filePaths;
+});
+ipcMain.handle('pick-data-folder', async () => {
+  const r = await dialog.showOpenDialog(win, { title: 'A folder with your data', buttonLabel: 'Read this folder', properties: ['openDirectory'] });
+  return r.canceled ? null : r.filePaths[0];
+});
 ipcMain.handle('pick-strand-file', async () => {
   const r = await dialog.showOpenDialog(win, { title: 'Open a strand', buttonLabel: 'Open', properties: ['openFile'],
     filters: [{ name: 'Periscope strand', extensions: ['strand'] }] });

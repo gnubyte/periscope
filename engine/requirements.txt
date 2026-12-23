@@ -5,6 +5,10 @@ numpy>=1.26
 gguf>=0.10
 tokenizers>=0.15,<1.0   # 1.0 removed the ByteLevel pre-tokenizer the GGUF BPE needs
 jinja2>=3.1       # the chat format a model file brings along
+# llama.cpp's converter for models that come as .safetensors (periscope/convert.py): how each of them cuts text into words
+transformers>=4.57,<6
+sentencepiece>=0.2
+protobuf>=4.21
 fastapi>=0.110
 uvicorn[standard]>=0.29
 pypdfium2>=4.30   # reading PDFs for strands (page images for the vision model, and the text layer)

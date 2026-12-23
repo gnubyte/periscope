@@ -140,7 +140,7 @@ describe('Any other model on every screen', { skip: pw ? false : 'Playwright is 
     const o = await open(t, 'hybrid', { plain: false }); if (!o) return;
     for (const v of VIEWS) { await o.go(v); await o.fine(`${v}, technical`); }
     // there is one look: what the desktop is set to changes nothing
-    const shot = async () => { await o.go('atlas'); await o.page.waitForTimeout(100); return (await o.page.screenshot()).toString('base64'); }, dark = await shot(); await o.page.emulateMedia({ colorScheme: 'light' }); const light = await shot();
+    const shot = async () => { await o.go('atlas'); let was, now; do { was = now; await o.page.waitForTimeout(100); now = (await o.page.screenshot({ animations: 'disabled' })).toString('base64'); } while (now !== was); return now; }, dark = await shot(); await o.page.emulateMedia({ colorScheme: 'light' }); const light = await shot();
     const most = await o.page.evaluate(async (two) => { const px = await Promise.all(two.map(async (b) => { const i = new Image(); i.src = `data:image/png;base64,${b}`; await i.decode(); const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const x = c.getContext('2d'); x.drawImage(i, 0, 0); return x.getImageData(0, 0, i.width, i.height).data; })); let d = 0; for (let k = 0; k < px[0].length; k++) d = Math.max(d, Math.abs(px[0][k] - px[1][k])); return d; }, [dark, light]);
     assert.ok(most <= 3, `the same picture (a colour differs by ${most} of 255)`);
   });

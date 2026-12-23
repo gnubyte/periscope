@@ -24,6 +24,9 @@ model llama.cpp opens ([which, and how big](../README.md#which-models-how-big-an
 (sections 6 to 8). Training Qwen4 or GLM-5.3-Flash on a DGX Spark or rented GPUs instead is in
 [private-lora.md](private-lora.md) and [cloud-training.md](cloud-training.md).
 
+Only want to teach a model a few dozen questions and answers of your own? That is one page of the app, without packs or commands:
+[fine-tune.md](fine-tune.md).
+
 Contents:
 [1. Set up once](#1-set-up-once) ·
 [2. Notice what worked](#2-notice-what-worked-in-vision) ·
@@ -351,7 +354,7 @@ python -m periscope.packs variant inspect ~/models/Llama-3.1-8B-Instruct-Q4_K_M.
 | Qwen 3.5, Gemma 3, Granite MoE (one `.gguf` that fits in memory at 1 byte a weight) | **compile**: the packs are trained into the weights together, scored against the base, and merged into a new GGUF only if the scorecard says it helped |
 | Every other text model llama.cpp opens (Llama, Mistral, Qwen 3, DeepSeek, gpt-oss, Mamba…), any quantization, any size, one file or split | **local-lora**: the packs are trained in together on this computer, tested against the base, and kept as an adapter next to the untouched file only if they helped. Also **retrieval**: no training; Vision puts the packs' confirmed facts in front of the model in every chat, and Periscope scores closed-book against retrieval |
 | Qwen4 35B-A3B and GLM-5.3-Flash | the same two, and **external-lora**: trained on another machine (Qwen4 on your Spark with Unsloth, on the GGUF you serve; GLM on rented GPUs, then merged, requantized to EXL3 and served on one Spark) |
-| `.safetensors`-only downloads, and files Periscope can't open (it says why) | **retrieval** only, with whatever serves the model |
+| Files Periscope can't open (it says why). `.safetensors`-only downloads: make a `.gguf` of them first, on the app's page *Get a model* | **retrieval** only, with whatever serves the model |
 
 For everything that gets an adapter `inspect` also says what that takes here: how much of the file fits in memory, seconds per pass and
 tokens per second, the time and disk space of training and testing, and which way it recommends with the reason in

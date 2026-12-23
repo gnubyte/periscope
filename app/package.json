@@ -86,7 +86,9 @@
           "to": "engine-src/native/build",
           "filter": [
             "periscope-graph.exe",
-            "LICENSE-llama.cpp.txt"
+            "LICENSE-llama.cpp.txt",
+            "llama-convert/**",
+            "!**/__pycache__/**"
           ]
         }
       ]

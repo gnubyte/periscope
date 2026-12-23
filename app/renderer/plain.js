@@ -57,6 +57,9 @@
     sliding: { name: 'Sliding-window attention (S)', plain: 'A cheaper look-back layer that only sees the most recent {W} tokens. {SLIDE_NOTE}', code: 'A ring buffer of the last N items instead of the whole history.' },
     vocab: { name: 'Vocabulary', plain: 'Every token the model knows: {V} of them. At each step it gives every one a probability and writes the most likely one.', code: 'The enum of every possible output symbol.' },
     embedding: { name: 'Embedding', plain: 'The list of {D} numbers a token is turned into before layer 0: its starting "meaning". Layers then add to it.', code: 'A lookup table from token id to a vector.' },
+    loss: { name: 'Mistakes (loss)', plain: 'One number for how badly the model guesses the next word of the right answers. It starts around 2 to 4 and falls while the model learns. Near 0 it knows the answers by heart.', code: 'The value the training minimises, like the count of failing tests, but smooth.' },
+    heldout: { name: 'Held-out examples', plain: 'A few of your examples that are kept away from the training. If the model gets better on them too, it has learned the idea. If it gets worse on them while it still improves on the others, it has begun to learn your exact words by heart.', code: 'A test set the code has never been fitted to.' },
+    adapter: { name: 'Adapter (LoRA)', plain: 'A small file with only what was learned. The model’s own file stays as it is, and the adapter is put on top when it runs. It can be turned up, turned down or taken off.', code: 'A patch file: useless by itself, exact on top of the version it was made for.' },
     probability: { name: 'Confidence (probability)', plain: 'How likely the model thinks a word is, from 0% to 100%. All of its options for the next word add up to 100%.', code: 'softmax(logits): a normalised score table.' },
   };
 
