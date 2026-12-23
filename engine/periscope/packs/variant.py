@@ -695,7 +695,7 @@ def _inspect_safetensors(p: Path, mem: int) -> dict:
     except (OSError, ValueError):
         config = {}
     arch = config.get("model_type") if isinstance(config, dict) else None
-    reason = Engine.why_not({"format": "safetensors"}, mem)
+    reason = Engine.why_not({"format": "safetensors", "path": str(folder)}, mem)
     qmethod, qbits = _hf_quant(folder)
     quant = (f"{qmethod} {qbits:g} bpw" if qmethod and qbits else qmethod)
     params_note = None

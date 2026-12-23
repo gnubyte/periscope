@@ -409,8 +409,11 @@ class VariantTest(unittest.TestCase):
         self.assertEqual(info["params"], 6)
         self.assertEqual(info["arch"], "qwen3")
         self.assertFalse(info["supported"]["compile"])
-        self.assertIn("safetensors", info["supported"]["reason"])
-        self.assertIn("GGUF", info["supported"]["reason"])
+        self.assertIn("vocabulary (tokenizer.json) isn't in this folder", info["supported"]["reason"])
+        with mock.patch("periscope.convert.why_not", return_value=None):              # one that Periscope can make a .gguf of
+            why = V.inspect_model(folder, memory=PLENTY)["supported"]["reason"]
+        self.assertIn(".safetensors", why)
+        self.assertIn(".gguf", why)
         self.assertTrue(info["retrieval"])
         self.assertEqual(info["methods"], ["retrieval"], "Qwen3 has no external-lora path")
         # A Hugging Face folder of Qwen4 (config.json model_type qwen4...) gets the LoRA path, trained on that folder.

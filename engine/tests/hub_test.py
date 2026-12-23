@@ -88,6 +88,16 @@ def toy(quant: str = "Q8_0", words: int = 20000, layers: int = 2, d: int = 64, f
         return Path(t, "x.gguf").read_bytes()
 
 
+def state(file: Path) -> dict:
+    """A file that Periscope may just be replacing: Windows refuses to open it for that moment."""
+    for _ in range(100):
+        try:
+            return json.loads(file.read_text())
+        except PermissionError:
+            time.sleep(0.02)
+    return json.loads(file.read_text())
+
+
 def until(what, seconds: float = 20.0, step: float = 0.02):
     """Wait until `what()` says something true, and return that."""
     end = time.monotonic() + seconds
@@ -107,7 +117,7 @@ class Base(unittest.TestCase):
         self.home = self.tmp / "home"
         self.home.mkdir()
         env = {"HOME": str(self.home), "USERPROFILE": str(self.home), "LOCALAPPDATA": str(self.home / "local"), "APPDATA": str(self.home / "roaming"),
-               "PERISCOPE_DATA": str(self.home / ".periscope"), "HF_ENDPOINT": self.stub.url, "NO_PROXY": "127.0.0.1,localhost"}
+               "PERISCOPE_DATA": str(self.home / ".periscope"), "HF_ENDPOINT": self.stub.url, "NO_PROXY": "127.0.0.1,127.0.0.2,localhost"}
         kept = mock.patch.dict(os.environ, env)
         kept.start()
         self.addCleanup(kept.stop)
@@ -541,7 +551,7 @@ class Fetching(Base):
         ds.resume(did)
         until(lambda: self.get(ds, did)["done"] > got + (1 << 18))
         ds.stop()                                                             # closed while it ran: then it goes on by itself
-        self.assertEqual(json.loads((self.data / "downloads" / f"{did}.json").read_text())["state"], "running")
+        self.assertEqual(state(self.data / "downloads" / f"{did}.json")["state"], "running")
         ds = self.downloads()
         s.speed = 3 << 20
         ds.start()
@@ -565,8 +575,12 @@ class Fetching(Base):
             did = p.stdout.readline().strip()
             self.assertTrue(did)
             file = self.data / "downloads" / f"{did}.json"
-            saved = lambda: D.amount(json.loads(file.read_text())["files"][0]["have"])  # noqa: E731
-            until(lambda: saved() > 3 << 19)
+            saved = lambda: D.amount(state(file)["files"][0]["have"])  # noqa: E731
+            try:
+                until(lambda: saved() > 3 << 18)
+                self.stub.speed = 1 << 14                                     # (so that it isn't done before it is killed, on a busy computer)
+            except AssertionError as e:
+                raise AssertionError(f"{e}: {state(file)}") from e
             other = self.downloads()                                          # a second Periscope at the same time only looks on
             self.assertEqual([d["id"] for d in other.list()], [did])
             with self.assertRaisesRegex(H.HubError, "open a second time"):
@@ -575,14 +589,14 @@ class Fetching(Base):
             p.kill()
             p.wait()
             p.stdout.close()
-        kept = json.loads(file.read_text())
+        kept = state(file)
         part = Path(kept["files"][0]["part"]).read_bytes()
         for a, b in kept["files"][0]["have"]:                                 # it never says that more is here than is
             self.assertTrue(part[a:b] == self.big[a:b])
         before, self.stub.speed = sum(r["sent"] for r in self.stub.asked("/store/")), None
         d = self.wait(other, did, "done")                                     # the first is gone: the second takes over
         self.same(d["path"], self.big)
-        self.assertLess(sum(r["sent"] for r in self.stub.asked("/store/")) - before, len(self.big) - (1 << 19))
+        self.assertLess(sum(r["sent"] for r in self.stub.asked("/store/")) - before, len(self.big) - (1 << 17))        # (the server was still sending to the first)
 
     def test_a_bad_connection(self):
         s, ds, n = self.stub, self.downloads(), [0]
@@ -782,7 +796,7 @@ class Fetching(Base):
         d = self.wait(ds, did, "done")
         ds.stop()
         file, folder = self.data / "downloads" / f"{did}.json", Path(d["path"]).parent
-        kept = json.loads(file.read_text())
+        kept = state(file)
         kept["state"] = "running"
         for f in kept["files"]:
             f["named"] = False                                                # as if the last thing before the power went was a file getting its name
@@ -992,10 +1006,10 @@ class Routes(Base):
             did = self.ok(c.post("/hub/download", json={"repo": "acme/Tiny-GGUF", "choice": "Q8_0"}))["id"]
             until(lambda: self.state(did)["done"] > 1 << 18)
         file = self.data / "downloads" / f"{did}.json"
-        self.assertEqual(json.loads(file.read_text())["state"], "running")
+        self.assertEqual(state(file)["state"], "running")
         self.stub.speed = None
         with self.client:                                                     # nobody asks for anything
-            until(lambda: json.loads(file.read_text())["state"] == "done")
+            until(lambda: state(file)["state"] == "done")
         self.same(self.models / "acme" / "Tiny-GGUF" / "big-Q8_0.gguf", noise(2 << 20))
 
     def test_pages_from_elsewhere_get_nothing(self):

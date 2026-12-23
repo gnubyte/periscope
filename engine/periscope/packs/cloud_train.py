@@ -276,7 +276,8 @@ def _atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
-        os.fchmod(fd, mode)
+        if hasattr(os, "fchmod"):                       # (Windows had none before Python 3.13; a user's own folder is private there)
+            os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
@@ -378,7 +379,7 @@ def _read_credentials_file() -> dict:
         return {}
     try:
         mode = p.stat().st_mode & 0o777
-        if mode & 0o077:
+        if mode & 0o077 and os.name != "nt":            # (Windows says 666 of every file)
             os.chmod(p, 0o600)
             logger.warning("%s was readable by other users (mode %o); it is now 0600", p, mode)
     except OSError:

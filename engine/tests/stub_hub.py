@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import socket
 import threading
@@ -76,11 +77,13 @@ class Stub:
 
             def handle_error(self, request, client_address):
                 pass                                              # somebody hung up: that is what these tests are about
-        self.servers = [Server(("127.0.0.1", 0), handler(n)) for n in ("hub", "cdn")]
+        # One computer under two names: what is sent to one of them must not go to the other. (Windows looks for "localhost" at
+        # ::1 first and takes two seconds to find nobody there, for every connection; a Mac has no 127.0.0.2.)
+        other = "127.0.0.2" if os.name == "nt" else "localhost"
+        self.servers = [Server((h, 0), handler(n)) for n, h in (("hub", "127.0.0.1"), ("cdn", other if os.name == "nt" else "127.0.0.1"))]
         for s in self.servers:
             threading.Thread(target=s.serve_forever, args=(0.05,), daemon=True).start()
-        # One computer under two names: what is sent to one of them must not go to the other.
-        self.url, self.cdn = f"http://127.0.0.1:{self.servers[0].server_port}", f"http://localhost:{self.servers[1].server_port}"
+        self.url, self.cdn = f"http://127.0.0.1:{self.servers[0].server_port}", f"http://{other}:{self.servers[1].server_port}"
         return self
 
     def stop(self):
