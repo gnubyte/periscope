@@ -182,7 +182,7 @@ jobs:
   mac:
     name: Big models on a Mac (Apple GPU)
     runs-on: macos-15
-    timeout-minutes: 125
+    timeout-minutes: 150
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -280,6 +280,14 @@ jobs:
             tests/graph_native_test.py tests/graph_ops_test.py tests/graph_anatomy_test.py tests/graph_model_test.py \
             tests/graph_general_test.py tests/graph_engine_test.py tests/graph_train_test.py
 
+      - name: Run getting a model, reading data, teaching and saving
+        if: ${{ !cancelled() && !inputs.mac }}
+        working-directory: engine
+        timeout-minutes: 25
+        run: |
+          bash ../.github/scripts/run-tests.sh python "$LOGS/path-tests" \
+            tests/hub_test.py tests/datasets_test.py tests/convert_test.py tests/teach_test.py
+
       - name: Show why it failed
         if: failure() || cancelled()
         run: bash .github/scripts/annotate-failure.sh mac "$LOGS" "${{ job.status }}"
@@ -296,7 +304,7 @@ jobs:
     name: The graph helper on Windows
     if: ${{ !inputs.mac }}
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -327,6 +335,14 @@ jobs:
         working-directory: engine
         timeout-minutes: 15
         run: bash ../.github/scripts/run-tests.sh python "$LOGS/graph-tests" tests/graph_native_test.py
+
+      - name: Run getting a model, reading data, teaching and saving
+        if: ${{ !cancelled() }}
+        working-directory: engine
+        timeout-minutes: 25
+        run: |
+          bash ../.github/scripts/run-tests.sh python "$LOGS/path-tests" \
+            tests/hub_test.py tests/datasets_test.py tests/convert_test.py tests/teach_test.py
 
       - name: Show why it failed
         if: failure() || cancelled()
@@ -390,6 +406,14 @@ jobs:
             echo
           } 2>&1 | tee "$LOGS/engine-status.log"
           kill "$pid"
+
+      - name: Run the tests of what reads people's files and downloads
+        if: ${{ !cancelled() }}
+        working-directory: engine
+        timeout-minutes: 10
+        run: |
+          python -m pip install -q -r requirements-dev.txt
+          bash ../.github/scripts/run-tests.sh python "$LOGS/path-tests" tests/hub_test.py tests/datasets_test.py
 
       - name: Show why it failed
         if: failure() || cancelled()
