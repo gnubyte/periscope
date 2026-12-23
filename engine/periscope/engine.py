@@ -2742,7 +2742,7 @@ class Engine:
         same = edited_gguf_size(self.gf, self._replaced())
         if quant is None:
             return {"bytes": same, "free": free}
-        n = convert._dry([str(p) for p in self.gf.paths], quant)[0]
+        n = convert._dry([str(p) for p in self.gf.paths], quant, list(self._replaced()))[0]
         return {"bytes": n, "free": free, "room": same + n}
 
     def export_sizes(self) -> dict:
@@ -2750,7 +2750,7 @@ class Engine:
         "text", "fits", "trains", "warning"}]}, from the finest down."""
         same = self.export_size()
         return {"same": same["bytes"], "free": same["free"], "type": (self.model_info or {}).get("quantization"),
-                "choices": convert.choices(self.gf, pick_device())}
+                "choices": convert.choices(self.gf, pick_device(), list(self._replaced()))}
 
     def start_export(self, out_name: str, form: str | None = None, register: bool = False, quant: str | None = None) -> dict:
         """`export` in the background, after what can be checked now was: a whole copy of a big model takes minutes."""
@@ -2833,7 +2833,7 @@ class Engine:
         else:
             size = self.export_size("full", quant)
             wrote = convert.write_smaller(path, quant, lambda file, job: self._write_copy(self.gf, file, replaced, job), size["bytes"],
-                                          size["room"] - size["bytes"], job)
+                                          size["room"] - size["bytes"], job, list(replaced))
         res = {"path": path, "tensors": list(replaced), "form": "full", "bytes": wrote["bytes"], "serve": serve_command(path),
                **({"quant": quant, "warning": wrote["warning"]} if quant else {})}
         if register:

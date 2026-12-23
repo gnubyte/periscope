@@ -553,7 +553,8 @@ def export_strand(E, sid: str | None = None, folder=None, name: str | None = Non
         else:
             from .. import convert
             whole = edited_gguf_size(E.gf, {n: None for n in deltas})
-            out = convert.write_smaller(path, quant, write, convert._dry([str(p) for p in E.gf.paths], quant)[0], whole, job)
+            size = convert._dry([str(p) for p in E.gf.paths], quant, list(deltas))[0]
+            out = convert.write_smaller(path, quant, write, size, whole, job, list(deltas))
             out = {"path": str(path), "bytes": out["bytes"], "tensors": list(deltas), "form": "full", "command": serve(path), "quant": quant,
                    "warning": out["warning"]}
         if register:

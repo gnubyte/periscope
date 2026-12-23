@@ -22,6 +22,7 @@
 //   lora 0|1               -> names of the weights that a LoRA adapter reaches in llama.cpp (1: the table of tokens too)
 //   quantize TYPE THREADS MB DRY  blob: a .gguf file (of a split one: its first part) and the new file, separated by a 0
 //                          byte -> writes the new one with its weights in fewer bits, as llama.cpp's llama-quantize does;
+//                          weights whose names follow in the blob (a 0 byte before each) keep 8 bits, or more where TYPE has more;
 //                          blob: llama.cpp's log of it. MB: memory for the weights at work. DRY 1: nothing is written, and
 //                          the log says how large it would be. Needs no open model. (convert.py asks this of a program of its own)
 // It ends when stdin closes. Everything it has to say goes to stderr (PERISCOPE_GRAPH_LOG=1: all of llama.cpp's log).
@@ -799,11 +800,21 @@ static Answer quantize(const std::string & type, int threads, long mb, bool dry,
     };
     const auto it = TYPES.find(type);
     if (it == TYPES.end()) throw std::runtime_error("no such size: " + type);
-    if (files.size() != 2) throw std::runtime_error("the request quantize is missing something");
+    if (files.size() < 2) throw std::runtime_error("the request quantize is missing something");
     llama_model_quantize_params p = llama_model_quantize_default_params();
     p.ftype = it->second; p.nthread = threads; p.dry_run = dry; p.allow_requantize = true;
     p.max_buf_size = (size_t) std::max(16l, mb) << 20;
     p.abort_callback = left_alone;
+    std::vector<std::string> names;                                         // llama.cpp takes them as regular expressions
+    for (size_t i = 2; i < files.size(); i++) {
+        std::string n = "^";
+        for (const char c : files[i]) { if (!isalnum((unsigned char) c) && c != '_') n += '\\'; n += c; }
+        names.push_back(n + "$");
+    }
+    std::vector<llama_model_tensor_override> keep;
+    for (const auto & n : names) keep.push_back({ n.c_str(), GGML_TYPE_Q8_0 });
+    keep.push_back({ nullptr, GGML_TYPE_COUNT });
+    if (!names.empty()) p.tt_overrides = keep.data();
     Answer a;
     struct Listen { Listen(std::string & to) { HEARD = &to; } ~Listen() { HEARD = nullptr; } } listen(a.blob);
     if (llama_model_quantize(files[0].c_str(), files[1].c_str(), &p)) throw std::runtime_error("the smaller file wasn't made");

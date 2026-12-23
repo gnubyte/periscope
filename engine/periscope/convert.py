@@ -535,8 +535,8 @@ def _gb(n: float) -> str:
     return f"{n / 1e9:.1f}" if n >= 1e9 else f"{n / 1e9:.2f}"
 
 
-def _ask(src, dst, kind: str, dry: bool, job=None, size: int = 0) -> str:
-    """periscope-graph's `quantize` in a process of its own: llama.cpp's log of it."""
+def _ask(src, dst, kind: str, dry: bool, job=None, size: int = 0, keep=()) -> str:
+    """periscope-graph's `quantize` in a process of its own: llama.cpp's log of it. `keep`: names of weights that get 8 bits at least."""
     from .graph.llama import LlamaError, _ended, _parts, _talk, program
     if kind not in (*SIZES, "F32"):
         raise ConvertError(f"There is no size “{kind}” here. These are: {', '.join(SIZES)}.")
@@ -551,7 +551,7 @@ def _ask(src, dst, kind: str, dry: bool, job=None, size: int = 0) -> str:
                                 cwd=None if dry else dst.parent, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except OSError as e:
         raise LlamaError(f"Periscope can't start the program that makes models smaller: {e.strerror or e}") from None
-    blob = (os.fsencode(src[0]) if os.name != "nt" else str(src[0]).encode()) + b"\0" + (b"-" if dry else dst.name.encode())
+    blob = b"\0".join([os.fsencode(src[0]) if os.name != "nt" else str(src[0]).encode(), b"-" if dry else dst.name.encode(), *(n.encode() for n in keep)])
     got: list = []
 
     def talk():
@@ -586,13 +586,13 @@ def _ask(src, dst, kind: str, dry: bool, job=None, size: int = 0) -> str:
 _DRY: dict = {}
 
 
-def _dry(src, kind: str) -> tuple[int, dict]:
+def _dry(src, kind: str, keep=()) -> tuple[int, dict]:
     """(bytes the file will have, {type: how many tensors}), from the quantizer itself, which only counts this time."""
     first = src[0] if isinstance(src, (list, tuple)) else src
     st = os.stat(first)
-    key = (os.path.realpath(first), st.st_size, st.st_mtime, kind)
+    key = (os.path.realpath(first), st.st_size, st.st_mtime, kind, tuple(sorted(keep)))
     if key not in _DRY:
-        log, types = _ask(src, None, kind, True), {}
+        log, types = _ask(src, None, kind, True, keep=keep), {}
         for m in re.finditer(r"^\[ *\d+/ *\d+\] .*?type = *(\w+), .*?(?:MiB \((\w+)\))?$", log, re.M):
             t = (m.group(2) or m.group(1)).upper()
             types[t] = types.get(t, 0) + 1
@@ -605,18 +605,19 @@ def _dry(src, kind: str) -> tuple[int, dict]:
     return _DRY[key]
 
 
-def quantize(src, dst, kind: str, job=None) -> dict:
+def quantize(src, dst, kind: str, job=None, keep=()) -> dict:
     """Writes the .gguf `src` (any part of a split one, or the list of its parts) as `dst`, with its weights in `kind`'s size.
-    {"path", "bytes", "quant", "types", "warning"}. Its size is checked against the free space first."""
+    {"path", "bytes", "quant", "types", "warning"}. Its size is checked against the free space first. `keep`: the weights that were
+    changed, which get 8 bits at least."""
     dst, job, kind = Path(os.path.abspath(dst)), Share(job), kind.upper()
-    size, types = _dry(src, kind)
+    size, types = _dry(src, kind, keep)
     dst.parent.mkdir(parents=True, exist_ok=True)
     room_for(dst, size, f"The new file ({dst.name})")
     first = src[0] if isinstance(src, (list, tuple)) else src
     was = _known_quant(read_header(str(first))["meta"].get("general.file_type"))
     part = part_beside(dst)
     try:
-        _ask(src, part, kind, False, job, size)
+        _ask(src, part, kind, False, job, size, keep)
         if _broken(part):
             raise ConvertError(f"The new file ({dst.name}) isn't whole. Is the drive full?")
         _name(part, dst)
@@ -759,23 +760,24 @@ def convert(path, quant: str | None = "auto", name: str | None = None, *, folder
 
 
 # ----------------------------------------------------------------------------------------------- saving the open model
-def write_smaller(path, quant: str, write, size: int, whole: int, job=None) -> dict:
+def write_smaller(path, quant: str, write, size: int, whole: int, job=None, keep=()) -> dict:
     """A copy of the open model with something changed, in another size: `write(file, job)` writes all of it as it is into the file it is
     given, which is made smaller into `path` and then deleted. `size` and `whole`: about how large the two are. What already
-    has the type it gets is copied as it is, so saving in the size the model has loses nothing but in the changed weights. What
-    `quantize` returns."""
+    has the type it gets is copied as it is, so saving in the size the model has loses nothing. `keep`: what was changed. That is a small change to
+    each number, and in 4 bits it would be rounded away: Gemma 3 1B, taught 12 facts, answered 4 of 4 questions, and 2 of 4 after it was
+    saved so. What `quantize` returns."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     room_for(path, size + whole, f"The new file ({Path(path).name}), with the full copy that is needed on the way,")
     sweep(Path(path).parent)
     way = part_beside(path)
     try:
         write(str(way), Share(job, 0.0, 0.5))
-        return quantize(way, path, quant, Share(job, 0.5, 1.0))
+        return quantize(way, path, quant, Share(job, 0.5, 1.0), keep)
     finally:
         way.unlink(missing_ok=True)
 
 
-def choices(gf, device=None) -> list[dict]:
+def choices(gf, device=None, keep=()) -> list[dict]:
     """The sizes the open model can be saved in, from its own ("same": what wasn't changed stays as it is) down to the smallest:
     [{"quant", "size", "text", "fits", "trains", "warning"}]."""
     was = _known_quant(gf.meta.get("general.file_type"))
@@ -785,7 +787,7 @@ def choices(gf, device=None) -> list[dict]:
     for kind, s in SIZES.items():
         if kind in ("F16", "BF16") or (s.bits > bits + 0.6 and kind != was):          # larger wouldn't be better
             continue
-        size = _dry([str(p) for p in gf.paths], kind)[0]
+        size = _dry([str(p) for p in gf.paths], kind, keep)[0]
         f = _fit(size, device)
         out.append({"quant": kind, "size": size, "fits": f["fits"], "trains": f["trains"], "warning": twice(was) if kind != was else None,
                     "text": (f"The size it has now ({was})" if kind == was else s.text) + f". {f['text']}"})

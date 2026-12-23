@@ -709,8 +709,9 @@ class ServedTest(Case):
             r = j["result"]
             self.assertEqual((Path(r["path"]).name, r["quant"], r["warning"]), (f"mine-{quant}.gguf", quant, None))
             self.assertAlmostEqual(r["bytes"] / est["bytes"], 1, delta=0.02)
-            whole = C.quantize(same, self.dir / f"whole-{quant}.gguf", quant)                 # what was changed is in it, and nothing else
+            whole = C.quantize(same, self.dir / f"whole-{quant}.gguf", quant, keep=[name])     # what was changed is in it, and nothing else
             A, B = tensors(r["path"]), tensors(whole["path"])
+            self.assertEqual(A[name].tensor_type.name, "Q8_0")                       # (in 4 bits it would be rounded away)
             for n in A:
                 self.assertEqual(np.asarray(A[n].data).tobytes(), np.asarray(B[n].data).tobytes(), n)
         self.assertEqual(self.left(), [])
@@ -742,7 +743,8 @@ class ServedTest(Case):
         self.assertEqual((Path(small["path"]).name, small["quant"], small["warning"], small["ollama"]), ("Cafe-Q4_K_M.gguf", "Q4_K_M", None, "Café"))
         self.assertEqual(create.call_args.args[:2], ("Café", small["path"]))
         self.assertLess(small["bytes"], same["bytes"] / 2)
-        self.assertEqual(changed(tensors(C.quantize(same["path"], self.dir / "whole.gguf", "Q4_K_M")["path"]), tensors(small["path"])), [])
+        self.assertEqual(changed(tensors(C.quantize(same["path"], self.dir / "whole.gguf", "Q4_K_M", keep=[name])["path"]), tensors(small["path"])), [])
+        self.assertEqual({n for n, x in tensors(small["path"]).items() if x.tensor_type.name == "Q8_0"}, {name})
         self.assertEqual(sorted(p.name for p in Path(small["path"]).parent.iterdir()), ["Cafe-Q4_K_M.gguf", "Cafe.gguf"])
         r = self.c.post(f"/strands/{sid}/adapter", json={"quant": "Q8_0"})
         self.assertIn("adapter has no size", r.text)
@@ -772,7 +774,7 @@ class ServedTest(Case):
         self.assertIsNone(j["result"]["warning"])
         A, B = tensors(path), tensors(j["result"]["path"])
         self.assertEqual([n for n in A if np.asarray(A[n].data).tobytes() != np.asarray(B[n].data).tobytes()], [name])
-        self.assertEqual({n: t.tensor_type for n, t in A.items()}, {n: t.tensor_type for n, t in B.items()})
+        self.assertEqual({n: t.tensor_type.name for n, t in B.items()}, {n: t.tensor_type.name for n, t in A.items()} | {name: "Q8_0"})
 
 
 if __name__ == "__main__":
