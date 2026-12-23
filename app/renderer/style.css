@@ -178,7 +178,7 @@ canvas{display:block}
 .bpdot.off{background:transparent;border:1.5px solid var(--dim)}
 .bpdot.hit{box-shadow:0 0 0 3px rgba(242,118,142,.25)}
 select,.inp{background:#0c1017;border:1px solid var(--line2);color:var(--text);border-radius:6px;padding:3px 6px;font:inherit;font-size:11.5px}
-.ls-row{display:grid;grid-template-columns:14px 32px 22px minmax(0,1fr) minmax(0,1fr) 128px 34px;gap:8px;align-items:center;padding:3px 12px;font-size:11.5px;border-left:2px solid transparent}
+.ls-row{display:grid;grid-template-columns:14px 32px 24px minmax(38px,1fr) minmax(38px,1fr) minmax(80px,128px) 34px;gap:8px;align-items:center;padding:3px 12px;font-size:11.5px;border-left:2px solid transparent}
 .ls-row.cur{background:#1a2333;border-left-color:var(--warn)}
 .ls-row.future{opacity:.35}
 .ls-row .ty{font-family:var(--mono);font-size:10px;text-align:center;border-radius:3px;padding:0 2px}
@@ -286,7 +286,8 @@ label.tgt{grid-template-columns:auto minmax(0,1fr) auto}
 #tip{position:fixed;pointer-events:none;z-index:50;background:#06080c;border:1px solid var(--line2);border-radius:7px;padding:7px 9px;font-size:11.5px;max-width:280px;box-shadow:0 8px 28px rgba(0,0,0,.5);display:none}
 #tip b{font-family:var(--mono);font-weight:600}
 #tip .s{color:var(--mute);font-size:11px}
-.toast{position:fixed;bottom:40px;left:50%;transform:translateX(-50%);background:#14302b;border:1px solid #2a7d70;color:#c9f7ee;padding:8px 14px;border-radius:8px;z-index:60;font-size:12px;box-shadow:0 8px 28px rgba(0,0,0,.5);transition:opacity .3s}
+.toasts{position:fixed;bottom:40px;left:50%;transform:translateX(-50%);z-index:60;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none}
+.toast{background:#14302b;border:1px solid #2a7d70;color:#c9f7ee;padding:8px 14px;border-radius:8px;font-size:12px;box-shadow:0 8px 28px rgba(0,0,0,.5);transition:opacity .3s}
 
 /* ---- app additions ---- */
 .titlebar{-webkit-app-region:drag}
@@ -425,7 +426,7 @@ mark.ins{background:#123d2c;color:#b9f5d2;border-radius:3px}
 
 /* ---------------- expert routing (Trace) */
 .route{padding:8px 12px 10px;display:grid;gap:2px}
-.rrow{display:grid;grid-template-columns:30px 1fr;align-items:center;gap:6px}
+.rrow{display:grid;grid-template-columns:30px minmax(0,1fr);align-items:center;gap:6px}
 .rrow .mono{font-size:9.5px}
 .rchips{display:flex;gap:2px}
 .rchips .xchip{min-width:0;padding:1px 2px;font-size:9.5px}
@@ -731,3 +732,32 @@ div.ws-var[data-ws]{cursor:pointer}
 .ws-times{display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:5px 14px;align-items:center;margin:0 0 6px}
 .ws-times dt{color:var(--mute)}
 .ws-times dd{margin:0}
+/* ---- any model: how it will run, the length of a text, a map with its own columns, a layer from its weights ---- */
+.fam.how{cursor:help}
+.fam.how.fits{color:#bff0cd;border-color:#2c6b45;background:#0f2318}
+.fam.how.reads{color:#bcd4f6;border-color:#2f4a70;background:#101b2c}
+.fam.how.slow{color:#f2cf8f;border-color:#6b5325;background:#231a0b}
+.room:not(:empty){margin-top:7px;font-size:12px;line-height:1.5;color:var(--mute)}
+.room.over{color:#ffb3c1}
+.bam-bar .grow{flex:1;min-width:220px;line-height:1.45}
+.bam-types{display:flex;flex-wrap:wrap;gap:2px 10px;color:var(--mute);font-size:11px}
+.bam-types i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px}
+.bam-wrap{overflow-x:auto;overflow-y:hidden}
+.bam-head.ticks .ah b{height:5px;width:100%;border-radius:1px;margin:3px 0 4px;font-size:0}
+.bam-head.ticks .ah{padding-left:0;padding-right:0;border-radius:2px}
+.bam-head .ah span{display:inline-block}
+.bstage .rest{display:none}
+.bstage.all .rest{display:flex;flex-direction:column;gap:6px}
+.bstage.all .morebtn{display:none}
+.tbox.morebtn{font:inherit;cursor:pointer}
+.tbox.op.morebtn:hover{border-color:var(--accent)}
+.bflow.any .tbox{max-width:260px}
+.bflow.any .tbox b,.bflow.any .tbox span{overflow:hidden;text-overflow:ellipsis}
+.bflow.any .tbox span{display:block}
+.hm-say:not(:empty){padding:0 12px 10px;font-size:11px;line-height:1.45}
+.lens-say{padding:5px 12px 2px;font-size:11px;line-height:1.45}
+.route.long{max-height:520px;overflow-y:auto}
+.rrow.run{grid-template-columns:max-content minmax(0,1fr)}
+.route.long .rchips{flex-wrap:wrap}
+.route.long .rchips .xchip{min-width:26px}
+.xchip.more{color:var(--mute);border-style:dashed;border-color:var(--line2)}

@@ -1410,3 +1410,5 @@ describe('native pickers', () => {
 
 // The screens with the two big models have their own file; it runs from here, so one command (and CI's) covers both.
 require('./big-screens');
+// And so have the ones with any other model.
+require('./general-screens');

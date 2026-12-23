@@ -9,7 +9,7 @@ fingerprints the new model, tests what it already knows, and recompiles or retra
 JSONL, so a pack can be read, written and diffed with ten lines of Python (or `git`).
 
 This page describes every file format Periscope reads and writes for packs and the work built on them. The walkthrough
-is [teach-your-models.md](teach-your-models.md); the LoRA path for Qwen4 and GLM-5.3-Flash is
+is [teach-your-models.md](teach-your-models.md); training Qwen4 and GLM-5.3-Flash on another machine is in
 [private-lora.md](private-lora.md), and renting GPUs for it is [cloud-training.md](cloud-training.md).
 
 Contents: [Where packs live](#where-packs-live) · [pack.json](#packjson) · [facts.jsonl](#factsjsonl--one-fact-per-line) ·
@@ -607,11 +607,11 @@ filename-safe (`qwen3.5-godot` → `qwen3-5-godot`; a name that would lose lette
   - `compile` for Qwen 3.5, Gemma 3 and Granite MoE files that fit in memory: every pack is trained in together as one strand from the untouched base, base and compiled are scored
     on the packs' tests, and the result is merged into a new GGUF only when the scorecard's `verdict` says it helped
     (or you force it).
-  - `local-lora`, the default for Qwen4 (`qwen4exp`) and GLM-5.3-Flash (`glm5-next`), in one file or split, whatever this
-    computer's memory: trained here in the same way, tested on at most `judge.questions` held-out questions and
+  - `local-lora`, the default for every other model Periscope opens, in one file or split, whatever this computer's
+    memory: trained here in the same way, tested on at most `judge.questions` held-out questions and
     `judge.godot_tasks` Godot tasks, and kept as a llama.cpp LoRA adapter next to the untouched model file.
-  - `retrieval` for any other model (other architectures, safetensors-only downloads, small-family models too big to
-    hold), or for any model when you ask for it. Nothing is trained; Vision serves the packs' facts in every chat.
+  - `retrieval` for what Periscope can't open (safetensors-only downloads, for example), for a model whose training here
+    would take more than a day, or for any model when you ask for it. Nothing is trained; Vision serves the packs' facts in every chat.
   - `external-lora`, for Qwen4 and GLM-5.3-Flash when you ask for it (`python -m periscope.packs.variant plan
     … --method external-lora`, or `"method": "external-lora"` in `POST /variants/plan` and `/variants/build`):
     the build writes a LoRA recipe folder (`<root>/_lora/variant-<slug>/`) and records it; training happens outside

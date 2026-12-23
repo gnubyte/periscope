@@ -8,9 +8,12 @@ import os
 import re
 import shlex
 import shutil
+import struct
+import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
@@ -23,17 +26,23 @@ from .big.glm5next import Glm5Next
 from .big.qwen4exp import Qwen4Exp
 from .big.store import Experts, Matrix
 from .data import CATEGORIES, CORPUS, PROBES, NEUTRAL
-from .gguf_io import (GGUFFile, GGUFSet, _open_reader, list_ollama_models, write_edited_gguf, edited_gguf_size, room_for,
+from .gguf_io import (GGUFFile, GGUFSet, HeaderOnly, _open_reader, list_ollama_models, write_edited_gguf, edited_gguf_size, room_for,
                       ollama_create, local_models, describe_file, known_model_folders, total_memory, _params_from_label)
+from .graph.anatomy import describe
+from .graph.general import GraphModel
+from .graph.llama import Llama, LlamaError, program
 from .qwen35 import Qwen35, Recorder, Intervention, pick_device
 from .transformer import Transformer
 from .tokenizer import make_tokenizer
 
-# The two big families run piece by piece from their file (periscope/big), so a model larger than this computer's memory
-# opens too; the others are held in memory whole.
+# Five families are written out in Periscope: three are held in memory whole, and two big ones run piece by piece from their
+# file (periscope/big), so a model larger than this computer's memory opens too. Every other model runs on the general
+# engine (periscope/graph), also piece by piece: llama.cpp says what is to be computed. So do these five where the code
+# written for them can't take a file. PERISCOPE_ENGINE=graph: everything runs there.
+IN_MEMORY = {"qwen35": Qwen35, "gemma3": Transformer, "granitemoe": Transformer}
 BIG = {"qwen4exp": Qwen4Exp, "glm5-next": Glm5Next}
-SUPPORTED_ARCHS = {"qwen35", "gemma3", "granitemoe", *BIG}
-# Plain-English description of each supported family, shown in the model picker and on the Start screen.
+SUPPORTED_ARCHS = {*IN_MEMORY, *BIG}
+# Plain-English description of each of these, shown in the model picker and on the Start screen. (Of the others: describe.)
 FAMILY = {
     "qwen35": {"name": "Qwen 3.5", "kind": "hybrid",
                "plain": "Mixes two kinds of layers: fast 'running summary' layers (DeltaNet) and, every 4th layer, "
@@ -53,12 +62,23 @@ FAMILY = {
                            "hundreds of specialists. Most layers keep a running summary of the text; some look back at "
                            "the words themselves. Most of the model stays on your drive while it runs."},
 }
+# What a model does that can't be worked with here (gguf_io's `silent`).
+SILENT = {
+    "compares": "was made to turn a text into numbers, to compare or to judge it, and doesn’t write text",
+    "whole": "fills in a whole text at once instead of writing one word after the other",
+    "speaks": "speaks: what it writes are pieces of sound, not words",
+    "listens": "listens to speech and has nothing to say to a text",
+    "wordless": "comes without a vocabulary in its file, so it can’t read text",
+    "encoder": "is one half of another model or only helps it along, and doesn’t write text by itself",
+}
 STOPWORDS = set("the a an of to is are was were be in on at and or for it its this that with as by from i you he she "
                 "we they his her their our your my me him them do does did not no yes so but if then than".split())
 CAT_KEYS = list(CATEGORIES)
 TRACE_ROOM = 1 << 30       # bytes all kept traces may take together (the newest always stays)
 VIEW_ROOM = 1 << 25        # weights read for the picture of a big model's tensor; of a bigger one, evenly spread rows
 READ_ROOM = 256 << 20      # bytes one trace of a big model may keep of what every layer's guess is read from
+SENT_ROOM = 256 << 20      # bytes of a trace that are sent to the screens, at most (a browser's text ends at 512 MB)
+MANY_PARTS = 30_000        # with more labeled parts than this, /structure sends only the short form of each label
 
 
 def slug(s: str) -> str:
@@ -78,6 +98,8 @@ def parse_comp(cid: str):
 
 
 def b64f16(a: np.ndarray) -> str:
+    if a.size and max(a.max(), -a.min()) > 65504:              # some models work with numbers larger than these can be
+        a = np.clip(a, -65504, 65504)
     return base64.b64encode(np.ascontiguousarray(a, dtype=np.float16).tobytes()).decode()
 
 
@@ -86,11 +108,46 @@ def open_parts(parts: list[str]):
     return GGUFSet(parts, [_open_reader(p) for p in parts]) if len(parts) > 1 else GGUFFile.open(str(parts[0]))
 
 
+def runs_on(arch: str | None, need: float = 0, mem: float = 0) -> str:
+    """Which code opens a model: "memory" (written out in Periscope, held in memory whole), "big" (written out too, read piece by
+    piece) or "graph" (the general engine). `need`: bytes the whole model takes in memory, `mem`: what this computer has."""
+    if os.environ.get("PERISCOPE_ENGINE") == "graph":
+        return "graph"
+    if arch in BIG:
+        return "big"
+    return "memory" if arch in IN_MEMORY and not (mem and need > 0.8 * mem) else "graph"
+
+
+def unknown_to_llama(arch: str) -> str | None:
+    """Why llama.cpp opens no model of this architecture, or None if it does. LlamaError without the program that asks it."""
+    return _unknown(arch, program())
+
+
+@lru_cache(1 << 10)
+def _unknown(arch: str, helper: str) -> str | None:
+    """llama.cpp is given a file that holds nothing but the architecture's name. Whether it stumbles over the name or over
+    what comes next tells, in milliseconds."""
+    word = lambda t: struct.pack("<Q", len(t.encode())) + t.encode()                                                 # noqa: E731
+    with tempfile.TemporaryDirectory(prefix="periscope-", ignore_cleanup_errors=True) as d:
+        p = Path(d) / "name.gguf"
+        p.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + word("general.architecture") + struct.pack("<I", 8) + word(arch))
+        try:
+            Llama(p, n_ctx=64).close()
+        except LlamaError as e:
+            if re.search("(unknown|unsupported) model architecture", str(e)):
+                return (f"Its architecture is “{arch}”, which the llama.cpp in this version of Periscope doesn’t know. A newer Periscope "
+                        "may.")
+            if "CLIP cannot be used" in str(e):
+                return ("This is the part of a model that sees pictures (an “mmproj” file), not the language model itself. Open the "
+                        "other file.")
+    return None
+
+
 def run_each(m, l: int, es: list[int], xs) -> torch.Tensor:
     """What experts `es` of layer l write, each for its own input: xs [n, D] -> [n, D]."""
     if not es:
-        return xs
-    names, out = [n for n in m.W if n.startswith(f"blk.{l}.") and "_exps." in n], []
+        return xs.new_zeros(0, m.D)
+    names, out = [n for n in m.names(l) if "_exps." in n and len(m.store.shape(n)) == 3], []
     for i, e in enumerate(es):
         if i % 4 == 0:
             m.store.prefetch([(n, f) for f in es[i:i + 8] for n in names])
@@ -112,6 +169,20 @@ def pad_rows(rows: list, width: int) -> np.ndarray:
 def say_seconds(s: float) -> str:
     return (f"{max(1, round(s))} second{'s' if round(s) > 1 else ''}" if s < 90 else f"{round(s / 60)} minutes" if s < 5400
             else f"{s / 3600:.1f} hours")
+
+
+def finite(xs) -> list:
+    """Numbers for JSON, which has no infinity: None in its place."""
+    return [float(x) if math.isfinite(x) else None for x in xs]
+
+
+def shut(model):
+    """Let go of a model's weights and files, and of the general engine's helper program."""
+    store = getattr(model, "store", None)
+    if hasattr(model, "close"):
+        model.close()
+    elif store is not None:
+        store.close()
 
 
 TRAINING = ("strand", "strand-refit", "pack-compile", "variant-build", "variant-rebuild")      # jobs that train the open model
@@ -158,11 +229,12 @@ class Job:
 
     @property
     def eta(self) -> float | None:
-        """Seconds left: the estimate made beforehand at first, and more and more what the progress so far says."""
+        """Seconds left: the estimate made beforehand at first, and more and more what the progress so far says. (In the first
+        two seconds that says little, unless the estimate is used up already and so was wrong.)"""
         if self.done:
             return 0.0
         t, p = time.monotonic() - self._t0, self.progress
-        left = t * (1 - p) / p if p >= 0.02 and t >= 2 else None
+        left = t * (1 - p) / p if p >= 0.02 and t >= min(2, self.expect or 2) else None
         if self.expect is None:
             return None if left is None else round(left, 1)
         w = 0.0 if left is None else min(1.0, p / 0.25)
@@ -210,7 +282,7 @@ class Engine:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.status = {"state": "idle", "msg": "No model loaded", "progress": 0.0}
         self.gpu = ModelLock()
-        self.model = None         # Qwen35, Transformer, or one of the big families (big/common.py)
+        self.model = None         # Qwen35, Transformer, one of the big families (big/common.py) or a GraphModel
         self.gf: GGUFFile | GGUFSet | None = None
         self.tok = None
         self.model_name = None
@@ -227,7 +299,7 @@ class Engine:
         self.plan = None          # memory.plan() of a big model: what fits, how fast it should be
         self.speed = None         # measured: {"tokens_per_second", "pass_seconds"}
         self._passes: list[tuple[int, float]] = []      # (tokens, seconds) of the first passes made with this model
-        self._plans: dict = {}    # the picker's plans, by file
+        self._plans: dict = {}    # what the picker worked out about each file (`_about`)
 
     # ================================================================ jobs
     def run_job(self, kind: str, fn, expect: float | None = None) -> dict:
@@ -303,7 +375,8 @@ class Engine:
 
     @staticmethod
     def why_not(m: dict, mem: int) -> str | None:
-        """Why a model can't be opened here, in plain words (None if it can)."""
+        """Why a model can't be opened here, in plain words (None if it can). `m`: a picker entry (gguf_io.describe_file), with
+        its `plan` (plan_for) where it is known."""
         if m.get("format") == "safetensors":
             return ("This Hugging Face download is in .safetensors format. Periscope opens GGUF files: download a GGUF "
                     "version of the same model (ggml-org, bartowski and unsloth publish them for most models), or convert "
@@ -315,39 +388,59 @@ class Engine:
             return (f"This model comes in {m.get('split')} files and {len(gone)} of them {'is' if len(gone) == 1 else 'are'} "
                     f"missing: {', '.join(gone[:3])}{' …' if len(gone) > 3 else ''}. Download the rest into the same folder "
                     "(if a download is still running, wait for it to finish).")
-        if m.get("arch") not in SUPPORTED_ARCHS:
-            names = [f["name"] for f in FAMILY.values()]
-            return (f"This model family (“{m.get('arch')}”) isn’t supported yet. Periscope runs {', '.join(names[:-1])} and "
-                    f"{names[-1]} models today.")
-        if m["arch"] in BIG:                     # read piece by piece from the file: too big only if nothing would fit
-            p = m.get("plan") or {}
-            return p.get("text") if p.get("refused") else None
-        if mem and m.get("mem_need", 0) > 0.8 * mem:
-            return (f"Too big for this computer: Periscope needs about {m['mem_need'] / 1e9:.0f} GB of memory for it (it holds "
-                    f"the weights of this family as 8-bit numbers so it can read and edit every one), and this machine has "
-                    f"{mem / 1e9:.0f} GB.")
-        return None
-
-    def plan_for(self, m: dict) -> dict | None:
-        """memory.plan() for a picker entry of a big family. Reading the whole index of a file takes a moment, so plans are
-        kept, in the data folder too, until the file changes."""
-        if m.get("arch") not in BIG or m.get("missing_parts") or m.get("error") or not m.get("path"):
+        arch, how = m.get("arch"), runs_on(m.get("arch"), m.get("mem_need") or 0, mem)
+        if how == "memory":
             return None
-        kept = self.data_dir / "model-plans.json"
+        if m.get("silent"):
+            return f"This model (“{arch}”) {SILENT[m['silent']]}. Periscope works with models that read a text and write the next word."
+        p = m.get("plan") or {}
+        if p.get("refused"):                     # read piece by piece from the file: too big only if nothing would fit
+            return p["text"]
+        if how == "big":
+            return None
+        try:
+            return unknown_to_llama(arch) if arch else "This file doesn’t say what kind of model it is."
+        except LlamaError as e:                  # the general engine's helper isn't there
+            if arch in IN_MEMORY and mem and m.get("mem_need", 0) > 0.8 * mem:
+                return (f"Too big to be held in this computer’s memory: that would take about {m['mem_need'] / 1e9:.0f} GB, and this "
+                        f"machine has {mem / 1e9:.0f} GB. It can be read piece by piece instead. {e}")
+            return str(e)
+
+    def _about(self, m: dict) -> dict:
+        """{"plan": memory.plan() where the model is read piece by piece, "family": what kind of model it is}, for a picker
+        entry. Reading the whole index of a file takes a moment, so they are kept, in the data folder too, until it changes."""
+        arch, how = m.get("arch"), runs_on(m.get("arch"), m.get("mem_need") or 0, total_memory())
+        nothing = {"plan": None, "family": FAMILY.get(arch)}
+        if how == "memory" or m.get("missing_parts") or m.get("error") or m.get("format") == "safetensors" or not m.get("path"):
+            return nothing
         if not self._plans:
             try:
-                self._plans = json.loads(kept.read_text())
-            except (OSError, ValueError):
+                self._plans = {k: v for k, v in json.loads((self.data_dir / "model-plans.json").read_text()).items()
+                               if isinstance(v, dict) and {"plan", "family"} <= v.keys()}
+            except (OSError, ValueError, AttributeError):
                 pass
         parts, device = m.get("parts") or [m["path"]], str(pick_device())
         try:
-            key = json.dumps(["1", device, total_memory(), *([p, os.path.getsize(p), os.path.getmtime(p)] for p in parts)])
+            key = json.dumps(["2", device, total_memory(), *([p, os.path.getsize(p), os.path.getmtime(p)] for p in parts)])
             if key not in self._plans:
-                self._plans[key] = memory.plan(open_parts(parts), device=device)
-                kept.write_text(json.dumps(dict(list(self._plans.items())[-200:])))
-        except (OSError, ValueError, KeyError, RuntimeError):
-            return None                          # what is wrong with the file is said when it is opened
+                head = HeaderOnly(parts)
+                self._plans[key] = {"plan": memory.plan(head, device=device), "family": FAMILY.get(arch) or
+                                    describe(head.meta, list(head.tensors))}
+                self._plans_new = True
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            return nothing                       # what is wrong with the file is said when it is opened
         return self._plans[key]
+
+    def _keep_plans(self):
+        if getattr(self, "_plans_new", False):
+            self._plans_new = False
+            (self.data_dir / "model-plans.json").write_text(json.dumps(dict(list(self._plans.items())[-2000:])))
+
+    def plan_for(self, m: dict) -> dict | None:
+        """memory.plan() for a picker entry that is read piece by piece from its file, None for one held in memory whole."""
+        plan = self._about(m)["plan"]
+        self._keep_plans()
+        return plan
 
     def models(self):
         st, mem = self._settings(), total_memory()
@@ -357,19 +450,32 @@ class Engine:
                if os.path.realpath(m["path"]) not in seen]
         cur = os.path.realpath((self.model_info or {}).get("path") or "") if self.model_name else None
         for m in ms:
-            if "mem_need" not in m:
-                m["mem_need"] = int(_params_from_label(m.get("parameter_size")) * 1.1)
-            m["big"], m["plan"] = m.get("arch") in BIG, self.plan_for(m)
+            self._sized(m)
+        with ThreadPoolExecutor(8) as pool:                    # (of a model that is new here, its headers are read)
+            about = list(pool.map(self._about, ms))
+        self._keep_plans()
+        for m, known in zip(ms, about):
+            p = m["plan"] = known["plan"]
+            m["big"] = m.get("format") != "safetensors" and runs_on(m.get("arch"), m["mem_need"], mem) != "memory"
             m["why"] = self.why_not(m, mem)
+            m["fits"] = p["fits"] if p else None               # (of one held in memory whole nothing is said: it fits)
+            m["tokens_per_second"] = [round(x, 3) for x in p["tokens_per_second"]] if p and p["tokens_per_second"] else None
             m["plan_text"] = (m.pop("plan") or {}).get("text")
             for k in ("size_bytes_total", "n_params"):
                 m.setdefault(k, None)
             m.setdefault("missing_parts", [])
             m["supported"] = m["why"] is None
             m["loaded"] = bool(cur and m.get("path") and os.path.realpath(m["path"]) == cur) or (m.get("source") != "file" and m["name"] == self.model_name)
-            m["family"] = FAMILY.get(m.get("arch"))
-            m.pop("template", None)
+            m["family"] = known["family"]
+            for k in ("template", "silent"):
+                m.pop(k, None)
         return ms
+
+    @staticmethod
+    def _sized(m: dict) -> dict:
+        if "mem_need" not in m:
+            m["mem_need"] = int(_params_from_label(m.get("parameter_size")) * 1.1)
+        return m
 
     def load(self, name: str, path: str | None = None, turn: bool = False):
         """Open a model, in place of the one that is open. `turn`: it is a variant build that asks, for its base model. The
@@ -387,10 +493,9 @@ class Engine:
                     info, path = m, m["path"]
             if not path or not os.path.exists(path):
                 raise RuntimeError(f"Could not find a GGUF file for {name}")
-            if info.get("missing_parts") or info.get("arch") in BIG:
-                why = self.why_not({**info, "plan": self.plan_for(info)}, total_memory())
-                if why:
-                    raise RuntimeError(why)
+            why = self.why_not({**self._sized(info), "plan": self.plan_for(info)}, total_memory())
+            if why:
+                raise RuntimeError(why)
         else:   # a .gguf file from anywhere on disk (Hugging Face, Atomic Chat, LM Studio, a file the user picked...)
             path = os.path.abspath(os.path.expanduser(path))
             if os.path.isdir(path):
@@ -413,62 +518,101 @@ class Engine:
         self.status = {"state": "loading", "msg": "Reading GGUF", "progress": 0.02}
         parts = (info or {}).get("parts") or [path]
 
+        def log(msg):
+            m = re.match(r"loading weights (\d+)/(\d+)", msg)
+            if m:
+                self.status["progress"] = 0.05 + 0.9 * int(m.group(1)) / int(m.group(2))
+            self.status["msg"] = msg
+
         def run():
-            gf = model = None
+            gf = None
             try:
                 gf = open_parts(parts)
-                if gf.arch() not in SUPPORTED_ARCHS:
-                    raise RuntimeError(f"Architecture '{gf.arch()}' is not supported yet (supported: {', '.join(sorted(SUPPORTED_ARCHS))}). "
-                                       "Weights can still be browsed in a later version.")
-                tok = make_tokenizer(gf)
-                tok.chat.default_system = (info or {}).get("system")
-
-                def log(msg):
-                    m = re.match(r"loading weights (\d+)/(\d+)", msg)
-                    if m:
-                        self.status["progress"] = 0.05 + 0.9 * int(m.group(1)) / int(m.group(2))
-                    self.status["msg"] = msg
-                for j in self.jobs.values():                 # they work on the model that is about to go
-                    if isinstance(j, Job) and j.kind.split(":")[0] in ("labels", "skills", "trace", "compare", "export", "name", "try"):
-                        j.stop()
-                with self.gpu:
-                    self.close_model()
-                    plan = None
-                    if gf.arch() in BIG:
-                        plan = self._plan_big(gf)
-                        self.status.update(plan_text=plan["text"], msg="Opening the weights", progress=0.05)
-                        model = BIG[gf.arch()](gf, log=log, budget=plan["budget"])
-                    else:
-                        model = Qwen35(gf, log=log) if gf.arch() == "qwen35" else Transformer(gf, log=log)
-                    speed, passes = self._warm_up(model, tok)
-                self.gf, self.tok, self.model, self.model_name = gf, tok, model, name
-                self.model_info = info or {"name": name, "path": path}
-                self.plan, self.speed, self._passes = plan, speed, passes
-                note = self.load_project()
-                self.status = {"state": "ready", "msg": f"{name} loaded on {model.device}" + (f", {note}" if note else ""), "progress": 1.0,
-                               **({"plan_text": plan["text"]} if plan else {})}
+                how = runs_on(gf.arch(), (info or {}).get("mem_need") or 0, total_memory())
+                try:
+                    note = self._open(gf, how, name, info or {"name": name, "path": path}, log)
+                except Exception as e:  # noqa: BLE001
+                    if how == "graph":
+                        raise
+                    # A variant that the code written for this family doesn't have, or more than fits in memory. (What it has
+                    # read so far is let go of: the traceback would hold it.)
+                    e.__traceback__ = None
+                    print(f"{name}: {e}. Trying the general engine instead.", flush=True)
+                    try:
+                        program()
+                    except LlamaError as missing:
+                        if isinstance(e, KeyError):
+                            raise e from None
+                        raise RuntimeError(f"{str(e).rstrip('.')}. {missing}") from e
+                    self.status = {"state": "loading", "msg": "Opening it another way", "progress": 0.02}
+                    try:
+                        note = self._open(gf, "graph", name, info or {"name": name, "path": path}, log)
+                    except Exception as again:  # noqa: BLE001 - what the family's own code said is about this file
+                        print(f"{name}: {again}", flush=True)
+                        raise e from None
+                self.status = {"state": "ready", "msg": f"{name} loaded on {self.model.device}" + (f", {note}" if note else ""),
+                               "progress": 1.0, **({"plan_text": self.plan["text"]} if self.plan else {})}
             except Exception as e:  # noqa
                 import traceback
                 traceback.print_exc()
-                if model is not None or self.model is None:
-                    self.model = self.model or model
-                    self.close_model()
                 if gf is not None and hasattr(gf, "close") and gf is not self.gf:
                     gf.close()
                 why = f"This file is incomplete: it holds no “{e.args[0]}”" if isinstance(e, KeyError) and e.args else str(e)
-                self.status = {"state": "error", "msg": why, "progress": 0.0}
+                self.status = {"state": "error", "msg": why or e.__class__.__name__, "progress": 0.0}
 
         threading.Thread(target=run, daemon=True).start()
 
+    def _open(self, gf, how: str, name: str, info: dict, log) -> str | None:
+        """Open this file with one of the engines (`runs_on`), in place of the model that is open. Returns what the user should
+        know. If it raises, nothing of the new model stays open."""
+        model = plan = None
+        try:
+            tok = None if how == "graph" else make_tokenizer(gf)
+            for j in self.jobs.values():                 # they work on the model that is about to go
+                if isinstance(j, Job) and j.kind.split(":")[0] in ("labels", "skills", "trace", "compare", "export", "name", "try"):
+                    j.stop()
+            with self.gpu:
+                self.close_model()
+                if how == "memory":
+                    model = IN_MEMORY[gf.arch()](gf, log=log)
+                else:
+                    plan = self._plan_big(gf)
+                    self.status.update(plan_text=plan["text"], progress=0.05, msg="Opening the weights" if how == "big" else
+                                       "Asking llama.cpp how this model works")
+                    model = (BIG[gf.arch()] if how == "big" else GraphModel)(gf, log=log, budget=plan["budget"])
+                tok = tok or self._words(gf, model)
+                tok.chat.default_system = info.get("system")
+                speed, passes = self._warm_up(model, tok)
+            self.gf, self.tok, self.model, self.model_name, self.model_info = gf, tok, model, name, info
+            self.plan, self.speed, self._passes = plan, speed, passes
+            return self.load_project()
+        except BaseException:
+            if model is not None and model is self.model:
+                self.gf = None                           # (the other engine may still want it)
+                self.close_model()
+            else:
+                shut(model)
+            raise
+
+    @staticmethod
+    def _words(gf, model):
+        """The vocabulary and the way to chat of a model on the general engine: what is written in its file. The families whose
+        format is written out here keep that."""
+        if gf.arch() in SUPPORTED_ARCHS:
+            try:
+                return make_tokenizer(gf)
+            except Exception:  # noqa: BLE001 - another kind of vocabulary than this family's: llama.cpp knows them all
+                pass
+        return model.tokenizer
+
     def close_model(self):
         """Let go of the loaded model: its weights in memory, its files and everything computed with it."""
-        store, gf = getattr(self.model, "store", None), self.gf
+        model, gf = self.model, self.gf
         self.model = self.gf = self.tok = self.model_name = self.model_info = None
         self.plan = self.speed = self.strand_live = self.view_cache = None
         self.traces.clear()
         self.edit_cache.clear()
-        if store is not None:
-            store.close()
+        shut(model)
         if hasattr(gf, "close"):
             gf.close()
         if torch.backends.mps.is_available():
@@ -494,7 +638,8 @@ class Engine:
         what a weight costs (read, expanded) and what a token costs (multiplied). Without it, how long labeling or
         training takes could only be told to within a factor of ten."""
         big = getattr(model, "big", False)
-        ids, st = tok.doc("Hello world, warming up. The quick brown fox jumps over the lazy dog."), model.new_state()
+        ids, st = tok.doc("Hello world, warming up. The quick brown fox jumps over the lazy dog.") or [0], model.new_state()
+        ids = ids[:max(1, getattr(model, "n_ctx", 1 << 30) - 8)]
         self.status.update(msg="Warming up: the first words are read from your drive" if big else "Warming up")
         hooks = {}
         if big:
@@ -558,7 +703,7 @@ class Engine:
             times = m.L + 1 if mode == "sweep" else 2 if mode == "verify" or self.project.get("frozen") else 1
             enc = self._probe_texts(keys)[0]
             n, texts = times * sum(map(len, enc)), times * len(enc)
-            parts = math.ceil(n / self._batch_tokens()) if self.big else 1        # as many as memory allows side by side
+            parts = max(1, math.ceil(n / self._batch_tokens())) if self.big else 1        # as many as memory allows side by side
             low, high = self._seconds(n / parts, math.ceil(texts / parts), passes=parts)
         elif op == "trace":
             (low, high), words = self._seconds(32), (tokens or 160) / self.speed["tokens_per_second"]
@@ -606,6 +751,10 @@ class Engine:
         self.labels = json.loads(lp.read_text()) if lp.exists() else None
         sp = d / "stats.npz"
         self.stats = dict(np.load(sp)) if sp.exists() else None
+        if self.stats is not None and self.model is not None and (self.big and "ffn_perm" in self.stats or any(
+                k not in self.stats or self.stats[k].shape != (self.model.L, n)
+                for k, n in (("mix_p99", self.model.n_mix), ("ffn_p99", self.model.n_ffn_groups)))):
+            self.stats = self.labels = None        # of another file of this name, or of the other engine: its parts are others
         if self.model is not None:
             self.model.ffn_perm = None
             if self.stats is not None and "ffn_perm" in self.stats and not self.big:
@@ -632,6 +781,11 @@ class Engine:
         """Whether the loaded model is one that runs piece by piece from its file."""
         return bool(getattr(self.model, "big", False))
 
+    @property
+    def general(self) -> bool:
+        """Whether it runs on the general engine."""
+        return isinstance(self.model, GraphModel)
+
     def save_project(self):
         (self.proj_dir() / "project.json").write_text(json.dumps(self.project, indent=1))
 
@@ -644,21 +798,24 @@ class Engine:
 
     # ================================================================ structure
     def structure(self):
+        """What the screens draw. A model on the general engine ("engine": "graph") says for each layer what it is made of
+        (`_layer`), and describes its own kinds of layers ("layer_types")."""
         m = self.require()
-        gf = self.gf
+        gf, graph = self.gf, self.general
         layers = []
         big, of = self.big, {}
         for n in gf.tensors:
             of.setdefault(n.split(".")[1] if n.startswith("blk.") else "", []).append(n)
         engram = getattr(getattr(m, "engram", None), "layer", None)
         for l in range(m.L):
-            ts = of.get(str(l), [])
+            ts = of.get(str(m.block(l) if hasattr(m, "block") else l), [])
             heads, width = self.mixer_shape(l)
             n, kind = self.ffn_units(l)
             layers.append({"l": l, "type": m.layer_type(l), "mixer": [heads, width], "ffn": {"n": n, "kind": kind},
                            **({"engram": True} if l == engram else {}),
                            "params": int(sum(gf.tensors[n].n for n in ts)),
-                           "tensors": [{"name": n, "dtype": gf.tensors[n].dtype, "shape": gf.tensors[n].shape} for n in sorted(ts)]})
+                           "tensors": [{"name": n, "dtype": gf.tensors[n].dtype, "shape": gf.tensors[n].shape} for n in sorted(ts)],
+                           **(self._layer(l) if graph else {})})
         glob = [{"name": n, "dtype": gf.tensors[n].dtype, "shape": gf.tensors[n].shape}
                 for n in (of.get("", []) if big else ("token_embd.weight", "output_norm.weight")) if n in gf.tensors]
         return {
@@ -668,14 +825,92 @@ class Engine:
             "hp": {**m.hp_info(), "context": gf.hp("context_length")},
             "n_mix": m.n_mix, "n_ffn_groups": m.n_ffn_groups, "ffn_group_size": m.ffn_group,
             "moe": bool(m.moe), "experts": getattr(m, "n_exp", 0), "top_k": getattr(m, "top_k", 0),
-            "family": FAMILY.get(gf.arch()), "bos": bool(self.tok.bos_text),
+            "family": m.describe() if graph else FAMILY.get(gf.arch()), "bos": bool(self.tok.bos_text),
             "layers": layers, "global": glob, "n_tensors": len(gf.tensors),
             "tied_embeddings": "output.weight" not in gf.tensors,
             "device": str(m.device), "big": big, "plan": self.plan, "speed": self.speed,
-            "labels": self.labels, "project": self.project, "categories": CATEGORIES,
+            "labels": self._sent_labels(), "project": self.project, "categories": CATEGORIES,
             "skills": self.skill_results,
             "info": {k: v for k, v in (self.model_info or {}).items() if k != "parameters"},
+            **({"engine": "graph", "layer_types": self._layer_types(), "limits": self.limits(), "chat": self._chat_facts()} if graph else {}),
         }
+
+    def _layer(self, l: int) -> dict:
+        """What /structure says of a layer on the general engine: how many parts of what kind read the text, whether there is a
+        picture of who looks at whom, what its feed-forward half is made of, and why something isn't there."""
+        m, a = self.model, self.model.parts[l]
+        u, comps, n = m.mixer_units(l), m.comp_heads(l), self.n_mixers(l)
+        mixer = {"n": n, "dim": u["dim"], "unit": u["unit"]}
+        if "parts" in u:                             # (they always have one head each)
+            mixer["parts"] = [{k: x[k] for k in ("n", "dim", "unit")} for x in u["parts"] if x["n"]]
+        elif comps is not None and n:                # several heads in each part: it is as wide as they are together
+            mixer["dim"] = u["dim"] * max(1, u["n"] // n)
+        units, kind = m.ffn_units(l)
+        ffn = {"n": units, "kind": kind}
+        if kind == "expert":
+            ffn["k"] = min(units, int(a["experts"]["k"] or units))
+        elif kind == "cluster":
+            ffn["size"] = m.neurons(l) // DENSE_GROUPS
+        w = m.window(l)
+        return {"mixer": mixer, "ffn": ffn, "pattern": m.pattern(l), "lens": True, "why": m.why(l), "window": w,
+                **({"block": m.block(l)} if m.block(l) != l else {}),
+                **({"parallel": True} if a["mixers"] and a["mixer_reads"] is not None and a["mixer_reads"] == a["ffn_reads"] else {})}
+
+    def _layer_types(self) -> dict:
+        out = self.model.layer_types
+        if "none" in out:
+            out["none"] = {"short": "FFN", "name": "No mixer", "plain": "Works on each word by itself, without looking at the others."}
+        return out
+
+    def _chat_facts(self) -> dict:
+        """Whether turns are written as the file says ("own"), why not, and whether the model can be asked to think first."""
+        chat = self.tok.chat
+        try:
+            thinks = chat.render("Hi", think=True) != chat.render("Hi", think=False)
+        except Exception:  # noqa: BLE001 - a template can fail in any way
+            thinks = False
+        return {"own": bool(getattr(chat, "own", True)), "problem": getattr(chat, "problem", None), "thinks": thinks}
+
+    def _sent_labels(self) -> dict | None:
+        """The labels as /structure sends them: of a model with very many parts without their examples (`label` has those)."""
+        if not self.labels or not self.general or len(self.labels["components"]) <= MANY_PARTS:
+            return self.labels
+        short = ("cat", "label", "conf", "mu", "p99", "expert", "circuit")
+        return {**self.labels, "short": True,
+                "components": {c: {k: v[k] for k in short if k in v} for c, v in self.labels["components"].items()}}
+
+    def label(self, cid: str) -> dict | None:
+        """All there is about one labeled part."""
+        found = ((self.labels or {}).get("components") or {}).get(cid)
+        if found is None:
+            raise RuntimeError(f"There is no label for {cid}.")
+        return found
+
+    def limits(self) -> dict:
+        """{"look": the most tokens one trace can hold, prompt and answer together, "text": why}."""
+        m = self.require()
+        each = m.L * (m.n_mix + m.n_ffn_groups * (2 if m.moe else 1)) * 8 / 3            # bytes of a word, as they are sent
+        room, most = max(256, int(SENT_ROOM / each)), getattr(m, "n_ctx", 1 << 30)
+        if room < most:
+            return {"look": room, "text": "It keeps what every part of every layer did at every word, and a longer text would be more than the "
+                                          "screens can take in."}
+        made_for = self.gf.hp("context_length")
+        made_for = max(made_for) if isinstance(made_for, list) else made_for or 0
+        return {"look": most, "text": "That is the longest text this model was made for." if most >= made_for else
+                f"The model could take {made_for:,}, but Periscope opens it for {most:,}."}
+
+    def _room(self, ids: list[int], max_new: int, look: bool = False) -> int:
+        """How many tokens of an answer there is room for after these. RuntimeError if they are too many already, or none.
+        look: every part is recorded."""
+        if not ids:
+            raise RuntimeError("There is nothing to read: the text is empty.")
+        most = self.limits()["look"] if look and self.general else getattr(self.model, "n_ctx", None)
+        if most is None:
+            return max_new
+        if len(ids) >= most:
+            raise RuntimeError(f"This text is {len(ids):,} tokens long, and {'Periscope can record' if look else 'this model can read'} at "
+                               f"most {most:,} here, the answer included. Shorten it.")
+        return min(max_new, most - len(ids))
 
     def mixer_shape(self, l: int) -> tuple[int, int]:
         """(heads, numbers per head) of layer l's mixer output, before its output projection."""
@@ -690,6 +925,14 @@ class Engine:
         ch = m.comp_heads(l) if hasattr(m, "comp_heads") else None if m.is_attn(l) else getattr(m, "dn_heads", None)
         return ch or [[h] for h in range(m.n_mix)]
 
+    def n_mixers(self, l: int) -> int:
+        """How many mixer components layer l has (0: nothing in it reads the text in separate parts)."""
+        m = self.model
+        if not self.general:
+            return m.n_mix
+        ch = m.comp_heads(l)
+        return min(m.n_mix, m.mixer_shape(l)[0]) if ch is None else sum(1 for hs in ch if hs)
+
     def ffn_units(self, l: int) -> tuple[int, str]:
         """How many components layer l's FFN has, and what they are: experts, or clusters of neurons."""
         m = self.model
@@ -701,17 +944,18 @@ class Engine:
     def interventions(self, frozen: dict | None = None, steer: list | None = None):
         m = self.require()
         frozen = self.project.get("frozen", {}) if frozen is None else frozen
-        ivs = []
+        ivs, blocked = [], {}
         for cid, spec in frozen.items():
             if cid.startswith("layer:"):
-                ivs.append(Intervention(int(cid.split(":")[1]), "layer"))
+                if int(cid.split(":")[1]) < m.L:
+                    ivs.append(Intervention(int(cid.split(":")[1]), "layer"))
                 continue
             pc = parse_comp(cid)
             if not pc:
                 continue
             l, kind, idx = pc
             unit = "head" if kind == "mixer" else self.ffn_units(l)[1] if l < m.L else ""
-            if l >= m.L or idx >= (m.n_mix if kind == "mixer" else self.ffn_units(l)[0]):
+            if l >= m.L or idx >= (self.n_mixers(l) if kind == "mixer" else self.ffn_units(l)[0]):
                 continue                          # saved for another model of the same name
             mode = spec if isinstance(spec, str) else spec.get("mode", "zero")
             k = 1.0 if isinstance(spec, str) else float(spec.get("k", 1.0))
@@ -735,8 +979,21 @@ class Engine:
                 mode = "zero"
             ivs.append(Intervention(l, kind, idx, mode if mode != "amplify" else "scale",
                                     k if mode in ("scale", "amplify") else 0.0, vec))
+            if unit == "expert" and ivs[-1].mode in ("zero", "mean"):
+                blocked.setdefault(l, []).append(ivs[-1])
+        for l, some in blocked.items():
+            # The router picks another expert in place of a frozen one. Where too few are left to pick from, the frozen ones
+            # are picked all the same, and what they write is left out.
+            if len(some) > self.ffn_units(l)[0] - (m.parts[l]["experts"]["k"] if self.general else m.top_k):
+                for iv in some:
+                    iv.mode, iv.k, iv.vec = "scale", 0.0, None
         for s in steer or []:
+            if not 0 <= int(s["layer"]) < m.L:
+                raise RuntimeError(f"This model has layers 0 to {m.L - 1}; there is no layer {s['layer']} to steer at.")
             v = self.steer_vec(s["cat"], int(s["layer"]))
+            if v is None and self.general and self.stats is not None:
+                raise RuntimeError(f"There is no direction to steer towards “{s['cat']}”: labeling had no sample text about it that "
+                                   "this model can read.")
             if v is not None:
                 ivs.append(Intervention(int(s["layer"]), "steer", 0, "add", float(s.get("k", 4.0)), v))
         return ivs
@@ -763,6 +1020,7 @@ class Engine:
               frozen: dict | None = None, steer: list | None = None, raw: bool = False, job: Job | None = None):
         m, tok = self.require(), self.tok
         ids = tok.doc(prompt) if raw else tok.encode(tok.chat_prompt(prompt, system=system, think=think))
+        max_new = self._room(ids, max_new, look=True)
         ivs = self.interventions(frozen, steer)
         rec = Recorder(m.L, keep_resid=not self.big)
         with self.gpu:
@@ -799,7 +1057,7 @@ class Engine:
             tr["route"] = ffn.astype(np.float32)
             for l in range(m.L):
                 if self.ffn_units(l)[1] != "expert":
-                    tr["route"][l] = 0             # a dense layer among them: its cells are clusters of neurons
+                    tr["route"][l] = 0             # a layer without experts among them: its cells are clusters of neurons
         self.traces[tid] = tr
         size = lambda t: sum(a.nbytes for a in t.values() if isinstance(a, (np.ndarray, torch.Tensor)))      # noqa: E731
         while len(self.traces) > 12 or (len(self.traces) > 1 and sum(map(size, self.traces.values())) > TRACE_ROOM):
@@ -881,6 +1139,9 @@ class Engine:
         T = len(tr["ids"])
         L = tr["mix"].shape[0]
         layer_act = np.concatenate([tr["mix"], tr["ffn"]], 2).mean(2)  # [L, T]
+        if self.general:                                               # (of the parts a layer has, not of the most any has)
+            has = np.array([self.n_mixers(l) + self.ffn_units(l)[0] for l in range(L)])
+            layer_act = layer_act * ((tr["mix"].shape[2] + tr["ffn"].shape[2]) / np.maximum(has, 1))[:, None]
         return {
             "id": tr["id"], "prompt": tr["prompt"], "n_prompt": tr["n_prompt"], "pieces": tr["pieces"],
             "special": tr["special"], "text": tr["text"], "seconds": round(tr["seconds"], 2), "tps": round(tr["tps"], 1),
@@ -899,8 +1160,10 @@ class Engine:
     def lens(self, tid: str, t: int, k: int = 5):
         m, tok = self.require(), self.tok
         tr = self.get_trace(tid)
+        if not 0 <= t < len(tr["ids"]):
+            raise RuntimeError(f"This trace has words 0 to {len(tr['ids']) - 1}; there is no word {t}.")
         with self.gpu:
-            ids, ps = m.lens(self._read(tr, t), k)
+            ids, ps = m.lens(self._read(tr, t), max(1, min(k, m.vocab)))
         nxt = tr["ids"][t + 1] if t + 1 < len(tr["ids"]) else None
         rows = []
         for l in range(ids.shape[0]):
@@ -912,9 +1175,10 @@ class Engine:
         tr = self.get_trace(tid)
         m = self.require()
         mix, ffn = tr["mix"][:, t], tr["ffn"][:, t]
-        real = np.array([self.ffn_units(l)[0] for l in range(m.L)])[:, None] > np.arange(ffn.shape[1])[None]
-        acts = np.concatenate([mix, np.where(real, ffn, -1.0)], 1)      # [L, components]
-        flat, n = acts.ravel(), min(max(int(n), 0), int(mix.size + real.sum()))
+        real = np.concatenate([np.array([has(l) for l in range(m.L)])[:, None] > np.arange(a.shape[1])[None] for has, a in
+                               ((self.n_mixers, mix), (lambda l: self.ffn_units(l)[0], ffn))], 1)
+        acts = np.where(real, np.concatenate([mix, ffn], 1), -1.0)      # [L, components]
+        flat, n = acts.ravel(), min(max(int(n), 0), int(real.sum()))
         if not n:
             return []
         floor = np.partition(flat, flat.size - n)[flat.size - n]        # the n-th largest: only those can be among them
@@ -1029,6 +1293,8 @@ class Engine:
             if not pc:
                 raise ValueError(f"Unknown component '{name}'")
             l, kind, idx = pc
+            if l >= L or idx >= tr["mix" if kind == "mixer" else "ffn"].shape[2]:
+                raise ValueError(f"This model has no part {cid}")
             series = tr["mix"][l, :, idx] if kind == "mixer" else tr["ffn"][l, :, idx]
             ok = {">": series > val, ">=": series >= val, "<": series < val, "<=": series <= val}[op]
             grid[:, l] = ok
@@ -1065,7 +1331,7 @@ class Engine:
         mo, fo = tr["mix_out"][:, t], tr["ffn_out"][:, t]
         norm = tr["resid_norm"][:, t] if "resid_norm" in tr else tr["resid"][:, t].float().norm(dim=-1)
         lens = self.lens(tid, t, 1)
-        return {"t": t, "mix_out": mo.tolist(), "ffn_out": fo.tolist(), "resid_norm": norm.tolist(),
+        return {"t": t, "mix_out": finite(mo), "ffn_out": finite(fo), "resid_norm": finite(norm),
                 "lens": [{"piece": r["top"][0]["piece"], "p": r["top"][0]["p"]} for r in lens["rows"]],
                 "next": lens["next"]}
 
@@ -1082,6 +1348,7 @@ class Engine:
         `job` this shows how far it is (from `at`, over `share` of the job) and a stop ends it within a layer. `keep` takes
         the log-probabilities each word was picked from."""
         m, stop = self.model, self.tok.stop_ids
+        max_new = self._room(ids, max_new)
         if not self.big:
             return m.generate(ids, max_new=max_new, stop_ids=stop, ivs=ivs, on_token=None if job is None else lambda t: job.check())
         st, feed, out = m.new_state(), ids, []
@@ -1136,6 +1403,7 @@ class Engine:
                 job: Job | None = None):
         m, tok = self.require(), self.tok
         ids = tok.encode(tok.chat_prompt(prompt))
+        max_new = self._room(ids, max_new)
         ivs = self.interventions(frozen, steer)
         with self.gpu:
             if self.big:
@@ -1168,10 +1436,14 @@ class Engine:
 
     def _sample_texts(self) -> tuple[list[tuple[str, str]], list[list[int]], int]:
         """The texts components are labeled with: [(category, text)], their token ids, and how many tokens at the start of
-        each are left out (the start-of-text token is an outlier in every model that uses one)."""
-        tok = self.tok
+        each are left out (the start-of-text token is an outlier in every model that uses one). A text of which this model's
+        vocabulary has no word at all isn't among them."""
+        tok, s0 = self.tok, 1 if self.tok.bos_text else 0
         passages = [(c, p) for c in CAT_KEYS for p in CORPUS[c]] + [("neutral", p) for p in NEUTRAL]
-        return passages, [tok.doc(p) for _, p in passages], 1 if tok.bos_text else 0
+        both = [(p, ids) for p, ids in zip(passages, [tok.doc(p) for _, p in passages]) if len(ids) > s0]
+        if all(c == "neutral" for (c, _), _ in both):
+            raise RuntimeError("This model's vocabulary has no words for any of the sample texts, so its parts can't be labeled.")
+        return [p for p, _ in both], [ids for _, ids in both], s0
 
     @staticmethod
     def _component(means, zk, vals, p99: float, mu: float, tok_ctx, passages, keep: int = 8, sparse: bool = False) -> dict:
@@ -1233,6 +1505,7 @@ class Engine:
         m, tok = self.require(), self.tok
         L, D, K, dev = m.L, m.D, len(CAT_KEYS), m.device
         passages, enc, s0 = self._sample_texts()
+        enc = [e[:getattr(m, "n_ctx", None)] for e in enc]             # (for a model that was made for very short texts)
         scored = [i for i, (c, _) in enumerate(passages) if c != "neutral"]
         tc = np.array([CAT_KEYS.index(passages[i][0]) for i in scored for _ in enc[i][s0:]])
         tok_ctx = []
@@ -1243,7 +1516,7 @@ class Engine:
         cats /= np.maximum(cats.sum(1, keepdims=True), 1)
         # the probe for induction heads: random tokens, twice
         hi, rng = min(30000, m.vocab), np.random.default_rng(0)
-        rand = rng.integers(min(1000, hi // 2), hi, 40).tolist()
+        rand = rng.integers(min(1000, hi // 2), hi, min(40, getattr(m, "n_ctx", 81) // 2 - 1)).tolist()
         pre, n = [tok.bos_id] if s0 else [], len(rand)
         rows = torch.arange(n, 2 * n - 1) + len(pre)
         prev = torch.arange(1, 2 * n) + len(pre)
@@ -1261,9 +1534,11 @@ class Engine:
         def finish(l):
             """All texts are through layer l: score its components."""
             units, unit = m.ffn_units(l)
-            for kind, got, C in (("mixer", mix, m.n_mix), ("ffn", ffn, units)):
+            for kind, got, C in (("mixer", mix, self.n_mixers(l)), ("ffn", ffn, units)):
                 a = torch.cat([got[l][i][:, :C] for i in scored]).float().cpu().numpy()                 # [tokens, C]
                 got[l] = None
+                if not C:
+                    continue                               # this layer has no such part
                 sparse = kind == "ffn" and unit == "expert"
                 mu, sd, cm = a.mean(0), a.std(0) + 1e-9, cats @ a                                       # cm [K, C]
                 p99 = np.percentile(a, 99, axis=0)
@@ -1284,14 +1559,14 @@ class Engine:
                     if sparse:
                         e["expert"] = {"usage": round(float((a[:, i] > 0).mean()), 3), "mean_weight": round(float(mu[i]), 4)}
                     elif kind == "ffn":
-                        G = m.FF // DENSE_GROUPS
+                        G = m.neurons(l) // DENSE_GROUPS
                         e["neurons"] = {"first": list(range(i * G, i * G + min(12, G))), "n": int(G), "mix": {}}
                     else:
                         self._circuit(e, circuit.get(cid))
             if unit == "expert":
                 w = act_sum.pop(l)
                 es = torch.nonzero(w > 0)[:, 0].tolist()
-                at = torch.tensor(es, device=dev)
+                at = torch.tensor(es, dtype=torch.long, device=dev)
                 xs = in_sum.pop(l)[at] / w[at][:, None]
                 out = run_each(m, l, es, xs)
             else:
@@ -1299,10 +1574,10 @@ class Engine:
                 ffn_mean[l] = (act_sum.pop(l) / len(tc)).cpu().numpy()
                 if not es:
                     return
-                G, x = m.FF // DENSE_GROUPS, torch.zeros(len(es), m.FF, device=dev)
+                G, x = m.neurons(l) // DENSE_GROUPS, torch.zeros(len(es), m.neurons(l), device=dev)
                 for i, g in enumerate(es):
                     x[i, g * G:(g + 1) * G] = torch.from_numpy(ffn_mean[l][g * G:(g + 1) * G]).to(dev)
-                out = m.w(l, "ffn_down.weight").mm(x)
+                out = (m.W[m.parts[l]["neurons"]["weight"]] if self.general else m.w(l, "ffn_down.weight")).mm(x)
             writes.append(([comp_id(l, "ffn", e) for e in es], out.to(torch.float16).cpu()))
 
         def hooks_for(i):
@@ -1339,7 +1614,7 @@ class Engine:
         def probe(l, a):                                                   # a [H, T, T]
             r, p = rows.to(a.device), prev.to(a.device)
             ind, pr = a[:, r, r - n + 1].mean(-1).tolist(), a[:, p, p - 1].mean(-1).tolist()
-            for h in range(len(ind)):
+            for h in range(min(len(ind), self.n_mixers(l))):
                 cid = comp_id(l, "mixer", h)
                 circuit[cid] = {"induction": round(ind[h], 3), "prev": round(pr[h], 3)}
                 if cid in comps:
@@ -1354,7 +1629,7 @@ class Engine:
                            hooks=[{"attn": probe, "streams": count}] + [hooks_for(i) for i in range(len(enc))])
             job.step(0.9, "Reading off what each expert promotes")
             ids = [c for cs, _ in writes for c in cs]
-            if ids:
+            if ids and int(m.out_w.shape[1]) == D:                      # (else something stands between the layers and the words)
                 ups, downs = self._top_tokens(torch.cat([w for _, w in writes]), 6, 4, job)
                 for cid, up, down in zip(ids, ups, downs):
                     comps[cid]["promotes"] = [tok.piece(i) for i in up]
@@ -1363,9 +1638,9 @@ class Engine:
                       "mix_mean": pad_rows([(mix_sum[l] / len(tc)).cpu().numpy() for l in range(L)], m.mix_dim),
                       "ffn_mean": pad_rows([ffn_mean.get(l, st["ffn_mu"][l]) for l in range(L)],
                                            max([m.n_ffn_groups, *(len(v) for v in ffn_mean.values())])),
-                      **{f"resid_{c}": resid[:, i].cpu().numpy() for i, c in enumerate(keys)}}
+                      **{f"resid_{c}": resid[:, i].cpu().numpy() for i, c in enumerate(keys) if any(c == x for x, _ in passages)}}
         order = {cid: i for i, cid in enumerate(comp_id(l, k, i) for l in range(L) for k, C in
-                                                (("mixer", m.n_mix), ("ffn", m.ffn_units(l)[0])) for i in range(C))}
+                                                (("mixer", self.n_mixers(l)), ("ffn", m.ffn_units(l)[0])) for i in range(C))}
         res = self._keep_labels(dict(sorted(comps.items(), key=lambda kv: order[kv[0]])), len(tc),
                                 "corpus selectivity + attention tests, all sample texts in one pass over the weights")
         job.msg = f"Labeled {res['n_labeled']}/{res['n_total']} components"
@@ -1426,7 +1701,7 @@ class Engine:
             cnt[k] += len(enc[pi]) - s0
 
             def h_ffn(l, act, k=k):
-                act = act[s0:]
+                act = act[s0:, :FF]                # (neurons that are left over after 24 equal clusters belong to none)
                 aa = act.abs()
                 cat_abs[l, k] += aa.sum(0)
                 sq[l] += aa.pow(2).sum(0)
@@ -1558,7 +1833,7 @@ class Engine:
 
     def group_neurons(self, l: int, g: int):
         if self.big:              # an expert is its own group; a dense layer's clusters are neighbouring neurons
-            G = 1 if self.ffn_units(l)[1] == "expert" else self.model.FF // DENSE_GROUPS
+            G = 1 if self.ffn_units(l)[1] == "expert" else self.model.neurons(l) // DENSE_GROUPS
             return list(range(g * G, (g + 1) * G))
         G = self.model.ffn_group
         if self.stats is not None and "ffn_perm" in self.stats:
@@ -1576,6 +1851,8 @@ class Engine:
         if not self.labels or cid not in self.labels["components"]:
             raise RuntimeError("Run labeling first")
         lab = self.labels["components"][cid]
+        if not lab["examples"]:
+            raise RuntimeError("No sample text made this part work, so there is nothing to name it by.")
         ex = "\n".join(f"- ...{e['pre']}[[{e['tok']}]]{e['post']}..." for e in lab["examples"][:8])
         q = ("Below are text snippets where one internal feature of a language model fires most strongly. "
              "The token in [[double brackets]] is where it fires.\n" + ex +
@@ -1584,6 +1861,8 @@ class Engine:
         with self.gpu:
             out = self.write(ids, 16, job)
         name = tok.decode(out).strip().strip('."').split("\n")[0][:60]
+        if not name:
+            raise RuntimeError("The model gave no name for this part. It keeps the one it has; you can type another.")
         lab["label"] = name
         lab["method"] = "LLM-named from top examples"
         (self.proj_dir() / "labels.json").write_text(json.dumps(self.labels))
@@ -1594,17 +1873,19 @@ class Engine:
         tok = self.tok
         if prompt.startswith("@chat "):          # a chat turn, rendered in this model's own chat format
             return tok.encode(tok.chat_prompt(prompt[6:]))
-        return tok.doc(prompt) if prompt else (tok.doc("") or tok.encode("\n"))
+        return (tok.doc(prompt) if prompt else []) or tok.doc("") or tok.encode("\n") or [0]
 
     def _probe_texts(self, keys: list[str]) -> tuple[dict, list]:
         """The skill questions as the texts to run and the numbers to read off them: ({token ids: {position: row}},
-        [(skill, right option, [[(row, token), …] for each option])]). Options that begin alike share their text."""
+        [(skill, right option, [[(row, token), …] for each option])]). Options that begin alike share their text. No options
+        for a question whose answers this model's vocabulary has no words for."""
         texts, items, rows = {}, [], 0
         for k in keys:
             for prompt, options, correct in PROBES[k]["items"]:
                 p_ids, want = self._probe_ids(prompt), []
-                for opt in options:
-                    o_ids, picks = self.tok.encode(opt), []
+                said = [self.tok.encode(opt) for opt in options]
+                for o_ids in said if all(said) else []:
+                    picks = []
                     at = texts.setdefault(tuple(p_ids + o_ids[:-1]), {})
                     for j, t in enumerate(o_ids):
                         if len(p_ids) - 1 + j not in at:
@@ -1648,7 +1929,7 @@ class Engine:
                     got.append(([(i, row) for row in where.values()], m.readout(x[torch.tensor(list(where), device=x.device)])))
             return {"streams": streams}
         with self.gpu, torch.no_grad():
-            for part in passes:
+            for part in passes if todo else []:
                 got: list = []
                 m.forward_many([ids for _, ids, _ in part], ivs=[sets[i] or [] for i, _, _ in part], logits_for="none",
                                hooks=[see(i, where, got) for i, _, where in part])
@@ -1663,6 +1944,10 @@ class Engine:
         for one in lp:
             res: dict = {k: {"acc": [], "margin": []} for k in keys}
             for k, correct, want in items:
+                if not want:                       # it can't write the right answer: that is not knowing it, whatever is frozen
+                    res[k]["acc"].append(0)
+                    res[k]["margin"].append(0.0)
+                    continue
                 lps = [sum(one[x] for x in picks) for picks in want]
                 res[k]["acc"].append(int(np.argmax(lps) == correct))
                 res[k]["margin"].append(lps[correct] - max(v for i, v in enumerate(lps) if i != correct))
@@ -1792,7 +2077,7 @@ class Engine:
 
     # ================================================================ steering / transplant
     def steer_vec(self, cat: str, layer: int):
-        if self.stats is None or f"resid_{cat}" not in self.stats:
+        if self.stats is None or f"resid_{cat}" not in self.stats or "resid_neutral" not in self.stats:
             return None
         v = self.stats[f"resid_{cat}"][layer + 1] - self.stats["resid_neutral"][layer + 1]
         v = v / max(np.linalg.norm(v), 1e-6)
@@ -1807,9 +2092,14 @@ class Engine:
         return torch.from_numpy(v.astype(np.float32))
 
     def module_slices(self, cid: str):
-        """Weight slices (tensor, axis, start, stop) that belong to one component."""
+        """Weight slices (tensor, axis, start, stop) that belong to one component. Empty where its weights can't be told from
+        those of its neighbours."""
         m = self.require()
-        l, kind, idx = parse_comp(cid)
+        l, kind, idx = parse_comp(cid) or (m.L, "", 0)
+        if l >= m.L or idx >= (self.n_mixers(l) if kind == "mixer" else self.ffn_units(l)[0]):
+            raise RuntimeError(f"This model has no part {cid}")
+        if hasattr(m, "ffn_slices"):
+            return m.mixer_slices(l, idx) if kind == "mixer" else m.ffn_slices(l, idx)
         p = f"blk.{l}."
         if kind == "ffn" and self.ffn_units(l)[1] == "expert":   # its slice of every expert tensor plus its router row
             return [(p + n, 0, idx, idx + 1) for n in ("ffn_gate_up_exps.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight",
@@ -1888,7 +2178,11 @@ class Engine:
         dst = open_parts(tinfo.get("parts") or [tinfo["path"]])
         where: dict[str, list] = {}
         for cid in mod["components"]:
-            for (tn, axis, a, b) in self.module_slices(cid):
+            slices = self.module_slices(cid)
+            if not slices:
+                raise RuntimeError(f"The weights of {cid} lie mixed with those of the parts beside it, so it can't be cut out of this "
+                                   "model. Leave it out of the module.")
+            for (tn, axis, a, b) in slices:
                 if method == "amplify" and tn.endswith("exp_probs_b.bias"):
                     continue                        # how often an expert is picked isn't how much it does
                 where.setdefault(tn, []).append((axis, a if b is None else slice(a, b)))
@@ -1916,7 +2210,7 @@ class Engine:
         path = self._export_path(out_name)
         wrote = self._write_copy(dst, path, replaced, job)
         res = {"path": path, "tensors": len(replaced), "bytes": wrote["bytes"], "serve": serve_command(path)}
-        if register if register is not None else (tinfo.get("source") == "ollama" and tinfo.get("arch") not in BIG):
+        if register if register is not None else (tinfo.get("source") == "ollama" and not tinfo.get("big")):
             res["ollama"] = out_name
             res["log"] = ollama_create(out_name, path, tinfo.get("renderer"), tinfo.get("parser"), tinfo.get("parameters") or "",
                                        tinfo.get("template"), tinfo.get("system"))
@@ -1938,7 +2232,7 @@ class Engine:
     def current_array(self, name: str) -> np.ndarray:
         if self.big:
             W = self._weight(name)
-            a = self.original_array(name) if W is None else W.numpy() if isinstance(W, Matrix) else W.cpu().numpy()
+            a = self.original_array(name) if W is None else W.numpy() if isinstance(W, (Matrix, Experts)) else W.cpu().numpy()
             return a.reshape(tuple(reversed(self.gf.tensors[name].shape)))
         if name in self.edit_cache:
             return self.edit_cache[name]
@@ -2049,7 +2343,8 @@ class Engine:
                 raise RuntimeError(f"These edits would take {need / 1e9:.1f} GB of memory next to the model, and {room / 1e9:.1f} "
                                    "GB is the most that leaves it room to run." + (
                                        " Change fewer experts at a time (each band of rows of a stack of experts is one expert)."
-                                       if any(e.get("op") != "strand" for e in self.project["edits"]) else ""))
+                                       if any(e.get("op") != "strand" and isinstance(self._weight(e["tensor"]), Experts)
+                                              for e in self.project["edits"]) else ""))
             for name in names:
                 self._reapply_big(name)
             m.store.budget = max(memory.FLOOR, self.plan["budget"] - need)
@@ -2073,10 +2368,10 @@ class Engine:
         expert, and without a region it is all of it; stored, rows always count over the whole stack."""
         name, sh = e["tensor"], self.gf.tensors[e["tensor"]].shape
         W = self._weight(name)
+        if name.startswith("per_layer_token_embd") and not self.general:
+            raise RuntimeError("The table of short phrases can't be edited: it is read a few rows at a time and never whole.")
         if W is None:
             raise RuntimeError(f"Periscope doesn't run {name}, so changing it would do nothing.")
-        if name in ("token_embd.weight", "output.weight") or name.startswith("per_layer_token_embd"):
-            raise RuntimeError("The word tables can't be edited yet: they have hundreds of thousands of rows.")
         if e.get("op") not in ("zero", "scale", "prune", "noise", "mean"):
             raise RuntimeError(f"Unknown edit “{e.get('op')}”: zero, scale, prune, noise or mean")
         cols, rows = int(sh[0]), int(math.prod(sh[1:]))
@@ -2112,8 +2407,9 @@ class Engine:
         self.require()
         if e["tensor"] not in self.gf.tensors:
             raise RuntimeError("Unknown tensor")
-        if e["tensor"] == "token_embd.weight":
-            raise RuntimeError("Editing the 248k-row embedding table isn't supported yet")
+        if e["tensor"] == "token_embd.weight" and not self.big:
+            raise RuntimeError(f"The word table of {self.model_name} can't be edited while the model is held in memory whole: it has "
+                               f"{self.model.vocab:,} rows.")
         if self.big:
             e = self._checked_edit(dict(e))
         e = {**e, "id": uuid.uuid4().hex[:6], "created": time.time()}
@@ -2149,6 +2445,8 @@ class Engine:
                 a[i] = W.edited[int(rows[i]) // out][int(rows[i]) % out].cpu().numpy()
         elif edited and isinstance(W, Matrix) and W.edited is not None:
             a = W.edited.reshape(-1, W.shape[-1])[torch.from_numpy(rows).to(W.edited.device)].cpu().numpy()
+        elif edited and isinstance(W, torch.Tensor):
+            a = W.reshape(-1, W.shape[-1])[torch.from_numpy(rows).to(W.device)].cpu().numpy()
         return a
 
     def _view_big(self, name: str, expert: int | None, H: int) -> tuple[np.ndarray, np.ndarray, int, bool]:
@@ -2168,7 +2466,7 @@ class Engine:
         if rows * cols > VIEW_ROOM:
             n = max(H, VIEW_ROOM // 4 // cols)
             pick = (np.arange(n, dtype=np.int64) * rows + rows // 2) // n
-            orig, edited = self._rows_of(name, pick, False), bool(getattr(W, "edited", None) is not None and len(W.edited))
+            orig, edited = self._rows_of(name, pick, False), any(e["tensor"] == name for e in self.project["edits"])
             return (self._rows_of(name, pick) if edited else orig), orig, rows, edited
         edited = any(e["tensor"] == name for e in self.project["edits"])
         if stack:                                  # a small model's: all of it, expert by expert

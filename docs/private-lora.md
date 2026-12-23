@@ -1,5 +1,9 @@
 # Private versions of Qwen4 and GLM-5.3-Flash, made from your knowledge packs
 
+> **Another model?** Llama, Mistral, DeepSeek, gpt-oss and every other text model Periscope opens is trained on this
+> computer, exactly like in [On this computer](#on-this-computer) below; [teach-your-models.md](teach-your-models.md#8-every-other-model-an-adapter-trained-here)
+> says how long that takes. The recipes for other machines in the rest of this guide are for these two models only.
+
 This guide takes what your knowledge packs hold (confirmed facts, accepted answers, corrected pairs) and makes it a
 permanent part of Qwen4 35B-A3B and GLM-5.3-Flash. There are two ways:
 
@@ -25,7 +29,7 @@ python -m periscope.packs variant show glm-godot
 
 `inspect` and `plan` say what it takes before anything runs; `build` ends with KEEP, the adapter and the llama-server
 command that loads it, or DON'T KEEP and why. Each step is explained in
-[teach-your-models.md](teach-your-models.md#8-qwen4-and-glm-53-flash-an-adapter-trained-here), and which file to download
+[teach-your-models.md](teach-your-models.md#8-every-other-model-an-adapter-trained-here), and which file to download
 and how long each size of Mac takes in the [README](../README.md#qwen4-and-glm-53-flash-on-a-macbook-pro).
 
 To shorten it: fewer steps (`--steps 40`), fewer questions (`--questions 12`), no Godot tasks (`--godot-tasks 0`), or a

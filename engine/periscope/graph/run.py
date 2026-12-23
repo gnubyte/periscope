@@ -155,6 +155,7 @@ class Step:
         self.weights, self.blob, self.state = weights, blob, state
         self.device = torch.device(device)
         self.made, self.sent, self.picked, self.new, self.back = {}, {}, None, {}, False
+        self.meets, self.met = False, None         # see run_many
         self.program = program.fit(self, state)
 
     def cells(self):
@@ -1206,42 +1207,111 @@ def run(program, weights, blob, state, device, start=None, stop=None, live=None,
               replaces it is written into the tensor it looks at. (Copy what you keep of a cache: it is written in place.)
     grad      nothing is written in place, results can be differentiated, `state` is not touched; what would have been
               written to it is in the result's `.step.new`. (Under torch.no_grad() all this holds but for the gradients.)"""
-    a, b = 0 if start is None else start, len(program.order) if stop is None else stop
-    step = live.step if isinstance(live, Live) else None
-    if step is None or step.base is not program or step.blob is not blob:
-        step = Step(program, weights, blob, state, device)
-    step.weights, step.state = weights, state
-    program = step.program                         # the same, for the cells in use
-    v = [None] * (4 * len(program.tensors))
-    for i, x in (live or {}).items():
-        v[i] = x
-    if a:
-        gone = [i for i in program.live(a) if v[i] is None]
-        if gone:
-            raise ValueError(f"Running from operation {a} needs the values of "
-                             f"{', '.join(program.tensors[i]['name'] or str(i) for i in gone[:5])} in `live`")
-    hooks = _hooks(program, hook, nodes) if hook is not None else {}
-    edges = [a] + [s.start for s in program.segments if a < s.start < b] + [b]
+    return run_many([(program, blob, state, start, stop, live, hook)], weights, device, grad, nodes)[0]
+
+
+def run_many(jobs, weights, device, grad=False, nodes=None):
+    """`run` for the same piece of several texts, jobs = [(program, blob, state, start, stop, live, hook)]: a list of what
+    it returns for each. One text goes after the other, but where words go to experts all texts wait for each other, so
+    that each expert is read and expanded once for all of them."""
+    ways = [_Way(weights, device, grad, nodes, *job) for job in jobs]
+    names = [w.experts() for w in ways] if len(ways) > 1 else [[]]
+    together = bool(names[0]) and all(n == names[0] for n in names)
     with torch.set_grad_enabled(grad and torch.is_grad_enabled()):
+        if not together:
+            for w in ways:
+                for _ in w.go():
+                    pass
+        else:
+            going, picked = [w.go(True) for w in ways], (None, None)
+            for w in ways:
+                w.step.meets = True
+            try:
+                while all([next(g, None) for g in going]):
+                    picked = _meet([w.step for w in ways], picked)
+            finally:
+                for w in ways:
+                    w.step.meets, w.step.met = False, None
+    return [w.out() for w in ways]
+
+
+def _meet(steps, picked):
+    """All these texts want products with the same experts: works them out in one go. picked: (their picks, who goes to which
+    expert) of the last time, for an expert has several matrices."""
+    asked = [s.met for s in steps]
+    w, _, _, _, per, out, at = asked[0]
+    ids = [a[2] for a in asked]
+    if picked[0] is None or any(a is not b for a, b in zip(picked[0], ids)):
+        groups = ops.group(torch.cat([i.reshape(a[3]) for i, a in zip(ids, asked)]))
+        steps[0].ahead(None, at, [e for es, _ in groups.parts for e in es])
+        picked = ids, groups
+    y = ops.picked_products(w, torch.cat([a[1] for a in asked]), picked[1], per, out)
+    for s, part in zip(steps, y.split([math.prod(a[3]) for a in asked])):
+        s.met = part
+    return picked
+
+
+class _Way:
+    """One text on its way through a piece of its program."""
+
+    def __init__(self, weights, device, grad, nodes, program, blob, state, start, stop, live, hook):
+        self.a, self.b = 0 if start is None else start, len(program.order) if stop is None else stop
+        step = live.step if isinstance(live, Live) else None
+        if step is None or step.base is not program or step.blob is not blob:
+            step = Step(program, weights, blob, state, device)
+        step.weights, step.state = weights, state
+        program = step.program                     # the same, for the cells in use
+        v = [None] * (4 * len(program.tensors))
+        for i, x in (live or {}).items():
+            v[i] = x
+        if self.a:
+            gone = [i for i in program.live(self.a) if v[i] is None]
+            if gone:
+                raise ValueError(f"Running from operation {self.a} needs the values of "
+                                 f"{', '.join(program.tensors[i]['name'] or str(i) for i in gone[:5])} in `live`")
+        self.program, self.step, self.v, self.grad = program, step, v, grad
+        self.hooks = _hooks(program, hook, nodes) if hook is not None else {}
+
+    def experts(self):
+        """The names of the experts it comes to, in order."""
+        T, p = self.program.tensors, self.program
+        return [T[T[i]["src"][0]]["name"] for i in p.order[self.a:self.b] if T[i]["op"] == "MUL_MAT_ID"]
+
+    def go(self, together=False):
+        """Runs it. together: stops where it wants products with experts, to go on when `step.met` holds them."""
+        a, b, v, step, program = self.a, self.b, self.v, self.step, self.program
+        edges = [a] + [s.start for s in program.segments if a < s.start < b] + [b]
         for p, q in zip(edges, edges[1:]):
             step.ahead(p)
-            unit = program.unit(p, q, grad)
-            there = {unit.place[i]: hs for i, hs in hooks.items() if i in unit.place}
-            if there:
-                _hooked(program, unit, v, step, there, grad)
+            unit = program.unit(p, q, self.grad)
+            there = {unit.place[i]: hs for i, hs in self.hooks.items() if i in unit.place}
+            stops = {unit.place[i] for i in unit.place if program.tensors[i]["op"] == "MUL_MAT_ID"} if together else ()
+            if not there and not stops:
+                for fn, gone in unit.steps:
+                    fn(v, step)
+                    for k in gone:
+                        v[k] = None
                 continue
-            for fn, gone in unit.steps:
+            for k, (fn, gone) in enumerate(unit.steps):
                 fn(v, step)
-                for k in gone:
-                    v[k] = None
-    out = Live((i, v[i]) for i in program.live(b))
-    for i in program.outputs:
-        r = program.root[i]
-        if r in out and r != i:
-            how = program.view(i)[0]
-            out[i] = out[r] if how is None else how(out[r])
-    out.step = step
-    return out
+                if k in stops:
+                    yield True
+                    fn(v, step)
+                if k in there:
+                    _hooked(program, v, step, there[k], self.grad)
+                for j in gone:
+                    v[j] = None
+
+    def out(self):
+        program, v = self.program, self.v
+        out = Live((i, v[i]) for i in program.live(self.b))
+        for i in program.outputs:
+            r = program.root[i]
+            if r in out and r != i:
+                how = program.view(i)[0]
+                out[i] = out[r] if how is None else how(out[r])
+        out.step = self.step
+        return out
 
 
 def walk_back(program, weights, blob, state, device, loss, stop=0, hook=None, nodes=None):
@@ -1320,28 +1390,24 @@ def _hooks(program, hook, nodes):
     return out
 
 
-def _hooked(program, unit, v, step, there, grad):
-    for k, (fn, gone) in enumerate(unit.steps):
-        fn(v, step)
-        for i, hook in there.get(k, ()):
-            r, (how, _) = program.root[i], program.view(i)
-            x = v[r] if how is None else how(v[r])
-            y = hook(i, x)
-            if y is None or y is x:
-                continue
-            y = torch.as_tensor(y, device=x.device).to(x.dtype).expand(x.shape)
-            if not grad and program.is_state(r):
-                x.copy_(y)
-            elif how is None:
-                v[r] = y.contiguous().clone() if r in program.written else y
-            else:
-                w = v[r].contiguous().clone()
-                how(w).copy_(y)
-                v[r] = w
-                if program.is_state(r):
-                    step.new[program.keys[r]] = w
-        for k in gone:
-            v[k] = None
+def _hooked(program, v, step, hooks, grad):
+    for i, hook in hooks:
+        r, (how, _) = program.root[i], program.view(i)
+        x = v[r] if how is None else how(v[r])
+        y = hook(i, x)
+        if y is None or y is x:
+            continue
+        y = torch.as_tensor(y, device=x.device).to(x.dtype).expand(x.shape)
+        if not grad and program.is_state(r):
+            x.copy_(y)
+        elif how is None:
+            v[r] = y.contiguous().clone() if r in program.written else y
+        else:
+            w = v[r].contiguous().clone()
+            how(w).copy_(y)
+            v[r] = w
+            if program.is_state(r):
+                step.new[program.keys[r]] = w
 
 
 class FileWeights(MutableMapping):

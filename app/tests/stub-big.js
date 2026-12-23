@@ -17,6 +17,7 @@ const CATS = ['syntax', 'lang', 'fact', 'code', 'math', 'reason', 'format', 'saf
 const CATEGORIES = { syntax: 'Syntax & grammar', lang: 'Multilingual', fact: 'Factual recall', code: 'Code', math: 'Math', reason: 'Reasoning', format: 'Formatting', safety: 'Safety / refusal' };
 const WORDS = { syntax: [' the', ' of', ' which', ','], lang: [' bonjour', ' добро', ' gracias', ' hola'], fact: [' Paris', ' 1969', ' Einstein', ' Nile'], code: [' func', ' return', ' var', ' velocity'],
   math: [' 42', ' ×', ' sum', ' ='], reason: [' because', ' therefore', ' so', ' if'], format: ['\n- ', '\n\n', '**', ' {'], safety: [' cannot', ' harmful', ' weapon', ' sorry'] };
+const { GENERAL, pickerRows } = require('./stub-general');
 const GB = 1e9, GIB = 1024 ** 3;
 
 // a small seeded generator: the same numbers on every run
@@ -100,40 +101,48 @@ const MODELS = {
     type: (l) => (l % 4 === 3 ? 'attn' : 'deltanet'), shapes: shapesQwen35, device: 'mps' },
   granite: { name: 'granite3.1-moe:1b', path: '/m/granite.gguf', arch: 'granitemoe', big: false, moe: true, params: 1.3e9, L: 24, H: 16, E: 32, K: 8, group: 1,
     hp: { layers: 24, d_model: 1024, ffn: 512, heads: 16, kv_heads: 8, head_dim: 64, vocab: 49155, context: 131072 }, type: () => 'moe', shapes: shapesGranite, device: 'mps' },
+  ...GENERAL,   // the general engine's (stub-general.js)
 };
 
 function openModel(kind) {
   const m = MODELS[kind];
   return { kind, m, labels: null, skills: null, sweeps: {}, project: { symbols: {}, frozen: {}, breakpoints: [], edits: [], modules: {} }, traces: {}, strands: [], live: null };
 }
-const nff = (m) => m.E || m.clusters;
-const ffnOf = (m, l) => (m.ffn ? m.ffn(l) : { n: nff(m), kind: m.moe ? 'expert' : 'cluster' });
+const nff = (m) => (m.graph ? m.traceF || m.F : m.E || m.clusters);      // (a trace may have more rows than any layer has parts: zeros)
+const ffnOf = (m, l) => (m.graph ? m.rows[l].ffn : m.ffn ? m.ffn(l) : { n: nff(m), kind: m.moe ? 'expert' : 'cluster' });
+const mixOf = (m, l) => (m.graph ? m.rows[l].mixer.n : m.H);      // parts of a layer's mixer (0 when it has none)
+const blind = (m, l) => m.graph && !m.rows[l].lens;               // no next-word guess can be read after this layer
+const outOf = (m, l) => m.shapes(l).map((t) => t.name).find((n) => /\.(attn_output|ssm_out|time_mix_output|shortconv\.out_proj|ffn_down)\.weight$/.test(n));   // a weight a strand can sit on
 
+const planOf = (o) => o.m.plan || PLANS[o.kind];
 function structure(o) {
   const m = o.m;
   const layers = Array.from({ length: m.L }, (_, l) => {
     const tensors = m.shapes(l).sort((a, b) => (a.name < b.name ? -1 : 1));
+    if (m.graph) return { l, params: tensors.reduce((a, t) => a + t.shape.reduce((x, y) => x * y, 1), 0), tensors, ...m.rows[l] };
     return { l, type: m.type(l), params: tensors.reduce((a, t) => a + t.shape.reduce((x, y) => x * y, 1), 0), tensors,
       ...(m.big ? { mixer: m.mixer(l), ffn: m.ffn(l), ...(m.engram === l ? { engram: true } : {}) } : {}) };
   });
-  return { name: m.name, arch: m.arch, path: m.path, params: m.params, file_type: 15, hp: m.hp, n_mix: m.H, n_ffn_groups: nff(m), ffn_group_size: m.group || 1, moe: m.moe, experts: m.E, top_k: m.K, family: FAMILY[m.arch], bos: false, layers,
+  return { name: m.name, arch: m.arch, path: m.path, params: m.params, file_type: 15, hp: m.hp, n_mix: m.H, n_ffn_groups: nff(m), ffn_group_size: m.group || 1, moe: m.moe, experts: m.E, top_k: m.K, family: m.family || FAMILY[m.arch], bos: false, layers,
     global: [{ name: 'token_embd.weight', dtype: 'Q8_0', shape: [m.hp.d_model, m.hp.vocab] }, { name: 'output_norm.weight', dtype: 'F32', shape: [m.hp.d_model] }], n_tensors: layers.reduce((a, x) => a + x.tensors.length, 2), tied_embeddings: false, device: m.device,
     labels: o.labels, project: o.project, categories: CATEGORIES, skills: o.skills, info: { name: m.name, path: m.path },
-    ...(m.big ? { big: true, plan: PLANS[o.kind], speed: m.speed } : {}) };
+    ...(m.big ? { big: true, plan: planOf(o), speed: m.speed } : {}), ...(m.graph ? { engine: 'graph', layer_types: m.types, ...(m.causal === false ? { causal: false } : {}), ...(m.limits ? { limits: m.limits } : {}) } : {}) };
 }
 
+const kOf = (m) => m.K || Math.min(2, m.E);         // experts a word uses
 function label(o) {
   const m = o.m, r = rng(7), comps = {}; let n = 0, tot = 0;
-  for (let l = 0; l < m.L; l++) for (const [kind, C] of [['H', m.H], ['G', ffnOf(m, l).n]]) for (let i = 0; i < C; i++) {
+  for (let l = 0; l < m.L; l++) for (const [kind, C] of [['H', mixOf(m, l)], ['G', ffnOf(m, l).n]]) for (let i = 0; i < C; i++) {
     const favour = Math.floor(8 * Math.min(0.999, Math.max(0, l / m.L + (r() - 0.5) * 0.7))), conf = r(), spec = conf > 0.45, cat = CATS[[0, 1, 2, 6, 3, 4, 5, 7][favour]];
     const share = {}, z = {}; for (const c of CATS) { share[c] = +(c === cat ? 0.3 + 0.4 * conf : 0.05 + 0.05 * r()).toFixed(3); z[c] = +(c === cat ? 2 * conf : r() - 0.5).toFixed(2); }
     const w = WORDS[cat];
     const e = { cat: spec ? cat : null, label: spec ? `${CATEGORIES[cat]}: ${w.slice(0, 3).map((x) => JSON.stringify(x)).join(', ')}` : null, conf: +conf.toFixed(3), share, z,
       examples: Array.from({ length: 8 }, (_, k) => ({ pre: 'the player moves and then the', tok: w[k % w.length], post: ' with a jump', act: +(1 - k * 0.05).toFixed(3), cat })), top_tokens: w, mu: 0.1, p99: 0.9, method: 'corpus selectivity' };
-    if (kind === 'G' && ffnOf(m, l).kind === 'expert') e.expert = { usage: +(m.K / m.E * (0.4 + 2 * r())).toFixed(3), mean_weight: 0.02 };
+    if (kind === 'G' && ffnOf(m, l).kind === 'expert') e.expert = { usage: +Math.min(1, kOf(m) / m.E * (0.4 + 2 * r())).toFixed(3), mean_weight: 0.02 };
     else if (kind === 'G') e.neurons = { first: [1, 2, 3], n: 512, mix: { general: 200, [cat]: 120 } };
     if (spec && r() > 0.3) { e.promotes = w.concat([' and', ' to']).slice(0, 6); e.suppresses = [' zz', ' qq']; }
-    if (kind === 'H' && r() > 0.97) { e.cat = 'circuit'; e.label = 'Induction head'; e.circuit = { induction: 0.7, prev: 0.1 }; }
+    if (kind === 'H' && r() > 0.97 && !(m.graph && !m.rows[l].pattern)) { e.cat = 'circuit'; e.label = 'Induction head'; e.circuit = { induction: 0.7, prev: 0.1 }; }
+    if (m.graph && !e.cat) for (const k of ['examples', 'top_tokens', 'z', 'share', 'promotes']) delete e[k];   // a part without a job says no more than that
     comps[`L${l}.${kind}${i}`] = e; tot++; if (e.cat) n++;
   }
   o.labels = { components: comps, created: Date.now() / 1000, corpus_tokens: 2100, n_labeled: n, n_total: tot, clustered: true, method: 'per-neuron selectivity clustering + corpus selectivity + attention tests' };
@@ -151,13 +160,13 @@ function makeTrace(o, b, nAnswer, id) {
   const mix = new Float32Array(m.L * T * m.H), ffn = new Float32Array(m.L * T * F), route = m.moe ? new Float32Array(m.L * T * F) : null, act = new Float32Array(m.L * T), mo = new Float32Array(m.L * T), fo = new Float32Array(m.L * T), r = rng(11);
   for (let l = 0; l < m.L; l++) for (let t = 0; t < T; t++) {
     let sum = 0;
-    for (let h = 0; h < m.H; h++) { const v = Math.min(1, r() ** 2 * 1.1); mix[(l * T + t) * m.H + h] = v; sum += v; }
+    for (let h = 0; h < mixOf(m, l); h++) { const v = Math.min(1, r() ** 2 * 1.1); mix[(l * T + t) * m.H + h] = v; sum += v; }
     const u = ffnOf(m, l), at = (l * T + t) * F;
     if (u.kind === 'expert') {
       const base = Math.floor(r() * 6);          // some experts come back often, as they do in a real model
-      for (let k = 0; k < m.K; k++) { const e = (r() < 0.45 ? (l * 37 + k * 53 + base) : Math.floor(r() * m.E)) % m.E, v = 0.35 * (1 - k / m.K) * (0.6 + 0.4 * r()); ffn[at + e] = Math.min(1, v * 2.4); route[at + e] = v; }
+      for (let k = 0; k < kOf(m); k++) { const e = (r() < 0.45 ? (l * 37 + k * 53 + base) : Math.floor(r() * u.n)) % u.n, v = 0.35 * (1 - k / kOf(m)) * (0.6 + 0.4 * r()); ffn[at + e] = Math.min(1, v * 2.4); route[at + e] = v; }
     } else for (let g = 0; g < u.n; g++) { const v = Math.min(1, r() ** 2 * 1.1); ffn[at + g] = v; if (route) route[at + g] = 4 * v; }     // the engine's raw numbers, on a dense layer too
-    act[l * T + t] = sum / (m.H + F); mo[l * T + t] = 1 + 3 * r(); fo[l * T + t] = 1 + 5 * r();
+    act[l * T + t] = sum / (m.graph ? mixOf(m, l) + u.n || 1 : m.H + F);      // (a layer's own parts: another may have many more) mo[l * T + t] = mixOf(m, l) ? 1 + 3 * r() : 0; fo[l * T + t] = u.n ? 1 + 5 * r() : 0;
   }
   const s = o.m.big ? 1 / m.speed.tokens_per_second : 0.02;
   return { id, prompt: b.prompt, n_prompt: pre.length, pieces, special: pieces.map((x) => /^<\|/.test(x)), text: ans.join(''), seconds: +(s * nAnswer + 1).toFixed(2), tps: +(nAnswer / (s * nAnswer + 1)).toFixed(2), frozen: b.frozen || { ...o.project.frozen }, steer: b.steer || [], T, L: m.L,
@@ -167,20 +176,21 @@ const clean = (x) => Object.fromEntries(Object.entries(x).filter(([k]) => !k.sta
 
 function fired(o, tr, t, n) {
   const m = o.m, F = nff(m), out = [];
-  for (let l = 0; l < m.L; l++) { for (let h = 0; h < m.H; h++) out.push([tr._mix[(l * tr.T + t) * m.H + h], `L${l}.H${h}`]); for (let g = 0; g < F; g++) out.push([tr._ffn[(l * tr.T + t) * F + g], `L${l}.G${g}`]); }
+  for (let l = 0; l < m.L; l++) { for (let h = 0; h < mixOf(m, l); h++) out.push([tr._mix[(l * tr.T + t) * m.H + h], `L${l}.H${h}`]); for (let g = 0; g < (m.graph ? ffnOf(m, l).n : F); g++) out.push([tr._ffn[(l * tr.T + t) * F + g], `L${l}.G${g}`]); }
   return out.sort((a, b) => b[0] - a[0]).slice(0, n).map(([a, id]) => ({ id, act: +a.toFixed(4) }));
 }
 function lens(o, tr, t, k) {
   const next = tr.pieces[t + 1], L = o.m.L, r = rng(t + 3);
-  return { t, next: next == null ? null : { id: 1, piece: next }, rows: Array.from({ length: L }, (_, l) => { const p = Math.max(0.01, (l / L - 0.55) * 2); return { layer: l, top: Array.from({ length: k }, (_, i) => ({ id: i, piece: i === 0 && l > L * 0.6 ? next || ' .' : [' the', ' sync', '网', ' of', 'ing', ' a'][Math.floor(r() * 6)], p: +(i ? p * 0.2 / i : p).toFixed(4) })) }; }) };
+  return { t, next: next == null ? null : { id: 1, piece: next }, rows: Array.from({ length: L }, (_, l) => { if (blind(o.m, l)) return { layer: l, top: [] }; const p = Math.max(0.01, (l / L - 0.55) * 2); return { layer: l, top: Array.from({ length: k }, (_, i) => ({ id: i, piece: i === 0 && l > L * 0.6 ? next || ' .' : [' the', ' sync', '网', ' of', 'ing', ' a'][Math.floor(r() * 6)], p: +(i ? p * 0.2 / i : p).toFixed(4) })) }; }) };
 }
 function story(o, tr, j) {
-  const m = o.m, L = m.L, n0 = tr.n_prompt, F = nff(m), jj = j == null ? Math.min(tr.T - 1, n0 + 3) : +j, t = jj - 1, tok = tr.pieces[jj], decided = Math.floor(L * 0.7), lab = (id) => { const e = ((o.labels || {}).components || {})[id] || {}; return { label: e.label, cat: e.cat, conf: e.conf || 0 }; };
+  const m = o.m, L = m.L, n0 = tr.n_prompt, F = nff(m), jj = j == null ? Math.min(tr.T - 1, n0 + 3) : +j, t = jj - 1, tok = tr.pieces[jj], decided = L === 1 ? 0 : Math.floor(L * 0.7), lab = (id) => { const e = ((o.labels || {}).components || {})[id] || {}; return { label: e.label, cat: e.cat, conf: e.conf || 0 }; };
   const layers = Array.from({ length: L }, (_, l) => { const p = l < decided ? 0.02 + 0.3 * (l / L) ** 3 : 0.35 + 0.6 * (l - decided) / (L - decided); return { l, p: +p.toFixed(4), rank: l < decided ? 9 : 1, top: l < decided ? ' the' : tok, top_p: +Math.max(0.1, p).toFixed(4) }; });
+  if (m.graph) layers.forEach((x, l) => { if (blind(m, l)) Object.assign(x, { p: null, rank: null, top: null, top_p: null }); });
   const out = { j: jj, t, token: tok, word: tok.trim(), word_pieces: [tok], piece_index: 0, final_p: layers[L - 1].p, decided_at: decided, layers, components: fired(o, tr, t, 8).map((c) => ({ ...c, ...lab(c.id) })), layer_work: layers.map((_, l) => +(0.3 + 0.7 * (l / L)).toFixed(4)),
     candidates: Array.from({ length: Math.min(40, tr.T - n0) }, (_, i) => ({ j: n0 + i, piece: tr.pieces[n0 + i] })).filter((c) => /\w{2}/.test(c.piece)), n_layers: L, labeled: !!o.labels };
   if (tr._route) {
-    out.experts = Array.from({ length: L }, (_, l) => { const row = []; for (let e = 0; e < F; e++) { const w = tr._route[(l * tr.T + t) * F + e]; if (w > 0) row.push({ e, w: +w.toFixed(4), ...lab(`L${l}.G${e}`) }); } return row.sort((a, b) => b.w - a.w).slice(0, m.K); });
+    out.experts = Array.from({ length: L }, (_, l) => { const row = []; for (let e = 0; e < F; e++) { const w = tr._route[(l * tr.T + t) * F + e]; if (w > 0) row.push({ e, w: +w.toFixed(4), ...lab(`L${l}.G${e}`) }); } return row.sort((a, b) => b.w - a.w).slice(0, kOf(m)); });
     out.expert_usage = Array.from({ length: L }, (_, l) => Array.from({ length: F }, (_, e) => { let n = 0; for (let x = n0; x < tr.T; x++) if (tr._route[(l * tr.T + x) * F + e] > 0) n++; return +(n / (tr.T - n0)).toFixed(3); }));
   }
   return out;
@@ -192,6 +202,11 @@ const PASS = {
   qwen4exp: { pass_seconds: [1.98, 7.207], tokens_per_second: [1.441, 5.53], ops: [0.000639, 0.004257], layers: 40, width: 2048, streamed: 23.6e9, fits: true },
   'glm5-next': { pass_seconds: [18.37, 146.1], tokens_per_second: [0.147, 0.778], ops: [0.00412, 0.02747], layers: 45, width: 4096, streamed: 158.7e9, fits: false },
 };
+// the same for the general engine's: worked out from the plan's speed and the model's size
+function passOf(arch, size) {
+  const m = Object.values(GENERAL).find((x) => x.arch === arch && x.size === size) || Object.values(GENERAL).find((x) => x.arch === arch), tps = m.plan.tokens_per_second;
+  return { pass_seconds: [0.8 * m.speed.pass_seconds, 1.4 * m.speed.pass_seconds], tokens_per_second: tps, ops: [0.0006, 0.004], layers: m.L, width: m.hp.d_model, streamed: m.plan.sizes.streamed, fits: m.plan.fits };
+}
 const JUDGE = { questions: 24, godot_tasks: 4 };
 function dur(s) {   // variant._duration
   if (s < 1) return '1 second';
@@ -204,7 +219,7 @@ function between(span) { const [a, b] = span.map(dur); if (a === b) return a; co
 const gbText = (n) => (n >= 1e10 ? `${Math.round(n / 1e9)} GB` : n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.round(n / 1e6)} MB`);
 // variant.local_estimate: what training an adapter takes, before anything starts
 function localEstimate(arch, size, { examples = 300, tokens = 150, probes = 120, godot = true, cfg = {}, judge = {}, speed = null } = {}) {
-  const mp = PASS[arch], j = { ...JUDGE, ...judge };
+  const mp = PASS[arch] || passOf(arch, size), j = { ...JUDGE, ...judge };
   let pass = mp.pass_seconds, tps = mp.tokens_per_second, measured = false;
   if (speed) { pass = [0.8 * speed.pass_seconds, 1.3 * speed.pass_seconds]; tps = [speed.tokens_per_second / 1.3, speed.tokens_per_second / 0.8]; measured = true; }
   const steps = cfg.steps || Math.max(60, Math.min(600, 2 * examples)), rt = [tps[1], tps[0]];
@@ -219,13 +234,13 @@ function localEstimate(arch, size, { examples = 300, tokens = 150, probes = 120,
 }
 // variant.recommend, for a model that can be trained here
 function recommend(arch, est, where) {
-  const mp = PASS[arch], [lo, hi] = est.seconds, mid = Math.sqrt(lo * hi), long = mid > 24 * 3600;
+  const mp = PASS[arch] || passOf(arch, est.disk.full), [lo, hi] = est.seconds, mid = Math.sqrt(lo * hi), long = mid > 24 * 3600;
   const room = mp.fits ? `all ${gbText(mp.streamed)} of weights it works with fit in 64 GB of memory` : `of its ${gbText(mp.streamed)} of weights about 50 GB fit in 64 GB of memory, and the rest is read from the drive on every pass`;
-  const ext = { method: 'external-lora', when: `When this computer is needed meanwhile, or the time above is too long: train ${where}.` };
+  const ext = where ? [{ method: 'external-lora', when: `When this computer is needed meanwhile, or the time above is too long: train ${where}.` }] : [];
   return long ? { method: 'retrieval', why: `Start with retrieval, which works today: training here is possible, but ${room}, a pass takes about ${between(est.pass_seconds)}, and the whole job ${between(est.seconds)}.`,
-    others: [{ method: 'local-lora', when: 'With fewer training steps (--steps), fewer questions (--questions), a smaller quantization of the model, or days to spare.' }, ext] }
+    others: [{ method: 'local-lora', when: 'With fewer training steps (--steps), fewer questions (--questions), a smaller quantization of the model, or days to spare.' }, ...ext] }
     : { method: 'local-lora', why: `Train it here: ${room}, a pass takes about ${between(est.pass_seconds)}, and the whole job about ${between(est.seconds)}. Nothing leaves this computer.`,
-      others: [{ method: 'retrieval', when: "Now, and next to the adapter afterwards: an adapter is good at style and habits, and the packs' facts stay exact when Vision puts them in front of the model." }, ext] };
+      others: [{ method: 'retrieval', when: "Now, and next to the adapter afterwards: an adapter is good at style and habits, and the packs' facts stay exact when Vision puts them in front of the model." }, ...ext] };
 }
 
 /* ------------------------------------------------------------------ skills, strands, estimates */
@@ -252,7 +267,7 @@ function estimate(o, q) {
   const op = q.get('op'), tokens = +q.get('tokens') || 0, steps = +q.get('steps') || 60, sp = (o && o.m.speed) || { tokens_per_second: 45, pass_seconds: 0.02 };
   const mode = q.get('mode') || 'profile', L = o ? o.m.L : 24, passes = mode === 'sweep' ? (L + 1) / 8 : mode === 'verify' || (o && Object.keys(o.project.frozen).length) ? 2 : 1;
   if (op === 'export') {   // (what a drive usually does: nothing is measured)
-    const full = q.get('form') !== 'adapter', bytes = full ? PLANS[o.kind].sizes.file : adapterBytes(o), t = (2 * bytes) / 1.5e9;
+    const full = q.get('form') !== 'adapter', bytes = full ? planOf(o).sizes.file : adapterBytes(o), t = (2 * bytes) / 1.5e9;
     return [200, { seconds: [t * 0.5, t * 2], text: `about ${t.toFixed(0)} seconds, from the speed typical of drives`, measured: false, bytes, free: 214e9 }];
   }
   const base = { label: 40 * sp.pass_seconds * 14, skills: 85 * sp.pass_seconds * 4 * passes, trace: (tokens || 160) / sp.tokens_per_second, saliency: 14 * sp.pass_seconds * 9, train: steps * sp.pass_seconds * 11 }[op];
@@ -286,7 +301,7 @@ function modelRoutes(st, method, p, u, b, slow) {
     if (m[2] === 'story') return [200, story(o, tr, u.searchParams.get('j'))];
     if (m[2] === 'breakpoints') return [200, (b.breakpoints || []).map((x) => ({ id: x.id, hits: x.on === false ? [] : [{ t: tr.n_prompt + 1, layer: 9 }], error: null }))];
     const ln = lens(o, tr, t, 1), r = rng(t);
-    return [200, { t, mix_out: ln.rows.map(() => 1 + 3 * r()), ffn_out: ln.rows.map(() => 1 + 5 * r()), resid_norm: Array.from({ length: mo.L + 1 }, (_, l) => 20 + 6 * l), lens: ln.rows.map((x) => ({ piece: x.top[0].piece, p: x.top[0].p })), next: ln.next }];
+    return [200, { t, mix_out: ln.rows.map((_, l) => (mixOf(mo, l) || !mo.graph ? 1 + 3 * r() : null)), ffn_out: ln.rows.map((_, l) => (ffnOf(mo, l).n || !mo.graph ? 1 + 5 * r() : null)), resid_norm: Array.from({ length: mo.L + 1 }, (_, l) => 20 + 6 * l), lens: ln.rows.map((x) => (x.top.length ? { piece: x.top[0].piece, p: x.top[0].p } : null)), next: ln.next }];
   }
   if (p === '/compare') { const a = ANSWER.slice(0, Math.min(b.max_new || 120, ANSWER.length)), c = [...a.slice(0, 9), ' high', ...a.slice(9)]; return [200, { baseline: a, patched: c, ops: [{ op: 'equal', a: [0, 9], b: [0, 9] }, { op: 'insert', a: [9, 9], b: [9, 10] }, { op: 'equal', a: [9, a.length], b: [10, c.length] }], kl: 0.021, top1_agree: 0.97, changed: 1, n: c.length }]; }
   if (p === '/skills/run') {
@@ -329,15 +344,15 @@ function modelRoutes(st, method, p, u, b, slow) {
     const full = b.form === 'full', dir = `/data/projects/${mo.name}/exports`, serve = full ? `llama-server -m ${dir}/${b.name}.gguf --jinja --host 127.0.0.1 --port 8080` : `llama-server -m ${mo.path} --lora ${dir}/${b.name}/${b.name}.lora.gguf --jinja --host 127.0.0.1 --port 8080`;
     if (b.form === 'adapter' && o.project.edits.some((e) => e.op !== 'strand')) return [500, { error: 'An adapter can only hold a strand (a learned change), and there are edits made by hand here. Save a full copy instead, or undo them.' }];
     if (b.form === 'adapter' && !o.project.edits.length && !o.live) return [500, { error: 'There is no strand to save as an adapter: build or apply one first.' }];
-    return [200, slow('export', st.slowMs, () => (full ? { form: 'full', path: `${dir}/${b.name}.gguf`, tensors: [...new Set(o.project.edits.map((e) => e.tensor))], bytes: PLANS[o.kind].sizes.file, serve }
+    return [200, slow('export', st.slowMs, () => (full ? { form: 'full', path: `${dir}/${b.name}.gguf`, tensors: [...new Set(o.project.edits.map((e) => e.tensor))], bytes: planOf(o).sizes.file, serve }
       : { form: 'adapter', path: `${dir}/${b.name}/${b.name}.lora.gguf`, folder: `${dir}/${b.name}`, base: mo.path, size: adapterBytes(o), bytes: adapterBytes(o), tensors: 24, command: serve, serve, script: 'llama-server.sh', text: '' }), [full ? 'Writing 12 of 36 GB' : 'Writing the adapter'])];
   }
   if (G && p === '/strands') return [200, { strands: o.strands, documents: [], captures: [{ path: '/v/captures/chat.jsonl', folder: '/v/captures', title: 'Movement for my platformer', model: mo.name, route: 'local', episodes: 12, verdicts: { accepted: 9, corrected: 2, unrated: 1 }, modified: Date.now() / 1000, pairs: 2 }], status: { live: o.live, merged: [...new Map(o.project.edits.filter((e) => e.op === 'strand').map((e) => [e.strand, { id: e.strand, name: e.name }])).values()] }, unfinished: st.unfinished || [], settings: { reader: { base_url: 'http://127.0.0.1:11434/v1', model: '', saved: false } } }];
   if (p === '/strands/build' || p === '/strands/resume') return [200, slow('strand', st.slowMs, () => {
     st.unfinished = (st.unfinished || []).filter((x) => x.id !== b.id);
-    const id = `s${st.nextId++}`, n = b.steps || 40, report = { steps: n, planned: n, batch: 8, examples: 10, held_out: 1, kept_step: n, stopped: false, learned: true, text: `${n} steps of 8 examples: loss 2.10 → 0.62. On 1 examples it wasn't trained on: 2.05 → 1.31, so what it learned carries over.` }, targets = ['blk.7.attn_output.weight', 'blk.11.attn_output.weight'];
+    const id = `s${st.nextId++}`, n = b.steps || 40, report = { steps: n, planned: n, batch: 8, examples: 10, held_out: 1, kept_step: n, stopped: false, learned: true, text: `${n} steps of 8 examples: loss 2.10 → 0.62. On 1 examples it wasn't trained on: 2.05 → 1.31, so what it learned carries over.` }, targets = mo.graph ? [...new Set([mo.L >> 1, mo.L - 1].map((l) => outOf(mo, l)).filter(Boolean))] : ['blk.7.attn_output.weight', 'blk.11.attn_output.weight'];
     const s = { id, name: b.name || 'strand', created: Date.now() / 1000, evidence: { examples: 9, accepted: 9, pairs: 2, docs: 0, qa: 0 }, sources: { captures: b.captures, documents: [] }, config: { steps: b.steps, rank: b.rank }, note: '', models: [mo.name],
-      analysis: { model: 'k', saliency: Object.fromEntries(Array.from({ length: mo.L }, (_, l) => [`blk.${l}.attn_output.weight`, Math.max(0.05, Math.sin(l / 5) ** 2)])), targets, components: [{ id: 'L7.H3', score: 0.7, label: null, cat: null }], pairs: 2 },
+      analysis: { model: 'k', saliency: Object.fromEntries(Array.from({ length: mo.L }, (_, l) => [(mo.graph && outOf(mo, l)) || `blk.${l}.attn_output.weight`, Math.max(0.05, Math.sin(l / 5) ** 2)])), targets, components: [{ id: mo.graph ? `L${mo.L - 1}.H0` : 'L7.H3', lift: 2.7, label: null, cat: null }], pairs: 2 },
       fits: { k: { signature: { name: mo.name, arch: mo.arch }, targets, rank: b.rank || 8, alpha: 2 * (b.rank || 8), ...(mo.big ? { training: report } : {}), curve: Array.from({ length: n }, (_, i) => +(0.6 + 1.5 * Math.exp(-i / 18)).toFixed(3)), created: Date.now() / 1000, how: 'trained' } } };
     o.strands.unshift(s); o.live = { id, key: 'k', k: 1 }; return s;
   }, ['analysing where the accepted behaviour lives (gradient probe)', 'training · step 21/60'])];
@@ -351,4 +366,4 @@ function modelRoutes(st, method, p, u, b, slow) {
   return null;
 }
 
-module.exports = { localEstimate, recommend, MODELS, PLANS, FAMILY, openModel, modelRoutes, structure, label };
+module.exports = { GENERAL, pickerRows, localEstimate, recommend, MODELS, PLANS, FAMILY, openModel, modelRoutes, structure, label };

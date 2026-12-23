@@ -304,11 +304,20 @@ class Finding(Case):
                 mock.patch.object(sys, "executable", str(self.dir / "periscope-engine")):
             self.assertEqual(llama.program(), str(self.dir / exe))                          # next to the packaged engine
         with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(llama, "__file__", str(self.dir / "p/graph/llama.py")):
-            with self.fails("isn't built yet", "build.py"):
+            with self.fails("Install Periscope again"):         # the Windows download: the engine's source without build.py
+                llama.program()
+            (self.dir / "native").mkdir()
+            (self.dir / "native" / "build.py").write_text("")
+            with self.fails("isn't built yet", "build.py", sys.executable):
                 llama.program()
             with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(sys, "executable", str(self.dir / "sub/engine")), \
                     self.fails("Install Periscope again"):
                 llama.program()
+
+    @needs_program
+    def test_it_says_which_llama_cpp_it_is(self):
+        said = re.search(r'^TAG = "(.*)"$.*?^COMMIT = "(.*?)"', (HERE.parent / "native" / "build.py").read_text(encoding="utf-8"), re.M | re.S)
+        self.assertEqual(llama.version(), " ".join(said.groups()))
 
     def test_a_program_that_does_not_start(self):
         write_tiny_gemma(self.dir / "g.gguf", layers=1)

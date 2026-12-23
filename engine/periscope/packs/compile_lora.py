@@ -18,10 +18,11 @@ pair) and confirmed facts, turned into questions and statements from the pack's 
 the fact itself when there is no corpus. Facts are the weaker part: fine-tuning on facts a model doesn't know can
 raise hallucination, so the scorecard — not the loss curve — decides whether a compile is kept.
 
-On the big families (Qwen4, GLM-5.3-Flash; periscope/big) every pass over the model costs a read of its whole file, so
-each one is shared: training takes several examples per step, and `local_server` answers all the questions of a
-scorecard side by side. `plan_compile` says beforehand how long it will take, a compile that was interrupted goes on where
-it was when it is started again, and `promote` writes an adapter of a few dozen MB instead of a second copy of the model.
+Any model Periscope opens can be taught. All but the three families that are held in memory whole are read piece by piece from
+their file (periscope/big, periscope/graph), where every pass over the model may cost a read of all of it, so each one is
+shared: training takes several examples per step, and `local_server` answers all the questions of a scorecard side by side.
+`plan_compile` says beforehand how long it will take, a compile that was interrupted goes on where it was when it is started
+again, and `promote` writes an adapter of a few dozen MB instead of a second copy of the model, or that copy if asked.
 """
 from __future__ import annotations
 
@@ -121,7 +122,7 @@ def _job_like(job):
 
 
 def _settings(E, cfg: dict | None, examples: list[dict]) -> dict:
-    """What a pack asks for beyond strands.defaults. The big families' steps follow from the examples, the batch and
+    """What a pack asks for beyond strands.defaults. The steps of a model read from its file follow from the examples, the batch and
     the memory there is (strands.settings)."""
     cfg = dict(cfg or {})
     if not getattr(E.model, "big", False):
@@ -145,7 +146,7 @@ def compile_pack(E, pack: Pack, cfg: dict | None = None, job=None, log=None) -> 
 
     `cfg`: rank (8), alpha (16), steps (2 per example, 60-600), lr (3e-4), beta (0.1, the DPO weight on pairs),
     layers ("auto": the projections the gradient probe ranks highest), max_len (384), probe (6), targets ("output"; or
-    "mixer", more matrices of each layer). The big families have defaults of their own (strands.defaults), and "fresh":
+    "mixer", more matrices of each layer). Models read from their file have defaults of their own (strands.defaults), and "fresh":
     true to start over where an interrupted compile would go on.
 
     "training" in the result says what came of it: loss before and after, on held-out examples too, whether it
@@ -318,9 +319,9 @@ def score_compiled(pack: Pack, url: str, model_name: str, fingerprint: str | Non
 def promote(E, pack: Pack, out_name: str, register: bool = True, form: str | None = None) -> dict:
     """Make the pack a permanent part of the model. The original model file is never changed.
 
-    `form` "full" (the default for the small families): merge its strand into the weights (as Periscope edits) and
-    export a new GGUF, registered with Ollama unless `register=False`. "adapter" (the default for the big ones, whose copy
-    would be 25 to 170 GB): write the strand as a llama.cpp LoRA adapter with a README and a start script; "command" in the
+    `form` "full" (the default for the families held in memory): merge its strand into the weights (as Periscope edits) and
+    export a new GGUF, registered with Ollama unless `register=False`. "adapter" (the default for every other model, whose
+    copy can be 170 GB): write the strand as a llama.cpp LoRA adapter with a README and a start script; "command" in the
     result serves the base model with it. Nothing is merged and nothing registered."""
     from ..strand_jobs import apply
     sid = pack.meta.get("strand_id")
@@ -329,8 +330,6 @@ def promote(E, pack: Pack, out_name: str, register: bool = True, form: str | Non
     big = getattr(E.require(), "big", False)
     form = form or ("adapter" if big else "full")
     if form == "adapter":
-        if not big:
-            raise RuntimeError("An adapter is for the big models; this one is saved as a whole new file.")
         from ..big import adapter
         try:
             out = adapter.export_strand(E, sid, name=out_name)
@@ -338,6 +337,20 @@ def promote(E, pack: Pack, out_name: str, register: bool = True, form: str | Non
             raise RuntimeError(f"{e} Compile the pack on this model first.") from None
         pack.touch("periscope", f"promoted into the adapter {out_name} for {E.model_name}")
         return {"merged": None, **out}
+    if big and not E.project["edits"]:                 # written straight from the file: nothing of it has to be held in memory
+        from ..big import adapter
+        from ..gguf_io import ollama_create
+        try:
+            out = adapter.export_strand(E, sid, name=out_name, form="full")
+        except adapter.AdapterError as e:
+            raise RuntimeError(f"{e} Compile the pack on this model first.") from None
+        if register:
+            info = E.model_info or {}
+            ollama_create(out_name, out["path"], info.get("renderer"), info.get("parser"), info.get("parameters") or "",
+                          info.get("template"), info.get("system"))
+            out["ollama"] = out_name
+        pack.touch("periscope", f"promoted into {out_name} ({E.model_name})")
+        return {"merged": out["tensors"], **out}
     res = apply(E, sid, "merge")
     if res.get("needs_refit"):
         raise RuntimeError(f"The pack's strand doesn't fit {E.model_name}: compile it on this model first.")
@@ -360,7 +373,8 @@ class SideBySide:
         self.E, self.job, self.st = E, job, st
         # What the layers remember of a text, for a prompt with its facts and an answer (about 1000 tokens). It comes out of
         # what the weights may keep, a quarter of it at most.
-        each = 4.0 * sum(1000 * m.D if m.is_attn(l) else h * d * d for l in range(m.L) for h, d in [m.mixer_shape(l)])
+        each = m.text_bytes(1000) if hasattr(m, "text_bytes") else \
+            4.0 * sum(1000 * m.D if m.is_attn(l) else h * d * d for l in range(m.L) for h, d in [m.mixer_shape(l)])
         self.most = max(1, min(32, int(m.store.budget / 4 // each)))
         self.loan = m.store.lend(each * self.most)
         self.waiting: list[SimpleNamespace] = []
@@ -480,8 +494,14 @@ def _chat_side_by_side(E, beside: SideBySide):
         if compiled and not st.live(E.model):
             return openai_api._err(404, f"No strand is live on {E.model_name}, so there is no {wanted}.")
         system, turns = openai_api.dialog(body.get("messages") or [])
-        ids = E.tok.encode(st.render_dialog(E.tok, E.gf.arch(), system, turns))
-        most = max(1, min(int(body.get("max_tokens") or 256), 4096))
+        try:
+            ids = E.tok.encode(st.render_dialog(E.tok, E.gf.arch(), system, turns))
+        except ValueError as e:                                # the model's own chat template refuses this conversation
+            return openai_api._err(400, str(e))
+        most, room = max(1, min(int(body.get("max_tokens") or 256), 4096)), getattr(E.model, "n_ctx", None)
+        if room and len(ids) >= room:                          # (asked with the others it would spoil the pass for all of them)
+            return openai_api._err(400, f"This conversation is {len(ids):,} tokens long, and {E.model_name} can read at most {room:,} here.")
+        most = min(most, room - len(ids)) if room else most
         try:
             out = await asyncio.wrap_future(beside.ask(ids, most, float(body.get("temperature") or 0.0), compiled))
         except RuntimeError as e:

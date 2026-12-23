@@ -129,14 +129,15 @@ def _runs(E) -> st.Runs:
 def _split(E, examples: list[dict], cfg: dict) -> tuple[list[dict], list[dict], dict]:
     """(examples to train on, held-out ones, the settings with everything filled in) for the open model."""
     m, tok, arch = E.require(), E.tok, E.gf.arch()
-    big, max_len = getattr(m, "big", False), int(cfg.get("max_len") or 384)
+    big, max_len = getattr(m, "big", False), st.fitting(m, cfg.get("max_len") or 384)
     share = cfg.get("hold_out")
     train, held = st.hold_out(examples, float(st.defaults(m, 1)["hold_out"] if share is None else share))
     items = st.encode_all(tok, arch, train, max_len) if big else [None] * len(train)
-    full = st.settings(m, [st.example_size(it) for it in items] if big else [0] * len(items), cfg)
+    full = st.settings(m, [st.example_size(it) for it in items] if big else [0] * len(items), cfg, st.longest(items) if big else 1)
     full.update(max_len=max_len, probe=int(cfg.get("probe") or 6))
     if big and items:
         full["tokens_per_step"] = round(sum(map(st.example_size, items)) / len(items) * full["batch"])
+        full["at_once"] = st.tokens_at_once(m, longest=st.longest(items))
     return train, held, full
 
 
@@ -150,7 +151,9 @@ def plan_training(E, examples: list[dict], cfg: dict | None = None) -> dict:
            "text": f"{c['steps']} steps on {len(train)} examples"}
     if not getattr(E.model, "big", False):
         return out
-    passes = max(1, math.ceil(c["tokens_per_step"] / st.tokens_at_once(E.model)))      # (several if asked for a big batch)
+    if not c.get("tokens_per_step"):
+        return out
+    passes = max(1, math.ceil(c["tokens_per_step"] / c["at_once"]))                    # (several if asked for a big batch)
     est = E.estimate("train", tokens=round(c["tokens_per_step"] / passes), steps=c["steps"] * passes)
     # The probe, the recorded pass and the looks at the held-out examples, in steps: a look is a third of one.
     more = (4 + (c["steps"] // c["eval_every"] + 1) * min(1.0, 2 * st.LOOK / c["batch"] / 3)) / c["steps"]
@@ -332,6 +335,20 @@ def build(E, body: dict) -> dict:
     return _in_turn(E, "strand", work)
 
 
+def _where(E, cfg: dict, asked: dict) -> tuple[dict, str]:
+    """The settings of a strand from another model, for this one, and what to say about it: matrices asked for by name when it was
+    first built may not exist here (every kind of model has its own)."""
+    if not cfg.get("targets") or asked.get("targets"):
+        return cfg, ""
+    try:
+        st.candidate_targets(E.model, cfg["targets"])
+        return cfg, ""
+    except RuntimeError:
+        was = cfg["targets"] if isinstance(cfg["targets"], str) else ", ".join(cfg["targets"])
+        return {k: v for k, v in cfg.items() if k != "targets"}, \
+            f" It was made for {was[:120]}, which this model doesn't have, so here it sits in what each layer writes with."
+
+
 def refit(E, sid: str, body: dict) -> dict:
     """Fit the strand on the loaded model from the evidence it keeps (for a model of another shape or family)."""
     E.require()
@@ -340,7 +357,8 @@ def refit(E, sid: str, body: dict) -> dict:
     examples = strands.examples(sid)
     if not examples:
         raise RuntimeError("This strand keeps no evidence to re-fit from.")
-    cfg = {**s.get("config", {}), **{k: body[k] for k in OPTIONS if k in body}}
+    asked = {k: body[k] for k in OPTIONS if k in body}
+    cfg, moved = _where(E, {**s.get("config", {}), **asked}, asked)
     fresh = {"fresh": bool(cfg.pop("fresh", False))}
 
     def work(job):
@@ -357,9 +375,10 @@ def refit(E, sid: str, body: dict) -> dict:
         strands.save(s2)
         _finished(fit)
         E.strand_live = {"id": sid, "key": key, "k": 1.0}
-        job.msg = f"{s2['name']} re-fitted on {E.model_name} and live"
+        job.msg = f"{s2['name']} re-fitted on {E.model_name} and live."
         if fit["report"]["stopped"] or not fit["report"]["learned"]:
             job.msg = f"{s2['name']}: {fit['report']['text']}"
+        job.msg += moved
         return st.StrandStore.summary(s2)
     return _in_turn(E, "strand-refit", work)
 
@@ -377,7 +396,8 @@ def fit_for(E, s: dict) -> tuple[str | None, str]:
     for k, f in fits.items():
         if st.compatible(f["signature"], sig, f["targets"]):
             return k, f"same shape as {f['signature']['name']}, applied as it is"
-    return None, "needs re-fitting: no fit of this strand has this model's shape"
+    made = ", ".join(dict.fromkeys(str(f["signature"].get("name")) for f in fits.values())) or "another model"
+    return None, f"needs re-fitting: it was learned on {made}, and what is learned fits only the weights it was learned on"
 
 
 def apply(E, sid: str, mode: str, k: float = 1.0) -> dict:
@@ -475,7 +495,7 @@ def try_strand(E, sid: str, prompt: str, max_new: int = 120, k: float = 1.0, job
         raise RuntimeError(f"{s['name']} {why}.")
     fit = s["fits"][key]
     ids = tok.encode(tok.chat_prompt(prompt))
-    prior = {n: W for n, W in m.W.items() if isinstance(W, st.LoRAWeight)}
+    prior = st.live(m)
     with E.gpu:
         try:
             st.detach(m)

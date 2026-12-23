@@ -5,8 +5,23 @@ A release is a GitHub release named after a version tag (`v0.2.0`) with three fi
 | File | Built on | What it is |
 |---|---|---|
 | `Periscope-<version>-arm64.dmg` | macOS, Apple Silicon | The Mac app with the engine frozen by PyInstaller. Ad-hoc signed, not notarized. |
-| `Periscope-<version>-win.zip` | Windows (or a Mac) | The Windows app. The engine ships as Python source and sets itself up on first launch. |
+| `Periscope-<version>-win.zip` | Windows (see below for a Mac) | The Windows app. The engine ships as Python source and sets itself up on first launch. |
 | `Periscope-<version>-win-setup.exe` | Windows | The same as the zip, as an installer. Left out if it doesn't build. |
+
+Each of them contains the **graph helper**, `periscope-graph`: a small program built from llama.cpp, which the engine asks
+what a model computes. Without it Periscope opens only the few model families it has its own code for, so a build
+without it stops with an error.
+
+- It is compiled for each system on that system by `engine/native/build.py`, from one fixed version of llama.cpp (`TAG`
+  and `COMMIT` at the top of that file; to move to a newer llama.cpp, change both, and the version named in
+  `engine/native/LICENSE-llama.cpp.txt`).
+- That needs git, CMake 3.18 or newer (`python -m pip install cmake` will do) and a C++ compiler: Xcode's command line
+  tools (`xcode-select --install`) on a Mac, Visual Studio 2022 or its Build Tools on Windows. It takes 2 to 5 minutes and
+  downloads llama.cpp's source from GitHub.
+- In the Mac app it is `Contents/Resources/engine/periscope-graph`, signed with the rest of the app; in the Windows app
+  `resources\engine-src\native\build\periscope-graph.exe`. llama.cpp's licence lies next to it and has to stay there.
+- `python app/scripts/check-engine.py <the .dmg or .zip>` unpacks a finished download into a folder with an odd name and
+  opens a small model with it. The workflow does this for every build.
 
 Normally GitHub Actions builds and publishes all of it when you push the tag. If Actions isn't available, you can do
 the same by hand on a Mac (see the end).
@@ -28,11 +43,11 @@ the same by hand on a Mac (see the end).
 3. **Open a pull request** with those changes. Wait for CI to pass (Engine tests, Engine on Python 3.10, LoRA
    tests, App tests), then merge.
 
-   A pull request that changes how the downloads are built (`app/package.json`, the icons in `app/build`,
-   `release.yml` and so on) also starts a **trial build** of the Release workflow. It builds and checks the Mac DMG
-   and the Windows files the same way a release does, and publishes nothing. Its files are under **Actions** > the
-   run > **Artifacts**, so you can try them before you tag. To start one by hand: **Actions** > **Release** > **Run
-   workflow**, pick the branch, and leave the tag empty.
+   A pull request that changes how the downloads are built (`app/package.json`, the icons in `app/build`, the graph
+   helper in `engine/native`, `release.yml` and so on) also starts a **trial build** of the Release workflow. It builds
+   and checks the Mac DMG and the Windows files the same way a release does, and publishes nothing. Its files are under
+   **Actions** > the run > **Artifacts**, so you can try them before you tag. To start one by hand: **Actions** >
+   **Release** > **Run workflow**, pick the branch, and leave the tag empty.
 
 4. **Tag the merged commit and push the tag:**
 
@@ -46,11 +61,13 @@ the same by hand on a Mac (see the end).
 5. **The Release workflow runs** (`.github/workflows/release.yml`; watch it under **Actions** > **Release**):
    - **Check the version:** stops with a clear message if the tag isn't `v` + the version in `app/package.json`, if
      `app/package-lock.json` has another version, or if the notes don't mention it.
-   - **Mac** (macos-15, Apple Silicon): `npm ci`, then `npm run dist:mac`, which freezes the engine with PyInstaller
-     and builds the DMG. It then checks that the app is ad-hoc signed and starts the bundled engine once to see it
-     answer.
-   - **Windows** (windows-latest): the zip, then the installer. If only the installer fails, the release still goes
-     out without the installer, and the run shows a warning with the end of the installer's log.
+   - **Mac** (macos-15, Apple Silicon): `npm ci`, then `npm run dist:mac`, which compiles the graph helper, freezes the
+     engine with PyInstaller and builds the DMG. It then checks that the app is ad-hoc signed and starts the bundled
+     engine once to see it answer; that the helper is an arm64 program for macOS 12 and later that needs only what every
+     Mac has; and that the app copied out of the DMG opens a small model through it.
+   - **Windows** (windows-latest): the graph helper, the zip, then the installer. If only the installer fails, the
+     release still goes out without the installer, and the run shows a warning with the end of the installer's log. It
+     then unpacks the zip, installs what the app installs on first launch, and opens a small model with the zip's engine.
    - **Publish:** creates the release for the tag with the notes and attaches the files. A release that already
      exists for the tag is deleted first, so running it again is safe.
 
@@ -88,6 +105,7 @@ the same by hand on a Mac (see the end).
 Use this if GitHub Actions is down or out of minutes. You need an Apple Silicon Mac with:
 
 - Python 3.12 (`python3 --version`; from python.org or Homebrew),
+- Xcode's command line tools (`xcode-select --install`), for the graph helper. CMake is fetched if you have none,
 - Node 22 (`node --version`),
 - the GitHub CLI, signed in (`gh auth login`), and push access to the repository.
 
@@ -99,8 +117,8 @@ Use this if GitHub Actions is down or out of minutes. You need an Apple Silicon 
    git checkout main
    ```
 
-2. **Build the Mac app.** The first build creates `engine/.venv` and installs PyTorch and PyInstaller into it, which
-   takes a while.
+2. **Build the Mac app.** The first build creates `engine/.venv`, installs PyTorch and PyInstaller into it and compiles
+   the graph helper, which takes a while.
 
    The app must be ad-hoc signed, which puts no name in it. If your Mac has a signing certificate of your own (Xcode
    makes one, for example), electron-builder may sign with it instead, and your name and team ID would end up in
@@ -126,13 +144,34 @@ Use this if GitHub Actions is down or out of minutes. You need an Apple Silicon 
    The second command must print `Signature=adhoc` and `TeamIdentifier=not set`, and no `Authority=` line. If it
    shows your name or a team ID, don't publish that build.
 
-3. **Build the Windows zip** (this works on a Mac; the installer needs Windows):
+   Then let the DMG open a small model:
+
+   ```bash
+   python3 scripts/check-engine.py dist/Periscope-0.2.0-arm64.dmg
+   ```
+
+3. **Build the Windows zip.** Its graph helper, `periscope-graph.exe`, can only be compiled on Windows: a zip built on a Mac
+   would be without it, so the build stops there until you put one in `engine/native/build`. (The installer needs Windows
+   altogether.) Two ways to get it:
+
+   - **A Windows PC** with git, CMake and Visual Studio 2022: run `python engine/native/build.py` there in the same commit.
+     (Or build the zip itself there: after that, `npm ci` and `npm run dist:win:zip` in `app`.)
+   - **An earlier Windows zip**, of the last release or of a trial build: take
+     `resources/engine-src/native/build/periscope-graph.exe` out of it, but only if the helper hasn't changed since. It
+     hasn't if this prints nothing (with that release's tag or that build's commit in place of `v0.1.1`):
+
+     ```bash
+     git diff --stat v0.1.1 HEAD -- engine/native
+     ```
+
+   Then, with the helper in `engine/native/build`:
 
    ```bash
    npm run dist:win:zip
    ```
 
-   It lands in `app/dist/Periscope-0.2.0-win.zip`.
+   It lands in `app/dist/Periscope-0.2.0-win.zip`. On a Windows PC with Python and `engine/requirements.txt` installed,
+   `python app/scripts/check-engine.py` with that zip shows whether it works.
 
 4. **Tag and publish** (from the repository's root folder):
 

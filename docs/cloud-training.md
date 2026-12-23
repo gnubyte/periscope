@@ -1,7 +1,8 @@
 # Renting training for your private variants
 
-You don't have to rent anything: Periscope trains an adapter for Qwen4 35B-A3B and GLM-5.3-Flash on the Mac it runs on,
-from the GGUF you downloaded ([private-lora.md](private-lora.md#on-this-computer)). Rent when that would take longer than
+You don't have to rent anything: Periscope trains an adapter for every model it opens on the Mac it runs on, from the GGUF
+you downloaded ([teach-your-models.md](teach-your-models.md#8-every-other-model-an-adapter-trained-here)). The ready recipes for rented
+GPUs are for Qwen4 35B-A3B and GLM-5.3-Flash. Rent when that would take longer than
 you want to wait (`python -m periscope.packs variant inspect MODEL.gguf` estimates it), or when you want a LoRA trained on
 the 16-bit weights.
 

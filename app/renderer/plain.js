@@ -1,7 +1,8 @@
 /* Plain-English layer: glossary, per-screen guides and component summaries.
-   Loaded before app.js; exposes window.PLAIN. */
+   Loaded after layers.js and before app.js; exposes window.PLAIN. */
 'use strict';
 (function () {
+  const LY = window.LAYERS;
   // Every term: what it means in plain words, plus an analogy for programmers.
   const GLOSSARY = {
     layer: { name: 'Layer (block)', plain: 'One processing step. The model runs every token through all {L} layers in order, from the bottom (L0) to the top (L{Lm1}). Each layer reads a running "scratchpad" and adds its own notes to it.', code: 'A stage in a {L}-stage pipeline; every stage gets the same mutable state object.' },
@@ -11,6 +12,10 @@
     deltanet: { name: 'Gated DeltaNet (Δ)', plain: 'A cheaper layer type that keeps a compressed running memory instead of re-reading every earlier word. {DN_NOTE}', code: 'Streaming state: a fixed-size accumulator updated per token, instead of re-scanning the array.' },
     kda: { name: 'KDA memory layer (K)', plain: 'A layer that keeps a running memory instead of re-reading the text. Each of its {H} heads has a small grid of numbers it updates with every word, and every number in it fades at its own speed: some remember for a few words, some for thousands. Its cost doesn\'t grow with the length of the text. KDA is short for Kimi Delta Attention.', code: 'Streaming state: a fixed-size accumulator per head, where every cell has its own decay rate.' },
     mla: { name: 'MLA look-back layer (M)', plain: 'A layer that looks back at the earlier words themselves, but keeps a compressed copy of them, so a long text takes far less memory. It is as precise as full attention. MLA is short for multi-head latent attention.', code: 'Random access into the history, with every entry stored compressed and unpacked per head when it is read.' },
+    memory: { name: 'Memory layer', plain: 'A layer that keeps a running summary of the text instead of re-reading it. Every word updates the summary, and what is no longer needed fades. Its cost doesn\'t grow with the length of the text, but it can\'t go back and check an exact word. State space (Mamba), RWKV and linear attention layers all work this way.{MEM_NOTE}', code: 'Streaming state: a fixed-size accumulator updated per token, instead of re-scanning the array.' },
+    conv: { name: 'Blending layer (short convolution)', plain: 'A layer that blends each word with the few words just before it, always the same number of them. It is cheap and good at short phrases; the layers around it look further back.', code: 'A small sliding filter over the last few items.' },
+    nomixer: { name: 'Layer without a look-back part', plain: 'A layer that works on each word by itself. What it knows about the words before comes from the layers below it.', code: 'A pure function of one item: map, not reduce.' },
+    channel: { name: 'Channel', plain: 'Some layers have no heads. They work on hundreds or thousands of separate lines of numbers side by side, and each line is a channel. Periscope treats a channel, or a group of neighbouring ones, as one part you can inspect, label and switch off.', code: 'One lane of a wide SIMD register: every lane does the same work on its own numbers.' },
     indexer: { name: 'Indexer (for long texts)', plain: 'Once a text is longer than about {BUDGET} tokens, a look-back layer no longer compares a word with every earlier one. A small extra network scores the earlier text in blocks, and only the best blocks are really read.', code: 'An index in front of a full table scan: score the pages, then read only the top ones.' },
     streams: { name: 'Hyper-connection streams', plain: 'This model carries {HC} scratchpads side by side where most models carry one. Before each step they are blended into one for the layer to read; afterwards each gets its own share of what the layer adds. Periscope shows their average, unless it says otherwise.', code: '{HC} state objects per token, with learned merge weights before each stage and learned split weights after it.' },
     engram: { name: 'Engram (a table of short phrases)', plain: 'A huge lookup table the model reads in one layer only (marked ◆). The last few tokens together pick a handful of its rows, which are added to the scratchpad: a quick way to know common phrases and names without working them out. The table stays on your drive, and only the rows needed are read.', code: 'A hash map keyed by the last few tokens, on disk: O(1) reads instead of computing the answer.' },
@@ -49,7 +54,7 @@
     dense: { name: 'Dense vs mixture of experts', plain: '{DENSE_PLAIN}', code: 'Dense = every handler runs on every request; MoE = a router dispatches each request to a few of many handlers.' },
     expert: { name: 'Expert', plain: 'One small specialist network inside a mixture-of-experts layer. Each layer here has {E} of them, and each word only uses {K}, picked by the router. Periscope treats every expert as one part you can inspect, label and switch off.', code: 'One handler in a pool; only a few handle any given request.' },
     router: { name: 'Router', plain: 'A tiny scorer at the start of each mixture-of-experts layer. It looks at the current word, gives every expert a score, and sends the word to the top {K} of {E}, with more weight to the higher scores.', code: 'A dispatcher that scores every handler and routes the request to the top-k.' },
-    sliding: { name: 'Sliding-window attention (S)', plain: 'A cheaper look-back layer that only sees the most recent {W} tokens. Gemma uses five of these for every one full look-back layer (G).', code: 'A ring buffer of the last N items instead of the whole history.' },
+    sliding: { name: 'Sliding-window attention (S)', plain: 'A cheaper look-back layer that only sees the most recent {W} tokens. {SLIDE_NOTE}', code: 'A ring buffer of the last N items instead of the whole history.' },
     vocab: { name: 'Vocabulary', plain: 'Every token the model knows: {V} of them. At each step it gives every one a probability and writes the most likely one.', code: 'The enum of every possible output symbol.' },
     embedding: { name: 'Embedding', plain: 'The list of {D} numbers a token is turned into before layer 0: its starting "meaning". Layers then add to it.', code: 'A lookup table from token id to a vector.' },
     probability: { name: 'Confidence (probability)', plain: 'How likely the model thinks a word is, from 0% to 100%. All of its options for the next word add up to 100%.', code: 'softmax(logits): a normalised score table.' },
@@ -57,13 +62,13 @@
 
   // Per-screen guide: what it is, an analogy, and things to try.
   const GUIDES = {
-    atlas: { title: 'This is a map of the whole model', what: 'Each column is one of the {L} layers (processing steps, bottom to top = left to right). Each small square is one part inside a layer. {ATLAS_TOP} <b>context readers</b> (they look back at earlier words). {ATLAS_ROWS} {ATLAS_NOTE}Colour = what Periscope thinks that part specialises in; grey = no clear specialty.', code: 'Think of it as a module map of a {L}-stage pipeline, with every function tagged by profiling.', steps: ['Click any coloured square: the right panel explains it in plain English.', 'Click a legend chip (e.g. Code) to show only those parts. Notice where they cluster.', 'Switch the colouring to "Activity" after running a trace to see what lit up for a word.'] },
+    atlas: { title: 'This is a map of the whole model', what: '{COLS} (processing steps, bottom to top = left to right). Each small square is one part inside a layer. {ATLAS_TOPS} {ATLAS_ROWS} {ATLAS_NOTE}Colour = what Periscope thinks that part specialises in; grey = no clear specialty.', code: 'Think of it as a module map of a {L}-stage pipeline, with every function tagged by profiling.', steps: ['Click any coloured square: the right panel explains it in plain English.', 'Click a legend chip (e.g. Code) to show only those parts. Notice where they cluster.', 'Switch the colouring to "Activity" after running a trace to see what lit up for a word.'] },
     trace: { title: 'Watch the model think, word by word', what: 'Type a prompt and run it. Periscope records how busy every part was for every word. Click any word in the answer to see which parts were most active for it, and what the model was "planning" to say next at each layer.{TRACE_NOTE}', code: 'A profiler plus a tracer: one recorded execution you can inspect at any point.', steps: ['Run the default prompt, then click a word like "def" in the answer.', 'In "What it was thinking", watch the guess change from noise in early layers to the real next word near the top.', 'Hit ❄ on an active part to turn it off, then rerun and compare the answers.'] },
     debug: { title: 'Debug the model like code', what: 'Set breakpoints on parts ("stop when the code part is very active"), step through the recorded run one layer or one word at a time, and turn parts off to see what changes. The diff at the bottom shows the answer with and without your changes, side by side.', code: 'Time-travel debugging over a recorded run, with stubbing (freezes) and output snapshot diffs.', steps: ['Click "Continue to next hit" to jump to where a breakpoint fires.', 'Use "Step layer" to walk up the stack and watch the guess on the right column form.', 'Freeze a part, then "Run diff" to see exactly which words change.'] },
     skills: { title: 'What is this model good at, and where does that live?', what: 'Short quizzes measure each skill (code, math, facts…). The map shows which layers matter for each one. The list shows the specific parts most tied to the selected skill. "Verify" turns those parts off and re-runs the quizzes to prove they matter.', code: 'A test suite, plus coverage that shows which functions each test depends on.', steps: ['Run the profile once ({PROFILE_TIME}) to get baseline scores.', 'Pick a skill, then "Verify by ablation": that skill\'s margin should drop more than the others.', '"Isolate as module" saves those parts so you can boost or copy them.'] },
     transplant: { title: 'Reuse a skill: boost it, nudge toward it, or copy it', what: 'A module is a saved group of parts behind a skill. You can write a copy of this model with that group turned up or down (amplify), nudge the model toward that skill while it writes (steering, no weights change), or copy the group\'s exact weights into another model of the same shape (patch).', code: 'Feature flags (steer), recompiling with a constant changed (amplify), and cherry-picking into a sibling build (patch).', steps: ['Try Steering → Code at layer {STEER_L}, strength 4, then "Try in Trace" with a non-code prompt.', '{AMP_STEP}', 'Re-run Skills on the result to check that it actually helped.'] },
     strands: { title: 'Teach the model what you liked, and keep the lesson', what: 'Vision records your chats with open models and the moment you accepted an answer (or corrected one). Periscope replays those moments with its hooks on to find which layers the accepted behaviour depends on, then learns a small change to the weights right there. That change is a <b>strand</b>: switch it on, merge it into the weights and export {EXPORT_AS}, or re-fit it onto a different model. PDFs can be added too: each page is read by a vision model and turned into lessons.', code: 'Profile-guided optimisation: run with the profiler on, find the hot paths, recompile just those — and keep the patch as a portable diff.', steps: ['Tick a capture from Vision (and/or add PDFs), name it, and click “Analyse & train”.', 'Open the strand, “Run it live”, and compare answers with and without it.', 'Happy? “Merge into the weights”, then export it from Weights as {EXPORT_AS}. On another model, “Re-fit”.'] },
-    workshop: { title: 'Build your own version of a model', what: 'Start from a model file on your disk (a <b>.gguf</b>) and choose what it should know: the official Godot 4.8 docs, books you own, and answers you marked as good in Vision. Periscope writes a plan, then builds your <b>variant</b>. Qwen 3.5, Gemma 3 and Granite MoE get the knowledge written into a copy of their weights. The two big ones, Qwen4 35B-A3B and GLM-5.3-Flash, get a small <b>adapter</b> trained on this computer, a file llama.cpp loads next to the model; that can take hours or days, and the plan says how long first. Both are tested before and after, and kept only if they improved. Any model can also look its answers up in your packs in every chat, and for the two big ones Periscope can write a recipe to train on your DGX Spark or rented GPUs instead. The original file is never changed.', code: 'A build system for models: the model file is the base image, packs are the source, the plan is the Makefile, the scorecard is CI, and the variant is the release artefact, with its recipe kept so you can rebuild on a newer base.', steps: ['Pick your model file in step 1. It tells you straight away how it can be trained here, and for a big one how long that takes.', 'Tick the packs it should know. No packs yet? “Add Godot 4.8 docs”, “More Godot knowledge…” or “Add a book…” first, then “Teach Godot” for game code that Godot itself has checked.', 'Read the plan (or click “Explain with AI”), name your variant and click Build. When a newer model comes out, use “Rebuild on a new model file…”.', 'Run the Godot benchmark before and after, and compare the two reports to see what your variant or LoRA changed.'] },
+    workshop: { title: 'Build your own version of a model', what: 'Start from a model file on your disk (a <b>.gguf</b>) and choose what it should know: the official Godot 4.8 docs, books you own, and answers you marked as good in Vision. Periscope writes a plan, then builds your <b>variant</b>. Small models of the Qwen 3.5, Gemma 3 and Granite MoE families get the knowledge written into a copy of their weights. Every other model gets a small <b>adapter</b> trained on this computer, a file llama.cpp loads next to the model. That takes minutes for a small model and hours or days for a very big one, and the plan says how long first. Both are tested before and after, and kept only if they improved. Any model can also look its answers up in your packs in every chat. For Qwen4 and GLM-5.3-Flash, Periscope can write a recipe to train on your DGX Spark or rented GPUs instead. The original file is never changed.', code: 'A build system for models: the model file is the base image, packs are the source, the plan is the Makefile, the scorecard is CI, and the variant is the release artefact, with its recipe kept so you can rebuild on a newer base.', steps: ['Pick your model file in step 1. It tells you straight away how it can be trained here, and for a big one how long that takes.', 'Tick the packs it should know. No packs yet? “Add Godot 4.8 docs”, “More Godot knowledge…” or “Add a book…” first, then “Teach Godot” for game code that Godot itself has checked.', 'Read the plan (or click “Explain with AI”), name your variant and click Build. When a newer model comes out, use “Rebuild on a new model file…”.', 'Run the Godot benchmark before and after, and compare the two reports to see what your variant or LoRA changed.'] },
     weights: { title: 'Edit the actual numbers', what: 'Every part of the model is stored as grids of numbers (tensors). Pick one on the left, select a region or a whole {GROUP}, and turn it off, turn it down, or add noise. The change applies to the running model immediately, so traces and quizzes see it. {EXPORT_GUIDE}', code: 'A hex editor for the model binary, with live reload and a "build release" button.', steps: ['{PICK_STEP}', 'Click "Zero", then go to Skills and run the profile to see the effect.', 'Undo from the edit log at any time.'] },
   };
 
@@ -80,18 +85,19 @@
 
   const CAT_PLAIN = { syntax: 'grammar and sentence structure', lang: 'non-English languages', fact: 'facts about the world (names, places, dates)', code: 'programming code', math: 'numbers and math', reason: 'step-by-step reasoning words ("because", "therefore")', format: 'formatting (lists, headings, JSON)', safety: 'harmful or sensitive requests', circuit: 'tracking patterns in the text itself' };
 
-  function depth(l, L) { const f = l / (L - 1); return f < 0.25 ? 'early (close to the raw words, which usually handle spelling, grammar and simple patterns)' : f < 0.6 ? 'in the middle (where meaning and topic usually get worked out)' : 'late (close to the output, where it usually shapes which word comes next)'; }
+  function depth(l, L) { if (L < 2) return 'on its own: this model has a single layer'; const f = l / (L - 1); return f < 0.25 ? 'early (close to the raw words, which usually handle spelling, grammar and simple patterns)' : f < 0.6 ? 'in the middle (where meaning and topic usually get worked out)' : 'late (close to the output, where it usually shapes which word comes next)'; }
 
   // One-paragraph explanation of a component for the inspector.
   function summary(id, c, lb, ctx) {
     const L = ctx.layers, place = depth(c.l, L);
     const what = c.kind === 'mixer'
-      ? ctx.type === 'kda' ? `a <b>context reader</b> in layer ${c.l} of ${L}: it keeps its own small running memory of the text, updated with every word, and reads from that`
+      ? ctx.unit ? mixerPart(c, ctx)
+        : ctx.type === 'kda' ? `a <b>context reader</b> in layer ${c.l} of ${L}: it keeps its own small running memory of the text, updated with every word, and reads from that`
         : ctx.type === 'deltanet' ? `a <b>context reader</b> in layer ${c.l} of ${L}: it keeps a running memory of the text and reads from that, instead of looking back at the words`
         : ctx.type === 'mla' ? `a <b>context reader</b> in layer ${c.l} of ${L}: it looks back at the earlier words themselves, through a compressed copy of them`
         : `a <b>context reader</b> in layer ${c.l} of ${L}: it looks back at earlier words to pull in context`
-      : ctx.moe ? `an <b>expert</b> in layer ${c.l} of ${L}: one of ${ctx.experts} small specialist networks in that layer. The router only sends a word here when it looks relevant (each word goes to ${ctx.topk} of the ${ctx.experts})`
-      : `a <b>knowledge group</b> of ${ctx.groupSize} neurons in layer ${c.l} of ${L}: it recognises patterns and adds information to the model's scratchpad`;
+      : ctx.moe ? `an <b>expert</b> in layer ${c.l} of ${L}: one of ${ctx.experts} small specialist networks in that layer. The router only sends a word here when it looks relevant (each word goes to ${ctx.topk || 'a few'} of the ${ctx.experts})`
+      : `a <b>knowledge group</b>${ctx.groupSize ? ` of ${ctx.groupSize} neurons` : ''} in layer ${c.l} of ${L}: it recognises patterns and adds information to the model's scratchpad`;
     let s = `This is ${what}. It sits ${place}. `;
     if (lb && lb.expert) s += `In Periscope's test texts it handled about ${Math.round(lb.expert.usage * 100)}% of words. `;
     if (!lb) return s + 'It hasn\'t been labeled yet. Run labeling on the Atlas screen to find out what it responds to.';
@@ -113,6 +119,35 @@
     if (!lb || !lb.cat) return 'Turn it off (❄ Freeze) and run the diff in Debug. If the answer barely changes, it is not important for that prompt.';
     if (lb.cat === 'circuit') return 'Turn it off and ask the model to repeat a list or continue a pattern. Copying usually gets worse.';
     return `Turn it off (❄ Freeze), then run the Skills profile: the <b>${CAT_PLAIN[lb.cat].split(' (')[0]}</b> score should drop more than the others if this label is right.`;
+  }
+
+  /* ---------- any model: said from /structure, with no list of families ---------- */
+  const num = (n) => Number(n || 0).toLocaleString('en-US'), many = (n, one, more) => `${num(n)} ${n === 1 ? one : more || one + 's'}`;
+  // One head, channel or group of channels. x: {unit, dim, kind (LAYERS.kind), n} of its layer
+  function mixerPart(c, x) {
+    const at = `in layer ${c.l} of ${x.layers}`, k = x.kind;
+    if (x.unit === 'channel') return `one <b>channel</b> ${at}: ${x.two ? 'beside its heads this layer' : `this layer ${k.back ? 'has no separate heads' : 'has no heads'}, it`} works on ${num(x.n)} lines of numbers side by side, and this is one of them`;
+    if (x.unit === 'group') return `a <b>group of ${num(x.dim)} channels</b> ${at}: ${x.two ? 'beside its heads this layer' : 'this layer has no heads, it'} works on many lines of numbers side by side, and Periscope shows neighbouring ones as one part`;
+    return `a <b>context reader</b> ${at}: ${k.back ? 'it looks back at earlier words to pull in context' : 'it keeps a running memory of the text and reads from that, instead of looking back at the words'}`;
+  }
+  // Why a layer has nothing to show in one place. The engine's own reason (layers[i].why) comes first.
+  const MISSING = {
+    mixer: (k) => (k.code === 'none' ? 'This layer has no part that looks at other words: it works on each word by itself.' : 'This layer has no separate heads or channels that Periscope could show one by one.'),
+    pattern: (k) => (k.back ? 'Which word looked at which can’t be read out of this layer.' : 'There is no picture of which word looked at which here: this layer doesn’t look back at single words.'),
+    ffn: (k) => `This layer has no network of its own (no knowledge groups and no experts)${k.code === 'none' ? '' : ': it only reads the text'}.`,
+    lens: () => 'What the model would answer after this layer can’t be read out.',
+    experts: () => 'This layer has no experts: every word goes through all of it.',
+  };
+  function missing(what, layer, kind) { return (layer && layer.why && layer.why[what]) || MISSING[what](kind || LY.kind(layer && layer.type)); }
+
+  // One paragraph about layer l of any model. st: /structure
+  function layerText(l, st) {
+    const x = st.layers[l], L = st.layers.length, k = LY.kind(x.type, st.layer_types), m = x.mixer || { n: 0 }, ws = LY.ways(m), f = x.ffn || { n: 0, kind: 'none' }, h = LY.has(x.tensors || [], x.type), two = [h.looks, h.linear || h.ssm || h.rwkv, h.blends].filter(Boolean).length > 1;
+    const plain = String(k.plain || '').replace(/\s*\.?\s*$/, '.'), win = x.window > 0 && !/\d/.test(plain) ? ` It sees the last ${num(x.window)} tokens.` : '';
+    const parts = m.n ? ` It does that with ${LY.and(ws.map((p) => many(p.n, p.unit === 'head' ? 'context reader' : p.unit === 'group' ? 'group of channels' : 'channel', p.unit === 'group' ? 'groups of channels' : null)))}${ws.length === 1 && m.unit !== 'channel' && m.dim > 1 ? `, each holding ${num(m.dim)} numbers` : ''} (the blue boxes).` : k.code === 'none' ? '' : `${x.why && x.why.mixer ? ` ${x.why.mixer}` : ''}${h.looks || h.linear || h.ssm || h.rwkv || h.blends ? ' That part is the blue boxes.' : ''}`;
+    const each = f.k || st.top_k, then = f.kind === 'expert' ? `${f.n > 1 ? `a router sends the word to ${each && each < f.n ? num(each) : 'some'} of its ${num(f.n)} experts` : 'the word goes to its one expert'} (the green boxes)${h.shared ? ', and one shared network works on every word' : ''}${h.neurons ? ', next to an ordinary network that every word goes through' : ''}`
+      : f.n ? `the word goes through all of its neurons (the green boxes), which Periscope shows as ${many(f.n, 'knowledge group')}` : '';
+    return `Layer ${l} is a <b>${k.word.replace(/ layer$/, '')}</b> layer (${k.name}). ${/^(This layer|It) /.test(plain) ? plain.replace(/^This layer/, 'It') : plain}${win}${two ? ' It has a second way of reading the text beside that one, drawn on its own line.' : ''}${parts} ${then ? `${m.n || k.code !== 'none' ? (x.parallel ? 'At the same time' : 'Then') : 'What it does have:'} ${then}.` : missing('ffn', x, k)} What it finds is added to the ${st.hp && st.hp.streams > 1 ? `${st.hp.streams} scratchpads` : 'shared scratchpad'}. It sits ${depth(l, L)}. Click a box to see or edit that weight grid.`;
   }
 
   // x (big models only): {ffn: {n, kind}, engram, indexer} of this layer.
@@ -138,6 +173,32 @@
 
   // Model-specific numbers for the text above; app.js calls setModel() when a model loads.
   let ctx = { L: 32, Lm1: 31, D: '2,560', H: 16, FF: '9,216', NF: 24, G: 384, E: 0, K: 0, W: 512, V: '248,320' };
+  // The words for a model run by the general engine: everything comes from what its layers say about themselves.
+  function general(st) {
+    const L = st.layers.length, f = num, by = (re) => st.layers.filter((x) => re(x)).map((x) => x.l), on = (ls) => LY.which(ls, L), hp = st.hp || {};
+    const kinds = Object.fromEntries([...new Set(st.layers.map((x) => x.type))].map((c) => [c, LY.kind(c, st.layer_types)])), back = by((x) => kinds[x.type].back), mem = by((x) => /^(deltanet|kda|linear|ssm|rwkv)$/.test(x.type)), near = by((x) => x.type === 'local');
+    const span = (xs) => { const a = Math.min(...xs), b = Math.max(...xs); return !xs.length ? '0' : a === b ? f(a) : `${f(a)} to ${f(b)}`; }, mx = st.layers.map((x) => x.mixer || { n: 0 }).filter((m) => m.n), units = new Set(mx.flatMap((m) => LY.ways(m).map((p) => p.unit)));
+    const ex = st.layers.filter((x) => x.ffn && x.ffn.kind === 'expert'), cl = st.layers.filter((x) => x.ffn && x.ffn.kind !== 'expert' && x.ffn.n), no = by((x) => !(x.ffn && x.ffn.n)), nE = span(ex.map((x) => x.ffn.n)), k = f(st.top_k || 0);
+    const mixes = !mx.length ? 'nothing: this model has no heads or channels to show' : `its <b>${units.size === 1 && units.has('head') ? 'context readers' : units.has('head') ? 'context readers and channels' : 'channels'}</b>, ${span(mx.map((m) => m.n))} in a layer`;
+    const lower = [ex.length && `the <b>experts</b>, ${nE} in ${on(ex.map((x) => x.l))} (only ${k} of them run for any given word)`, cl.length && `<b>knowledge groups</b>, ${span(cl.map((x) => x.ffn.n))} in ${on(cl.map((x) => x.l))}`].filter(Boolean).join('; and ');
+    const streamed = !!(st.plan && st.plan.fits === false), dense = by((x) => x.ffn && x.ffn.n && x.ffn.kind !== 'expert'), some = (ls) => (ls.length && ls.length < L ? ` In this model ${on(ls)} ${ls.length === 1 ? 'is' : 'are'} like this.` : ls.length ? ' In this model every layer is like this.' : '');
+    return {
+      H: span(mx.map((m) => m.n)), D: f(hp.d_model), W: f(hp.sliding_window || (st.layers.find((x) => x.window > 0) || {}).window || 0) || 'few', E: nE, K: k, V: f(hp.vocab), HC: hp.streams || 1,
+      BUDGET: f(hp.sparse_attention_budget || hp.attention_budget || 2048), DN: span(cl.map((x) => x.ffn.n)), DENSE_L: dense.length ? on(dense) : 'no layer',
+      DN_NOTE: some(by((x) => x.type === 'deltanet')).trim(), MEM_NOTE: some(mem), SLIDE_NOTE: some(near).trim(), ATTN_NOTE: some(back).trim(),
+      QUANT_NOTE: ' It runs in the compressed form it has in the file; only what you look at is unpacked.',
+      ATLAS_TOPS: `At the top are ${mixes}${back.length ? ` (${back.length < L ? 'where a layer looks back, ' : ''}they look back at earlier words)` : ''}.`, ATLAS_ROWS: lower ? `Below them come ${lower}.` : '', ATLAS_NOTE: no.length ? `${no.length === L ? 'No layer has a' : `${on(no)[0].toUpperCase() + on(no).slice(1)} ${no.length === 1 ? 'has' : 'have'} no`} lower part. ` : '',
+      TRACE_NOTE: streamed ? ' This model is read from your drive as it runs, so every word takes a moment: words arrive one at a time, and you can stop whenever you have seen enough.' : ' Words arrive one at a time, and you can stop whenever you have seen enough.',
+      PROFILE_TIME: 'if it takes long, the time is shown first', STEER_L: Math.round(0.45 * (L - 1)), AMP_STEP: 'Amplify ×1.5 writes a whole copy of this model with the skill turned up.', EXPORT_AS: 'an adapter for llama.cpp',
+      PICK_STEP: ex.length ? 'Pick a tensor whose name ends in _exps and choose the expert by its number (its label says what it does).' : 'Pick a tensor, or click a part on the Atlas and then “Open weights”.',
+      EXPORT_GUIDE: `${ex.length ? 'Experts are shown one at a time. ' : ''}Export saves a small adapter (what a strand learned) or a full copy (any change); the original stays untouched.`,
+      GROUP: ex.length ? 'expert' : 'neuron', FFN_NAME: ex.length ? 'Experts (mixture of experts)' : 'FFN / knowledge group',
+      FFN_PLAIN: ex.length ? `The "knowledge" part of a layer. In ${on(ex.map((x) => x.l))} of this model it is a team of ${nE} small expert networks, and a router sends each word to ${k} of them. Each expert is one part you can inspect.${cl.length ? ` In ${on(cl.map((x) => x.l))} it is one network that every word goes through, shown as knowledge groups.` : ''}`
+        : cl.length ? `The "knowledge" part of a layer: neurons that recognise patterns and add facts or features to the scratchpad. Periscope groups them, ${span(cl.map((x) => x.ffn.n))} groups in a layer.` : 'The "knowledge" part of a layer: neurons that recognise patterns and add facts. This model’s layers have none of their own; the same work happens inside the part that reads the text.',
+      DENSE_PLAIN: ex.length ? `This model is a mixture of experts: ${on(ex.map((x) => x.l))} ${ex.length === 1 ? 'has' : 'have'} ${nE} specialist networks each, and a router sends each word to ${k} of them.${dense.length ? ` In ${on(dense)} every word goes through every neuron.` : ''} Periscope shows which experts every word used.`
+        : 'In this model every word goes through every part. Mixture-of-experts models instead send each word to a few small specialist networks; open one of those to see that.',
+    };
+  }
   function setModel(st) {
     const hp = st.hp, f = (n) => Number(n).toLocaleString('en-US'), moe = !!st.moe;
     const types = new Set(st.layers.map((x) => x.type)), big = !!st.big;
@@ -145,12 +206,12 @@
     const ffnRows = moe ? `experts (only ${st.top_k} of the ${st.experts} in a layer run for any given word)` : 'knowledge groups (they recognise patterns and add facts)';
     const denseL = !dense.length ? '' : dense.length === 1 ? `layer ${dense[0].l}` : `layers ${dense[0].l} to ${dense[dense.length - 1].l}`;
     ctx = {
-      L: hp.layers, Lm1: hp.layers - 1, D: f(hp.d_model), H: st.n_mix, FF: f(hp.ffn), NF: st.n_ffn_groups, G: st.ffn_group_size,
+      L: hp.layers, Lm1: hp.layers - 1, D: f(hp.d_model), H: st.n_mix, FF: f(hp.ffn || 0), NF: st.n_ffn_groups, G: st.ffn_group_size,
       E: st.experts || 0, K: st.top_k || 0, W: hp.sliding_window || 512, V: f(hp.vocab), moe,
       HC: hp.streams || 1, BUDGET: f(hp.sparse_attention_budget || hp.attention_budget || 2048), DENSE_L: denseL, DN: dn || 24,
       DN_NOTE: '3 out of 4 layers in this model are this kind.',
       QUANT_NOTE: big ? ' This model is too large to unpack at once, so it runs in its own compressed form and only what you look at is unpacked.' : '',
-      ATLAS_TOP: big ? `At the top are its ${st.n_mix}` : `The top ${st.n_mix} rows are`,
+      ATLAS_TOPS: `${big ? `At the top are its ${st.n_mix}` : `The top ${st.n_mix} rows are`} <b>context readers</b> (they look back at earlier words).`,
       ATLAS_ROWS: big ? `Below them come the <b>${st.experts} experts</b> of each layer (only ${st.top_k} of them run for any given word), folded into a few columns so that they fit on the screen.` : `The bottom ${st.n_ffn_groups} rows are <b>${ffnRows}</b>.`,
       ATLAS_NOTE: big ? `${denseL ? `In ${denseL} the lower part is ${dn} knowledge groups instead: those layers have no experts. ` : ''}${st.layers.some((x) => x.engram) ? 'The layer marked ◆ also reads a huge table of short phrases, the engram. ' : ''}` : '',
       TRACE_NOTE: big ? ' This model is big enough that every word takes a moment: words arrive one at a time, and you can stop whenever you have seen enough.' : '',
@@ -168,10 +229,13 @@
       FFN_CODE: moe ? 'A pool of handlers behind a dispatcher: each request only runs a few of them.' : 'A big lookup table / pattern matcher: if the input looks like X, write Y into the state.',
       DENSE_PLAIN: moe ? `This model is a mixture of experts: each layer has ${st.experts} specialist sub-networks and a router sends each word to ${st.top_k} of them.${denseL ? ` Only ${denseL} ${dense.length === 1 ? 'is' : 'are'} dense: no experts there, every neuron works on every word.` : ''} Periscope shows which experts every word used.`
         : 'This model is "dense": every word goes through every part. Mixture-of-experts (MoE) models instead route each word to a few specialist sub-networks; open a MoE model (such as Granite MoE, Qwen4 35B-A3B or GLM-5.3-Flash) to see that routing.',
+      COLS: `Each column is one of the ${hp.layers} layers`,
+      SLIDE_NOTE: 'Gemma uses five of these for every one full look-back layer (G).', MEM_NOTE: '',
     };
+    if (st.engine === 'graph') Object.assign(ctx, general(st), st.layers.length === 1 ? { COLS: 'There is one column, for the model’s only layer' } : {}, { L: st.layers.length, Lm1: st.layers.length - 1 });
   }
   const fill = (s) => String(s).replace(/\{([A-Za-z0-9_]+)\}/g, (m, k) => (ctx[k] != null ? ctx[k] : m));
   function term(k) { const g = GLOSSARY[k]; return g && { name: fill(g.name), plain: fill(g.plain), code: fill(g.code) }; }
   function guide(v) { const g = GUIDES[v]; return g && { title: fill(g.title), what: fill(g.what), code: fill(g.code), steps: g.steps.map(fill) }; }
-  window.PLAIN = { layerBlurb, GLOSSARY, GUIDES, NAMES, MODES_PLAIN, CAT_PLAIN, summary, tryNext, setModel, fill, term, guide, depth };
+  window.PLAIN = { layerBlurb, layerText, missing, GLOSSARY, GUIDES, NAMES, MODES_PLAIN, CAT_PLAIN, summary, tryNext, setModel, fill, term, guide, depth };
 })();

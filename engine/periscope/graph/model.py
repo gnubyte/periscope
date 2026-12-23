@@ -22,7 +22,6 @@ strands.attach does) and call `model.gradients(texts, loss)`."""
 from __future__ import annotations
 
 import threading
-import weakref
 
 import torch
 
@@ -110,6 +109,7 @@ class Model:
     path     a GGUF of any architecture llama.cpp knows; any part of a split one
     n_ctx    the longest text it will be given. A large number costs little: memory grows with the text
     budget   bytes of weights to keep in memory (None: what suits this computer); the rest is read when it is needed
+    gguf     the same file(s), when they are open already: who opened them closes them
 
     info     what llama.cpp says about it (see Llama.info); meta: the file's own metadata
     W        {name: weight}, as run.FileWeights: what stands in there is what is computed with
@@ -117,14 +117,15 @@ class Model:
 
     big = True                             # its weights stay in the file (what strands.py asks)
 
-    def __init__(self, path, device="cpu", n_ctx: int = 4096, budget: float | None = None, log=lambda *_: None):
-        self.device = torch.device(device)
+    def __init__(self, path, device="cpu", n_ctx: int = 4096, budget: float | None = None, log=lambda *_: None,
+                 gguf=None):
+        self.device, self._own_file = torch.device(device), gguf is None
         self.llama = Llama(path, n_ctx=n_ctx)
         try:
             self.info = self.llama.info
             if self.info["why_not"]:
                 raise LlamaError(self.info["why_not"])
-            self.gguf = GGUFSet(self.llama.paths, [_open_reader(p) for p in self.llama.paths])
+            self.gguf = gguf if gguf is not None else GGUFSet(self.llama.paths, [_open_reader(p) for p in self.llama.paths])
             self.meta, self.n_ctx = self.gguf.meta, self.info["n_ctx"]
             self.store = Store(self.gguf, self.device, budget, log)
             self.W = FileWeights(self.store, names=self.info["tensors"])
@@ -273,25 +274,33 @@ class Model:
             self._follow(text, before)
             self._now = None
             step = self.llama.step(ids, outputs)
-            self._now = weakref.ref(text), len(before) + step.n_tokens
+            self._now = [*before, *ids]
             return Read(self, self._plan(step), step)
         return self._ask(ask)
 
     def _follow(self, text, words):
-        """llama.cpp's bookkeeping stands behind these words of the text."""
-        if self._now is None or self._now[0]() is not text or self._now[1] != len(words):
-            self._now = None
+        """llama.cpp's bookkeeping stands behind these words. It doesn't matter which text it followed before: what the two
+        begin with alike is kept, where its memory can go back."""
+        now, words = self._now, list(words)
+        if now == words:
+            return
+        self._now, n = None, 0
+        if now:
+            n = next((k for k, (a, b) in enumerate(zip(now, words)) if a != b), min(len(now), len(words)))
+            if n < len(now) and not (n and self.llama.rewind(n)):
+                n = 0
+        if not n:
             self.llama.clear()
-            if words:
-                self.llama.skip(words)
-            self._now = weakref.ref(text), len(words)
+        if len(words) > n:
+            self.llama.skip(words[n:])
+        self._now = words
 
     def _back(self, text, n) -> bool:
         def ask():
             self._follow(text, text.ids)
             done = self.llama.rewind(n)
             if done:
-                self._now = self._now[0], n
+                self._now = text.ids[:n]
             return done
         return self._ask(ask)
 
@@ -308,7 +317,7 @@ class Model:
         return plan
 
     def close(self):
-        for x in (getattr(self, "store", None), getattr(self, "gguf", None), self.llama):
+        for x in (getattr(self, "store", None), getattr(self, "gguf", None) if self._own_file else None, self.llama):
             if x is not None:
                 x.close()
 

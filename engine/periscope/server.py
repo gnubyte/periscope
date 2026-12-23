@@ -206,6 +206,12 @@ async def labels_name(req: Request):
     return await run_in_threadpool(E.start_name if b.get("stream") else E.name_component, b["id"])
 
 
+@app.get("/labels/{cid}")
+def label(cid: str):
+    """All there is about one labeled part. (Of a model with very many, /structure sends the short form of each: "short".)"""
+    return E.label(cid)
+
+
 @app.get("/jobs/{jid}")
 def job(jid: str):
     """A job's progress, log and result. A job of the knowledge-pack routes (its result can hold book titles, code,

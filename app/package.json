@@ -18,6 +18,7 @@
       "buildResources": "build",
       "output": "dist"
     },
+    "afterPack": "scripts/after-pack.js",
     "files": [
       "main.js",
       "preload.js",
@@ -78,6 +79,14 @@
         {
           "from": "../engine/requirements.txt",
           "to": "engine-src/requirements.txt"
+        },
+        {
+          "from": "../engine/native/build",
+          "to": "engine-src/native/build",
+          "filter": [
+            "periscope-graph.exe",
+            "LICENSE-llama.cpp.txt"
+          ]
         }
       ]
     },

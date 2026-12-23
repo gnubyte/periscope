@@ -3,6 +3,7 @@
     from periscope.big import adapter
     adapter.write_gguf("godot.lora.gguf", "qwen4exp", deltas, alpha=32)     # deltas: {tensor: (A [r, in], B [out, r])}
     adapter.read("godot.lora.gguf", gf)["deltas"]                           # the same numbers again
+    adapter.write_merged("godot.gguf", gf, deltas, alpha=32)                # a whole copy of the model with it built in
     adapter.write_peft("godot-peft", gf, deltas, alpha=32)                  # adapter_config.json + safetensors
     res = adapter.export_strand(E, strand_id, "~/Models/godot")             # the adapter, a README and a start script
     adapter.import_adapter(E, "godot.lora.gguf")                            # an adapter from elsewhere as a strand
@@ -12,7 +13,9 @@ already have, whatever its quantization. That is why it is how Periscope hands o
 
 llama.cpp adds scale * B (A x) to a matmul's output, scale = adapter.lora.alpha / rank (src/llama-adapter.h), which is
 what strands.LoRAWeight does. Its loader wants every tensor name to be one of the base model's and every pair to have
-that tensor's shape; `check` applies the same rules here, before anything is written.
+that tensor's shape; `check` applies the same rules here, before anything is written. All of this holds for any model
+llama.cpp opens; only PEFT folders need to know what transformers calls each matrix, which is written out here for Qwen4 and
+GLM-5.3-Flash (`modules`). For the others llama.cpp's own convert_lora_to_gguf.py does it.
 
 **Order of heads.** A strand lives on the GGUF's tensors, so for llama.cpp nothing has to be moved: the inputs of A are
 the base tensor's inputs, in the file's order. transformers differs in one place. llama.cpp's converter stores the
@@ -35,7 +38,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..gguf_io import GGUFWriter, _open_reader
+from ..gguf_io import GGUFWriter, _open_reader, edited_gguf_size, room_for, write_edited_gguf
 
 FORMAT = "periscope.adapter/1"
 BIG = ("qwen4exp", "glm5-next")
@@ -134,6 +137,29 @@ def write_gguf(path, arch: str, deltas: dict, alpha: float, k: float = 1.0, name
     return str(path)
 
 
+def write_merged(path, gf, deltas: dict, alpha: float, k: float = 1.0, progress=None) -> dict:
+    """The whole model `gf` as one new GGUF with the change built in (W + alpha / rank * k * B A), for programs that can't load
+    an adapter next to a model. Everything it doesn't change is copied as it is; the matrices it does change are written as
+    F16 (they were rounded to few bits before, and rounding them again would undo a part of what was learned). The model needn't be
+    open: this reads and writes one matrix at a time. progress(bytes done, bytes in all). Returns {"path", "bytes", "tensors",
+    "form": "full", "command"}."""
+    deltas = _clean(deltas)
+    check(gf, deltas)
+    path = Path(path).expanduser()
+    if any(path.resolve() == Path(p).resolve() for p in gf.paths):
+        raise AdapterError("That is the file of the base model itself. Pick another name.")
+
+    def changed(n):
+        A, B = deltas[n]
+        return lambda: np.asarray(gf.load(n), np.float32) + (B @ A) * np.float32(alpha / A.shape[0] * k)
+    replaced = {n: changed(n) for n in deltas}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    room_for(path, edited_gguf_size(gf, replaced), f"The new file ({path.name})")
+    wrote = write_edited_gguf(gf, str(path), replaced, progress)
+    return {"path": str(path), "bytes": wrote["bytes"], "tensors": list(deltas), "form": "full",
+            "command": f"llama-server -m {shlex.quote(str(path))} --port 8080 --jinja"}
+
+
 def read_gguf(path) -> dict:
     """{"arch", "name", "alpha", "deltas", "meta"} of a llama.cpp LoRA. The deltas are scaled so that alpha / rank is the
     scale of each, as llama.cpp has it."""
@@ -169,6 +195,13 @@ def read_gguf(path) -> dict:
 
 
 # ---------------------------------------------------------------------- transformers' names
+
+
+def _transformers_only(gf) -> None:
+    if gf.arch() not in BIG:
+        raise AdapterError(f"Periscope writes adapters for transformers (PEFT) only for Qwen4 and GLM-5.3-Flash, and this is a "
+                           f"{gf.arch()} model. Its adapter is a llama.cpp LoRA (.gguf), for llama-server --lora and other "
+                           "programs built on llama.cpp; for anything else, save a full copy with the change built in.")
 
 
 def _value_heads(gf) -> np.ndarray:
@@ -302,6 +335,7 @@ def write_peft(folder, gf, deltas: dict, alpha: float, k: float = 1.0, base: str
     were trained on: it knows the heads. `base`: the Hugging Face name or folder of the same model. `prefix`: where the
     layers are (PREFIX: as AutoModelForCausalLM opens Qwen4, and GLM's released class)."""
     deltas = _clean(deltas)
+    _transformers_only(gf)
     check(gf, deltas)
     prefix = prefix or PREFIX.get(gf.arch(), "model.layers")
     out, targets, pattern, r = {}, [], {}, max(A.shape[0] for A, _ in deltas.values())
@@ -345,6 +379,11 @@ def read_peft(folder, gf) -> dict:
     if cfg.get("peft_type") != "LORA" or odd:
         raise AdapterError(f"Periscope reads plain LoRA adapters only; this one is {cfg.get('peft_type')}"
                            + (f" with {odd[0]}." if odd else "."))
+    if gf.arch() not in BIG:
+        raise AdapterError(f"This is an adapter for transformers (PEFT). Periscope reads those only for Qwen4 and GLM-5.3-Flash, and "
+                           f"the open model is {gf.arch()}. Turn it into a .gguf adapter with llama.cpp and pick that file: "
+                           f"python convert_lora_to_gguf.py --base-model-id {cfg.get('base_model_name_or_path') or 'THE-BASE-MODEL'} "
+                           f"{shlex.quote(str(folder))}")
     pairs: dict[tuple[int, str], list] = {}
     unknown = []
     for key, a in read_safetensors(folder / "adapter_model.safetensors").items():
@@ -406,15 +445,24 @@ def serve_command(base, adapter, port: int = 8080) -> str:
     return f"llama-server -m {shlex.quote(str(base))} --lora {shlex.quote(str(adapter))} --port {port} --jinja"
 
 
-def readme(name: str, base, adapter, facts: list[str] = (), peft: str | None = None) -> str:
-    """The note that goes with an exported adapter."""
+def _thinks(gf) -> bool:
+    """Whether this model has a switch for thinking, which training turns off (strands.py)."""
+    template = str((getattr(gf, "meta", None) or {}).get("tokenizer.chat_template") or "")
+    return gf.arch() in BIG or "enable_thinking" in template
+
+
+def readme(name: str, base, adapter, facts: list[str] = (), peft: str | None = None, thinks: bool = True) -> str:
+    """The note that goes with an exported adapter. thinks: the model has a switch for thinking."""
     lines = [f"# {name}", "", f"What was learned, as a llama.cpp LoRA adapter of {_mb(Path(adapter).stat().st_size)}. It works "
              f"together with the base model it was trained on, `{Path(base).name}`, or another quantization of that same "
              "model; it does nothing useful on any other.", "", "Start the two together:", "", "```sh", serve_command(base, adapter), "```", "",
              "Then chat at http://127.0.0.1:8080, or point any OpenAI-compatible program at http://127.0.0.1:8080/v1. "
-             "`--lora-scaled FILE:0.5` in place of `--lora FILE` turns it down to half strength.", "",
-             "It was trained and tested with thinking switched off. To get the answers that were tested, ask with "
-             "`\"chat_template_kwargs\": {\"enable_thinking\": false}`, or add `--reasoning off` to the command.", ""]
+             "`--lora-scaled FILE:0.5` in place of `--lora FILE` turns it down to half strength. A program "
+             "without a setting for LoRA adapters needs a full copy of the model with the change built in; Periscope can write "
+             "that too.", ""]
+    if thinks:
+        lines += ["It was trained and tested with thinking switched off. To get the answers that were tested, ask with "
+                  "`\"chat_template_kwargs\": {\"enable_thinking\": false}`, or add `--reasoning off` to the command.", ""]
     if facts:
         lines += ["## What this is", ""] + [f"- {x}" for x in facts] + [""]
     if peft:
@@ -434,6 +482,8 @@ def slug(name: str) -> str:
 def write_bundle(folder, gf, deltas: dict, alpha: float, k: float = 1.0, name: str = "strand", peft: bool = False,
                  facts: list[str] = (), meta: dict | None = None, base=None) -> dict:
     """A folder to keep: NAME.lora.gguf, README.md and a start script (and the PEFT folder if asked)."""
+    if peft:
+        _transformers_only(gf)                                  # (before anything is written)
     folder = Path(folder).expanduser()
     base = str(base or gf.paths[0])
     path = write_gguf(folder / f"{slug(name)}.lora.gguf", gf.arch(), deltas, alpha, k, name, gf,
@@ -442,7 +492,7 @@ def write_bundle(folder, gf, deltas: dict, alpha: float, k: float = 1.0, name: s
            "tensors": list(deltas), "command": serve_command(base, path)}
     if peft:
         out["peft"] = write_peft(folder / f"{slug(name)}-peft", gf, deltas, alpha, k)
-    (folder / "README.md").write_text(readme(name, base, path, facts, out.get("peft")), encoding="utf-8")
+    (folder / "README.md").write_text(readme(name, base, path, facts, out.get("peft"), _thinks(gf)), encoding="utf-8")
     script = folder / "serve.sh"
     script.write_text("#!/bin/sh\n# The base model with this adapter on, at http://127.0.0.1:8080\n"
                       f"exec {serve_command(base, path)} \"$@\"\n", encoding="utf-8")
@@ -458,9 +508,10 @@ def write_bundle(folder, gf, deltas: dict, alpha: float, k: float = 1.0, name: s
 
 
 def export_strand(E, sid: str | None = None, folder=None, name: str | None = None, k: float | None = None,
-                  peft: bool = False) -> dict:
-    """Write a strand (by default the one that is live) of the model open in engine `E` as an adapter bundle. `folder`:
-    where (default: the project's exports). `k`: strength (default: the one it is live with, else 1)."""
+                  peft: bool = False, form: str = "adapter", progress=None) -> dict:
+    """Write a strand (by default the one that is live) of the model open in engine `E` as an adapter bundle, or with form
+    "full" as a whole copy of the model's file with the strand built in (`write_merged`). `folder`: where (default: the project's
+    exports). `k`: strength (default: the one it is live with, else 1)."""
     from .. import strand_jobs as SJ
     E.require()
     live = getattr(E, "strand_live", None) or {}
@@ -477,6 +528,12 @@ def export_strand(E, sid: str | None = None, folder=None, name: str | None = Non
     name = name or s["name"]
     folder = folder or E.proj_dir() / "exports" / slug(name)
     base = (getattr(E, "model_info", None) or {}).get("path") or E.gf.paths[0]
+    if form == "full":
+        out = write_merged(Path(folder).expanduser() / f"{slug(name)}.gguf", E.gf, store.load_delta(sid, key), float(fit["alpha"]), k, progress)
+        return {"strand": sid, "why": why, **out, "folder": str(Path(folder).expanduser()), "size": out["bytes"],
+                "text": f"Wrote {slug(name)}.gguf ({out['bytes'] / 1e9:.1f} GB): the whole model with “{s['name']}” built in."}
+    if form != "adapter":
+        raise AdapterError(f"Unknown form “{form}”: adapter or full")
     tr = fit.get("training") or {}
     facts = [f"Strand “{s['name']}” ({sid}), fitted on {fit['signature'].get('name')}, {len(fit['targets'])} matrices, "
              f"rank {fit['rank']}." + (f" Strength {k:g}." if k != 1 else "")]
@@ -503,7 +560,8 @@ def import_adapter(E, path, name: str | None = None) -> dict:
     missing = [n for n in got["deltas"] if n not in known]
     if missing:                                     # llama.cpp would apply it: leaving it out would show another model
         raise AdapterError(f"Periscope can't apply a change to {missing[0]}" + (
-            f" (nor to {len(missing) - 1} other of the {len(got['deltas'])} matrices in this adapter)" if missing[1:] else "") + ".")
+            f" (nor to {len(missing) - 1} other of the {len(got['deltas'])} matrices in this adapter)" if missing[1:] else "") +
+            ": an adapter that also changes the vocabulary, the experts or what picks them works in llama.cpp, but can't be tried here.")
     # one rank for the whole strand: pad with zeros what has less
     r = max(A.shape[0] for A, _ in got["deltas"].values())
     deltas = {}

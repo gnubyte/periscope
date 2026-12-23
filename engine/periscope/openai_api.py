@@ -94,12 +94,7 @@ class _Refused(Exception):
         self.status, self.kind = status, kind
 
 
-def end_of_turn(arch: str, tok) -> str:
-    """The text that ends a turn of the loaded model. (Another family's is only text: a Qwen may write about it.)"""
-    fam = st.family(arch, tok)
-    if fam == "glm":                              # ends where the next turn opens
-        return "<|user|>"
-    return st.END_OF_TURN.get(fam, "")
+end_of_turn = st.end_of_turn        # (another family's is only text: a Qwen may write about it)
 
 
 def stop_ids(arch: str, tok) -> set[int]:
@@ -170,7 +165,16 @@ class _Job:
             raise _Refused(400, f"Periscope can't read this request ({e}).") from None
         self.max_new = max(1, min(self.max_new, 4096))
         arch = E.gf.arch()
-        self.ids = E.tok.encode(st.render_dialog(E.tok, arch, system, turns))
+        try:
+            self.ids = E.tok.encode(st.render_dialog(E.tok, arch, system, turns))
+        except ValueError as e:                   # the file's own chat template refuses this dialog
+            raise _Refused(400, str(e)) from None
+        most = getattr(self.m, "n_ctx", None)
+        if most:
+            if len(self.ids) >= most:
+                raise _Refused(400, f"This conversation is {len(self.ids):,} tokens long, and {E.model_name} can read at most {most:,} "
+                                    "here, the answer included. Shorten it.")
+            self.max_new = min(self.max_new, most - len(self.ids))
         self.stop_ids = stop_ids(arch, E.tok)
         self.text = _Text(E.tok, [end_of_turn(arch, E.tok), *stops])
         self.head = {"id": "chatcmpl-periscope-" + uuid.uuid4().hex[:8], "created": int(time.time()),

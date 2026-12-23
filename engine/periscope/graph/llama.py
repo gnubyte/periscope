@@ -53,10 +53,19 @@ def program() -> str:
     for p in [*places, build]:
         if p.is_file():
             return str(p)
-    if getattr(sys, "frozen", False):
-        raise LlamaError(f"A part of Periscope is missing: {EXE}, which reads this kind of model. Install Periscope again.")
-    raise LlamaError("Opening this kind of model needs a small program that isn't built yet. In a terminal, run: "
-                     f"python {build.parents[1] / 'build.py'}")
+    maker = build.parents[1] / "build.py"
+    if getattr(sys, "frozen", False) or not maker.is_file():        # a download: the Windows one runs from source, without build.py
+        raise LlamaError(f"A part of Periscope is missing: {EXE}, which reads this kind of model. Install Periscope again."
+                         + (" If it goes missing once more, a virus scanner may have taken it away." if os.name == "nt" else ""))
+    quoted = [f'"{p}"' if " " in str(p) else str(p) for p in (sys.executable, maker)]
+    raise LlamaError("Opening this kind of model needs a small program that isn't built yet. In a terminal, run: " + " ".join(quoted))
+
+
+def version() -> str:
+    """The llama.cpp that periscope-graph was built from, as "b13562 d0a75b3...". "" when it is too old to say."""
+    p = subprocess.run([program(), "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return p.stdout.strip().removeprefix("llama.cpp ")
 
 
 class Graph(dict):

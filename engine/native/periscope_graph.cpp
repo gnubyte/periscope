@@ -21,6 +21,7 @@
 //   clear
 //   lora 0|1               -> names of the weights that a LoRA adapter reaches in llama.cpp (1: the table of tokens too)
 // It ends when stdin closes. Everything it has to say goes to stderr (PERISCOPE_GRAPH_LOG=1: all of llama.cpp's log).
+// `periscope-graph --version` says which llama.cpp it was built from: "llama.cpp b13562 d0a75b3...".
 //
 // MODE real is for tests: the weights are loaded and llama.cpp computes on the CPU; `step` then gives the logits (f32),
 // and after `watch` (blob: names of tensors, separated by a 0 byte) also every tensor of those names it computed ("seen").
@@ -807,7 +808,11 @@ static bool line(std::string & s) {
     return false;
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc > 1 && !strcmp(argv[1], "--version")) {      // which llama.cpp is in it (build.py says)
+        puts("llama.cpp " LLAMA_CPP_TAG " " LLAMA_CPP_COMMIT);
+        return 0;
+    }
 #ifdef _WIN32
     _setmode(0, _O_BINARY); _setmode(1, _O_BINARY);
     ANSWERS = _dup(1); _dup2(2, 1);

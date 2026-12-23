@@ -4,6 +4,8 @@
 # build-engine.js runs exactly that. It carries the sanitized --paths, --collect-submodules periscope and uvicorn,
 # --collect-all gguf, tokenizers and pypdfium2, and the data folders below. A build that doesn't use this file has no
 # Godot task suite (godot.list_tasks() then raises GodotError saying so).
+# The graph helper (periscope-graph, engine/native) isn't in here: build-engine.js builds it and puts it next to the program,
+# where the engine looks for it (periscope/graph/llama.py). Without it the engine opens only the models it has its own code for.
 from PyInstaller.utils.hooks import collect_submodules
 from PyInstaller.utils.hooks import collect_all
 

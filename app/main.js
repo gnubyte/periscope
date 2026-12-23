@@ -6,6 +6,8 @@
 //      On first run it creates a Python venv in the user data folder and installs the requirements.
 //   3. Development: ../engine/.venv (or PERISCOPE_PYTHON).
 // PERISCOPE_ENGINE_MODE=source forces (2), which is how the first-run setup is tested on macOS.
+// The engine finds its graph helper (periscope-graph, engine/native) by itself: next to the frozen engine, or in
+// native/build of the engine's source. The downloads contain it; a source checkout has to build it once.
 const { app, BrowserWindow, dialog, shell, ipcMain } = require('electron');
 const { spawn, execFileSync } = require('child_process');
 const path = require('path');
@@ -105,6 +107,12 @@ async function engineCommand(port, dataDir) {
   const engineDir = path.resolve(__dirname, '..', 'engine');
   const py = WIN ? path.join(engineDir, '.venv', 'Scripts', 'python.exe') : path.join(engineDir, '.venv', 'bin', 'python');
   const cmd = process.env.PERISCOPE_PYTHON || (fs.existsSync(py) ? py : (WIN ? 'python' : 'python3'));
+  const helper = path.join(engineDir, 'native', 'build', WIN ? 'periscope-graph.exe' : 'periscope-graph');
+  if (!process.env.PERISCOPE_GRAPH && !fs.existsSync(helper)) {
+    const q = (s) => (/\s/.test(s) ? `"${s}"` : s);
+    process.stdout.write('[periscope] The graph helper isn\'t built yet, and most kinds of model need it. Build it once (it takes a few minutes, '
+      + `git, CMake and a C++ compiler):\n[periscope]   ${q(cmd)} ${q(path.join(engineDir, 'native', 'build.py'))}\n`);
+  }
   return { cmd, args: ['-m', 'periscope', ...args], cwd: engineDir };
 }
 
@@ -115,7 +123,9 @@ async function startEngine() {
   const { cmd, args, cwd } = await engineCommand(enginePort, dataDir);
   setup({ title: 'Starting the analysis engine…', detail: 'Loading PyTorch. This takes a few seconds.', progress: 0.95 });
   return new Promise((resolve, reject) => {
-    engine = spawn(cmd, args, { cwd, windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: '1' } });
+    // PYTHONUTF8: on Windows Python otherwise writes in the system's old alphabet, and a folder name with other letters in
+    // it stops the engine the moment it is printed. (A frozen engine always writes UTF-8.)
+    engine = spawn(cmd, args, { cwd, windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONUTF8: '1' } });
     const timer = setTimeout(() => reject(new Error('The engine did not start within 180 s.')), 180000);
     const onData = (buf) => {
       const s = buf.toString();

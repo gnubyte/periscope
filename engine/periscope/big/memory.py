@@ -13,6 +13,7 @@ are needed, and the plan says how slow that is.
 """
 from __future__ import annotations
 
+import math
 import os
 import random
 import re
@@ -65,7 +66,7 @@ def sizes(gf) -> dict:
             out["unused"] += n
         elif name in ROWS_ONLY or (name == "token_embd.weight" and "output.weight" in gf.tensors):
             out["rows"] += n
-        elif "_exps." in name and len(t.shape) == 3:
+        elif "exps." in name and len(t.shape) == 3:
             share = min(1.0, used / max(1, t.shape[2])) if used else 1.0
             out["experts"] += n
             out["active"] += int(n * share)
@@ -116,6 +117,41 @@ def pass_bytes(width: int, streams: int, tokens: int, layers: int = 0) -> float:
 def batch_tokens(width: int, streams: int, budget: float, layers: int = 0) -> int:
     """The most tokens a pass should have, if at least a quarter of the budget is to be left for weights."""
     return max(1, int((0.75 * budget + PASS) / pass_bytes(width, streams, 1, layers)))
+
+
+def recorded(program) -> list[tuple[float, float, float]]:
+    """For a model that isn't written out in Periscope (graph/run.py's recorded `program` for n words of one text), what each
+    piece of it takes with gradients: [(bytes that are alive while it is computed once more on the way back, bytes that
+    are kept of what comes out of it until then, bytes of its matrices expanded)].
+
+    On the way back all that a piece computes is alive at once; the operations that go word by word keep more than they
+    give, which is counted here. (Against what was alive on the CPU in all of llama.cpp's tiny models, with texts of 128 and 256
+    words: between 0.4 and 1.3 times this.)"""
+    from ..graph.ops import CHUNK
+    from ..graph.run import VIEWS
+    T, out = program.tensors, []
+    for s in program.segments:
+        inside = 0.0
+        for i in program.order[s.start:s.stop]:
+            t = T[i]
+            if t["op"] in VIEWS or program.is_state(program.root[i]):
+                continue
+            inside += program.bytes(i)
+            src = [T[j]["ne"] if j >= 0 else None for j in t["src"]]
+            if t["op"] == "SSM_SCAN":                       # the states before and after every word, and what they are made of
+                (states, inner, heads, _), words = src[0], src[1][2]
+                inside += 4.0 * words * states * heads * (4 * inner + 3)
+            elif t["op"] in ("GATED_LINEAR_ATTN", "RWKV_WKV6", "RWKV_WKV7"):
+                d, heads, words = src[0][:3]
+                inside += 4 * 4.0 * words * heads * d * d
+            elif t["op"] == "GATED_DELTA_NET":
+                (d, heads, words, texts), wide = src[2], src[3][0] > 1
+                block = max(1, CHUNK // 2 if wide else CHUNK)
+                inside += 4.0 * heads * texts * (words * (8 * d + 6 * block * (d if wide else 1)) + 3 * d * d * words / block)
+        held = sum(4.0 * math.prod(T[r]["ne"]) for r in {program.root[T[i]["src"][0]] for i in program.order[s.start:s.stop]
+                                                         if T[i]["op"] == "MUL_MAT"} if program.use[r] == "weight")
+        out.append((inside, float(sum(program.bytes(r) for r in s.live_out)), held))
+    return out
 
 
 def pass_cost(s: dict, tokens: int, texts: int = 1, experts: tuple = (0, 0), layers: float = 0.0, room: float = 0.0,
@@ -268,6 +304,7 @@ def plan(gf, total: float | None = None, device=None, drive: float | None = None
     else:
         work = [weights / w + s["layers"] * o for w, o in zip(gpu(total, kind)["weights"], LAYER)]
     slow, fast = work[0] + most / speed[0], max(work[1], read / speed[1])         # reading and working can overlap
+    slow, fast = max(slow, 1e-3), max(fast, 1e-3)                     # (even a tiny model takes about a millisecond a word)
     tps = (1 / slow, 1 / fast)
     left = s["streamed"] - min(s["streamed"], room)                   # a long prompt uses nearly every expert once
     prompt = (left / speed[1], s["streamed"] / speed[0])

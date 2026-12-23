@@ -1017,7 +1017,8 @@ def estimate(recipe_dir, model_params_total=None, model_params_active=None, gpu:
     if total is None:
         if facts is None:
             raise ValueError("give model_params_total (and model_params_active for an MoE model): recipe.json names "
-                             "no parameter count and isn't for a model Periscope knows (Qwen4 35B-A3B, GLM-5.3-Flash)")
+                             "no parameter count and isn't for a model with a recipe (Qwen4 35B-A3B, GLM-5.3-Flash). "
+                             "Every other model is trained on this computer (variant build, method local-lora)")
         total, counts_from = facts["params_total"], facts
         active = active if active is not None else facts["params_active"]
     total = float(total)
@@ -2541,7 +2542,8 @@ def next_steps(recipe, fetched: dict) -> list[dict]:
         return steps
 
     # A model this module has no route for: the generic merge, then the user's own server.
-    steps.append({"what": "recipe.json doesn't say Qwen4 or GLM, so there is no ready-made route; merging always works",
+    steps.append({"what": "recipe.json doesn't say Qwen4 or GLM, so there is no ready-made route for this model from rented "
+                          "GPUs to your server; merging always works",
                   "command": None})
     steps += merge_steps
     steps.append({"what": "Serve the merged model with your usual server, then compare it with the base",

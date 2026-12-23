@@ -1,7 +1,7 @@
 """End-to-end smoke test against a running engine with a model open (python tests/api_smoke.py [steps...]).
 Steps: wait estimates labels trace debug skills weights export
 
-It works on any model, a big one (Qwen4 35B-A3B, GLM-5.3-Flash) included: run it on the computer that has the files to see
+It works on any model Periscope opens, whatever its layers are made of and however big it is: run it on the computer that has the files to see
 every screen's request answered there, and how the estimates compare with what things took. $PERISCOPE_URL: the engine's
 address, if it isn't the usual one."""
 import base64
@@ -76,7 +76,8 @@ if "labels" in steps:
     print("  mix:", collections.Counter(v["cat"] for k, v in c.items() if ".H" in k))
     for l in (min(2, L - 1), mid, max(0, L - 3)):
         print(" ", [(g, c[k]["cat"], c[k]["conf"]) for g in range(0, 24, 2) if (k := f"L{l}.G{g}") in c])
-    print("  sample:", c[f"L{mid}.G1"]["label"], c[f"L{mid}.G1"].get("neurons", {}).get("mix"))
+    one = c[f"L{mid}.G1" if f"L{mid}.G1" in c else next(iter(c))]
+    print("  sample:", one["label"], one.get("neurons", {}).get("mix"))
 tid = None
 if "trace" in steps or "debug" in steps:
     expect("trace", tokens=60)
@@ -86,16 +87,17 @@ if "trace" in steps or "debug" in steps:
     print(f"trace: {tr['T']} tokens, {tr['tps']} tok/s, text={tr['text'][:80]!r}")
     mix = f16(tr["mix"], tr["shape"]["mix"])
     print("  mix shape", mix.shape, "max", float(mix.max()))
-    t_q = tr["pieces"].index(" range") if " range" in tr["pieces"] else tr["n_prompt"] + 5
+    t_q = tr["pieces"].index(" range") if " range" in tr["pieces"] else min(tr["n_prompt"] + 5, tr["T"] - 1)
     print("  fired:", call(f"/trace/{tid}/fired?t={t_q}&n=5"))
     ln = call(f"/trace/{tid}/lens?t={t_q}&k=3")
     print("  lens next:", ln["next"], [(r["layer"], r["top"][0]["piece"], r["top"][0]["p"]) for r in ln["rows"][-6:]])
 if "debug" in steps:
+    part = next((k for k in call("/structure")["labels"]["components"] if k.startswith(f"L{mid}.")), "L0.H0")
     bp = call(f"/trace/{tid}/breakpoints", {"breakpoints": [
-        {"id": "a", "cond": "token == \" return\""}, {"id": "b", "cond": f"act(L{mid}.H1) > 0.5"},
+        {"id": "a", "cond": "token == \" return\""}, {"id": "b", "cond": f"act({part}) > 0.5"},
         {"id": "c", "cond": "cat(code) > 0.8 && layer >= 10"}, {"id": "d", "cond": "nonsense"}]})
     print("breakpoints:", [(b["id"], len(b["hits"]), b["error"]) for b in bp])
-    st = call(f"/trace/{tid}/stack?t={tr['n_prompt'] + 3}")
+    st = call(f"/trace/{tid}/stack?t={min(tr['n_prompt'] + 3, tr['T'] - 1)}")
     print("  stack lens tail:", st["lens"][-3:], "next", st["next"])
     c = call("/structure")["labels"]["components"]
     code = [k for k, v in c.items() if v["cat"] == "code"][:8]
@@ -114,9 +116,13 @@ if "skills" in steps:
     res = r["result"]
     print("  verify ablating top code comps:", {k: (round(res["base"][k]["margin"], 2), round(res["ablated"][k]["margin"], 2)) for k in res["base"]})
 if "weights" in steps or "export" in steps:
-    down = next(t for t in S["layers"][mid]["tensors"] if t["name"].endswith((".ffn_down.weight", ".ffn_down_exps.weight")))
-    # one group of neurons: an expert of its own, or some columns
-    if "_exps" in down["name"]:
+    # one group of neurons: an expert of its own, or some columns; in a layer without either a few rows of a matrix
+    mine = S["layers"][mid]["tensors"]
+    down = next((t for t in mine if t["name"].endswith((".ffn_down.weight", ".ffn_down_exps.weight"))), None) or \
+        max((t for t in mine if len(t["shape"]) == 2), key=lambda t: t["shape"][0] * t["shape"][1])
+    if "ffn_down" not in down["name"]:
+        group, one = {"tensor": down["name"], "idx": [0, 1, 2, 3], "axis": "y", "op": "zero"}, ""
+    elif "_exps" in down["name"]:
         group, one = {"tensor": down["name"], "expert": 1, "op": "zero"}, "&expert=1"
         if not BIG:
             group = {"tensor": down["name"], "idx": list(range(down["shape"][1], 2 * down["shape"][1])), "axis": "y", "op": "zero"}

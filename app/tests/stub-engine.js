@@ -30,7 +30,8 @@
 //   a POST to a helper route takes, `state.helpersFail` an HTTP status GET /helpers fails with (a plain-text body,
 //   as an unhandled error in the engine), and SERVERS' slow.local, which takes its time to list its models.
 //
-// - A model can be open (stub-big.js): `engine.open('qwen4' | 'glm' | 'qwen35' | 'granite')`, or POST /load, which takes
+// - A model can be open (stub-big.js): `engine.open('qwen4' | 'glm' | 'qwen35' | 'granite')` or one of the
+//   general engine's (stub-general.js: 'llama', 'mamba', 'k3'…; `engine.general()` puts them in the picker), or POST /load, which takes
 //   `state.loadMs`. Slow jobs (labeling, skills, a trace that streams, a strand, an export) take `state.slowMs`, report
 //   "eta" and stop on POST /jobs/{id}/stop. A variant build is slow too when `state.buildMs` is set.
 //
@@ -112,6 +113,7 @@ function plan(st, b) {
   const can = ['qwen35', 'gemma3', 'granitemoe'].includes(m.arch);
   const lm = m.arch === 'qwen4exp' ? 'qwen4' : m.arch === 'glm5-next' ? 'glm' : null, params = m.params || PARAMS[m.arch] || null;
   if (lm && st.localLora && m.supported !== false) return bigPlan(st, b, m, lm, params);
+  if (!can && !lm && m.supported !== false && BIG.pickerRows().some((x) => x.path === m.path)) return bigPlan(st, b, m, null, m.n_params);   // the general engine trains every model it runs
   return {
     model: { name: m.name, arch: m.arch, params, memory_needed: params ? Math.round(params * 1.1) : null, supported: { compile: can, reason: can ? `${m.arch} is trained here` : `${m.arch} can't be trained here: retrieval only` },
       external_lora: lm ? { model: lm, ...EXTERNAL_LORA[lm], ...(lm === 'glm' && params && params < 200e9 ? { train_where: `on rented GPUs with room for a 16-bit LoRA of it (about ${Math.round((2 * params) / 1e9)} GB of bf16 weights, plus working room): \`lora cloud plan\` sizes the box` } : {}) } : null },
@@ -127,9 +129,9 @@ function externalLora(lm, params) {
   return { model: lm, ...EXTERNAL_LORA[lm], ...(lm === 'glm' && params && params < 200e9 ? { train_where: `on rented GPUs with room for a 16-bit LoRA of it (about ${Math.round((2 * params) / 1e9)} GB of bf16 weights, plus working room): \`lora cloud plan\` sizes the box` } : {}) };
 }
 function bigPlan(st, b, m, lm, params) {
-  const methods = ['local-lora', 'retrieval', 'external-lora'], method = b.method || methods[0], ext = externalLora(lm, params), packs = b.packs || [];
+  const methods = lm ? ['local-lora', 'retrieval', 'external-lora'] : ['local-lora', 'retrieval'], method = b.method || methods[0], ext = lm ? externalLora(lm, params) : null, packs = b.packs || [];
   const open = st.open && st.open.m.path === m.path ? st.open.m.speed : null, size = m.size_bytes_total || m.size || 2 * params;
-  const local = BIG.localEstimate(m.arch, size, { cfg: b.cfg, judge: b.judge, godot: packs.some((k) => /godot/.test(k)), speed: open }), rec = BIG.recommend(m.arch, local, ext.train_where);
+  const local = BIG.localEstimate(m.arch, size, { cfg: b.cfg, judge: b.judge, godot: packs.some((k) => /godot/.test(k)), speed: open }), rec = BIG.recommend(m.arch, local, ext && ext.train_where);
   const name = b.name || 'my-variant', serve = `llama-server -m ${m.path} --lora /data/projects/${m.name}/exports/${name}/${name}.lora.gguf --jinja --host 127.0.0.1 --port 8080`;
   return {
     format: 'variant-plan/1', name, model: { name: m.name, arch: m.arch, params, size, big: true, plan_text: m.plan_text, memory_needed: 2.3e9, supported: { compile: true, how: 'local-lora', reason: null, reasons: [] }, methods, external_lora: ext },
@@ -699,6 +701,7 @@ async function startEngine() {
   return {
     state, port, url: `http://127.0.0.1:${port}`,
     reset() { const fresh = initialState(); for (const k of Object.keys(state)) delete state[k]; Object.assign(state, fresh); },
+    general() { state.models.push(...BIG.pickerRows()); },
     open(kind, labeled) { state.open = kind ? BIG.openModel(kind) : null; if (labeled) BIG.label(state.open); return state.open; },
     posts(re) { return state.log.filter((x) => re.test(x.path)); },
     close() { return new Promise((r) => server.close(() => r())); },

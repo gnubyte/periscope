@@ -136,7 +136,9 @@ jobs:
           key: graph-${{ runner.os }}-${{ hashFiles('engine/native/*') }}
 
       - name: Tell the tests where they are
-        run: echo "PERISCOPE_TINY=$HOME/graph-tiny" >> "$GITHUB_ENV"
+        run: |
+          echo "PERISCOPE_TINY=$HOME/graph-tiny" >> "$GITHUB_ENV"
+          echo "LLAMA_QUANTIZE=$HOME/graph-tiny/llama-quantize" >> "$GITHUB_ENV"
 
       - name: Run the engine tests
         working-directory: engine
@@ -224,7 +226,9 @@ jobs:
           key: graph-${{ runner.os }}-${{ hashFiles('engine/native/*') }}
 
       - name: Tell the tests where they are
-        run: echo "PERISCOPE_TINY=$HOME/graph-tiny" >> "$GITHUB_ENV"
+        run: |
+          echo "PERISCOPE_TINY=$HOME/graph-tiny" >> "$GITHUB_ENV"
+          echo "LLAMA_QUANTIZE=$HOME/graph-tiny/llama-quantize" >> "$GITHUB_ENV"
 
       - name: Run the files asked for
         if: inputs.mac

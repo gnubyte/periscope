@@ -685,6 +685,11 @@ def make_recipe(packs, out_dir=None, *, model: str = "auto", base_gguf=None, bas
             notes.append(f"{gguf_path} isn't on this machine: recorded as given, without its header or fingerprint")
     detected, how = detect_model(gguf_info, str(base_hf) if base_hf else None)
     if model == "auto":
+        if not detected and gguf_info and gguf_info.get("arch"):
+            raise RecipeError(f"There is no recipe for training this model on another machine: {how}, and those two are the "
+                              f"only ones a DGX Spark or rented GPUs are set up for here. Train it on this computer instead: "
+                              f"make a variant of it (`python -m periscope.packs variant build`, method local-lora), which writes a LoRA "
+                              f"adapter for llama-server.")
         if not detected:
             raise RecipeError(f"Couldn't tell which model this is for ({how}). Pass model='qwen4' or model='glm'.")
         model = detected

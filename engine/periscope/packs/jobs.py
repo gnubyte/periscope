@@ -1548,10 +1548,11 @@ def compiled_verdict(pack: Pack, model_name: str) -> dict | None:
     return best[1].get("verdict") or None
 
 
-def promote(E, pack: Pack, out_name: str, register: bool = True, force: bool = False, log=None) -> dict:
+def promote(E, pack: Pack, out_name: str, register: bool = True, force: bool = False, log=None, form: str | None = None) -> dict:
     """Make a compiled pack a permanent part of the model loaded in `E`: merge its strand into the weights and
-    write a new GGUF (registered with Ollama as `out_name` unless `register=False`). For a big model (Qwen4,
-    GLM-5.3-Flash) an adapter is written instead, for llama-server --lora, and Ollama isn't used. The original file is
+    write a new GGUF (registered with Ollama as `out_name` unless `register=False`). For a model that is read from its
+    file (all but the three families held in memory) an adapter is written instead, for llama-server --lora, and Ollama
+    isn't used. `form`: "adapter" or "full", to have the other of the two. The original file is
     never changed. See compile_lora.promote.
 
     If the last scorecard of the pack's compile on this model said it isn't worth keeping, this refuses unless
@@ -1564,7 +1565,10 @@ def promote(E, pack: Pack, out_name: str, register: bool = True, force: bool = F
         out_name = out_name[len("ollama:"):]
     if not out_name:
         raise ValueError("Name the new model (e.g. qwen3.5-godot).")
-    register = register and not getattr(getattr(E, "model", None), "big", False)       # an adapter isn't Ollama's
+    if form not in (None, "adapter", "full"):
+        raise ValueError(f'"form" must be "adapter" or "full" (got {form!r}).')
+    form = form or ("adapter" if getattr(getattr(E, "model", None), "big", False) else "full")
+    register = register and form == "full"                                             # an adapter isn't Ollama's
     if register and _shutil.which("ollama") is None:
         raise RuntimeError("Ollama isn't installed (or not on PATH), so the new model can't be registered with it. "
                            "Install Ollama, or write just the GGUF (--no-register / \"register\": false).")
@@ -1578,8 +1582,8 @@ def promote(E, pack: Pack, out_name: str, register: bool = True, force: bool = F
                                "--force (\"force\": true).")
         notes = [] if verdict is not None else [f"this compile on {E.model_name} was never scored against the pack"]
         _say(log, f"writing {pack.slug}'s strand for {E.model_name} as the adapter {out_name}" if
-             getattr(E.model, "big", False) else f"merging {pack.slug}'s strand into {E.model_name} and writing {out_name}")
-        res = cl.promote(E, pack, out_name, register=register)
+             form == "adapter" else f"merging {pack.slug}'s strand into {E.model_name} and writing {out_name}")
+        res = cl.promote(E, pack, out_name, register=register, form=form)
     _say(log, f"wrote {res.get('path')}" + (f" and registered it with Ollama as {out_name}" if register else ""))
     return {"pack": pack.slug, "model": E.model_name, "name": out_name, "verdict": verdict, "notes": notes, **res}
 

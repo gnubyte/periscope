@@ -190,6 +190,20 @@ class InspectTest(Base):
         self.assertIsNone(f["part_rows"])
         self.assertTrue(any("don't add up" in n for n in b["notes"]))
 
+    def test_a_model_whose_own_projection_is_one(self):
+        """GPT-2's checkpoint has one projection for q, k and v: an adapter on it fits as it is, and nothing asks for parts."""
+        base = write_base(self.tmp / "gpt2.gguf", arch="gpt2", drop=(FUSED, "blk.0.ssm_beta_alpha.weight", "blk.0.ssm_conv1d.weight",
+                          "blk.0.ssm_out.weight", "blk.1.attn_q.weight", "blk.1.attn_k.weight", "blk.1.attn_v.weight"),
+                          extra={"blk.0.attn_qkv.weight": (64, D), "blk.1.attn_qkv.weight": (64, D)})
+        b = LF.inspect_base(base)
+        self.assertEqual([(f["kind"], f["hf_modules"]) for f in b["fused"]], [("attn_qkv", [])] * 2)
+        self.assertTrue(any("needs no fusing" in n for n in b["notes"]), b["notes"])
+        own = write_adapter(self.tmp / "gpt2-lora.gguf", {"blk.0.attn_qkv.weight": lora(self.rng, 64, 4)}, arch="gpt2")
+        rep = LF.fuse(own, base, self.tmp / "gpt2-out.gguf")
+        self.assertTrue(rep["verified"] and rep["loads_on_base"], rep)
+        self.assertFalse(rep["fused"])
+        self.assertFalse(LF.one_projection("qwen4exp") or LF.one_projection("llama") or LF.one_projection("no-such"))
+
     def test_split_base_reads_all_parts(self):
         write_base(self.tmp / "split.gguf", split_max_tensors=4)
         parts = sorted(self.tmp.glob("split-*-of-*.gguf"))

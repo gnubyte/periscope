@@ -253,10 +253,27 @@ class VariantTest(unittest.TestCase):
         self.assertIn("0.6 MB of bf16 weights", small["external_lora"]["train_where"])
         self.assertNotIn("8x H200", small["external_lora"]["train_where"])
 
-        # A family that is held in memory whole and is too big: Engine.why_not's own words.
-        big = V.inspect_model(self.model_a, memory=1000)
-        self.assertFalse(big["supported"]["compile"])
-        self.assertIn("Too big", big["supported"]["reason"])
+        # A family that is held in memory whole when it fits, and runs piece by piece from its file when it doesn't.
+        ts = [("token_embd.weight", (4096, 151936), "Q4_K"), ("output_norm.weight", (4096,), "F32")]
+        for l in range(64):
+            ts += [(f"blk.{l}.{k}.weight", shape, "Q4_K") for k, shape in (
+                ("attn_q", (4096, 4096)), ("attn_k", (4096, 1024)), ("attn_v", (4096, 1024)), ("attn_output", (4096, 4096)),
+                ("ffn_gate", (4096, 24576)), ("ffn_up", (4096, 24576)), ("ffn_down", (24576, 4096)))]
+            ts += [(f"blk.{l}.{k}.weight", (4096,), "F32") for k in ("attn_norm", "ffn_norm")]
+        wide = write_real_shapes(str(self.tmp / "Qwen3.5-23B-Q4_K_M.gguf"), shapes_of.Shapes("qwen35", {
+            "block_count": 64, "attention.head_count": 32, "attention.head_count_kv": 8, "feed_forward_length": 24576}, ts), "Qwen 3.5 23B")[0]
+        fits, streamed = (V.inspect_model(wide, memory=gb * 2 ** 30) for gb in (128, 10))
+        self.assertEqual((fits["supported"]["how"], fits["methods"], fits["big"]), ("compile", ["compile", "retrieval"], False))
+        self.assertEqual((streamed["supported"]["how"], streamed["methods"], streamed["big"], streamed["external_lora"]),
+                         ("local-lora", ["local-lora", "retrieval"], True, None))
+        self.assertEqual((fits["family"], streamed["family"], streamed["active_params"]), ("Qwen 3.5", "Qwen 3.5", None))
+        self.assertLess(streamed["memory_needed"], 10 * 2 ** 30)
+        self.assertFalse(streamed["memory_plan"]["fits"])
+        # Too little memory for even that: Engine.why_not's own words.
+        none = V.inspect_model(self.model_a, memory=1000)
+        self.assertFalse(none["supported"]["compile"])
+        self.assertEqual(none["methods"], ["retrieval"])
+        self.assertIn("can’t run in this computer’s", none["supported"]["reason"])
         # Nothing in a file that only says it is one of them.
         for arch, name in (("qwen4exp", "Qwen4"), ("glm5-next", "GLM")):
             hollow = V.inspect_model(write_meta_only(str(self.tmp / f"hollow-{arch}.gguf"), arch, "hollow", "35B-A3B"))

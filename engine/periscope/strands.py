@@ -223,9 +223,51 @@ def family(arch: str, tok) -> str:
     return "mistral"
 
 
+def _own_chat(tok):
+    """The chat of a model that is read as its file says (graph/llama.py's `Chat`: the file's own template), or None for
+    the families whose format is written out here."""
+    chat = getattr(tok, "chat", None)
+    return chat if hasattr(chat, "dialog") else None
+
+
+def end_of_turn(arch: str, tok) -> str:
+    """The text that ends an answer. GLM's turns have no end of their own: there it is the opening of the next one."""
+    chat = _own_chat(tok)
+    if chat is not None:
+        return chat.end_of_turn
+    fam = family(arch, tok)
+    return "<|user|>" if fam == "glm" else END_OF_TURN.get(fam, "")
+
+
+def _before_answer(tok) -> str:
+    """What a model's template puts between the place where a prompt ends and the first word of the answer: a space after
+    "Assistant:", or the mark of the channel that answers go to. The model writes that itself, so it is taught with the
+    answer. (Vocabularies that put a space in front of every text already have theirs.)"""
+    chat = _own_chat(tok)
+    if chat is None:
+        return ""
+    lead = getattr(tok, "_before_answer", None)
+    if lead is None:
+        said, lead = "qzxAnswerqzx", ""
+        try:
+            opened = chat.dialog(None, [("user", "Hi")])
+            whole = chat.dialog(None, [("user", "Hi"), ("assistant", said)], answer=False)
+            if whole.startswith(opened) and said in whole:
+                lead = whole[len(opened):].partition(said)[0]
+        except ValueError:                      # (a template that can't write an answer)
+            pass
+        if len(lead) > 100 or lead.isspace() and tok.decode(tok.encode("a")).startswith(" "):
+            lead = ""
+        tok._before_answer = lead
+    return lead
+
+
 def render_dialog(tok, arch: str, system: str | None, turns: list[tuple[str, str]]) -> str:
     """The model's own chat format for a multi-turn dialog, ending where the assistant's next reply starts (with
     thinking off)."""
+    chat = _own_chat(tok)
+    if chat is not None:
+        return chat.dialog(system, turns)
     own = own_dialog(arch, tok)
     if own:
         return own(system, turns)
@@ -279,15 +321,12 @@ def encode_example(tok, arch: str, ex: dict, max_len: int, pair: bool = False) -
     else:
         prompt = render_dialog(tok, arch, ex.get("system"), ex["turns"])
         target = ex["target"]
-    if own_dialog(arch, tok):       # as these models' templates write an answer
+    if _own_chat(tok) or own_dialog(arch, tok):       # as these models' templates write an answer
         if target.lstrip().startswith("<think>"):
             target = split_reasoning(target)[1]     # the prompt already ends with the (empty) thinking block
         target = target.strip()
-    fam = family(arch, tok)
-    # GLM's turns have no end of their own: the next turn's opening ends them (openai_api.end_of_turn does the same).
-    end = "<|user|>" if fam == "glm" else END_OF_TURN.get(fam, "")
     p_ids = tok.encode(prompt)
-    t_ids = tok.encode(target + end)
+    t_ids = tok.encode(_before_answer(tok) + target + end_of_turn(arch, tok))
     if not t_ids:
         return None
     t_ids = t_ids[: max(8, max_len // 2)]
@@ -347,7 +386,8 @@ class LoRAWeight:
         return getattr(self.__dict__["base"], name)
 
 
-# What a mixer writes into the stream (and a plain FFN): where a strand lives unless asked otherwise.
+# What a mixer writes into the stream (and a plain FFN): where a strand lives unless asked otherwise. These two lists are for
+# the families written out in Periscope; for every other model they come from what it is made of (`_parts_of`).
 OUTPUTS = ("attn_output", "ssm_out", "ffn_down")
 # What a mixer reads the stream with. An option ("mixer"): several times the matrices, so slower steps and a bigger
 # adapter, for when the outputs alone don't learn enough. The names are those of every layout of the GGUFs.
@@ -355,13 +395,42 @@ INPUTS = ("attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_qkv_gate"
 # Never: routed experts and their router (each expert sees a few tokens of a batch, too little to learn from, and a
 # router that moves sends tokens to experts that never saw them), the n-gram tables, the index of the sparse attention
 # (it picks, so no gradient reaches it) and the residual streams' own mixing.
-OFF_LIMITS = re.compile(r"_exps|gate_inp|indexer|ple_|engram|hc_|per_layer|norm")
+OFF_LIMITS = re.compile(r"exps|gate_inp|_router_|attn_v_gate|indexer|ple_|engram|hc_|mudd_|per_layer|norm")
+
+
+def _kind(name: str) -> str:
+    """blk.3.attn_q.weight -> attn_q"""
+    return name.split(".", 2)[2].removesuffix(".weight")
+
+
+def _by_layer(names) -> list[str]:
+    return sorted(names, key=lambda n: (int(n.split(".")[1]), n))
 
 
 def attachable(model) -> list[str]:
-    """Every projection a low-rank delta can be put on, here and in llama.cpp's LoRA loader: single matrices of a layer."""
+    """Every projection a low-rank delta can be put on, here and in llama.cpp's LoRA loader: single matrices of a layer.
+    (Which matrices an adapter reaches in a model that isn't written out here, llama.cpp itself says.)"""
+    if hasattr(model, "lora_targets"):
+        return _by_layer(n for n in model.lora_targets() if n.startswith("blk.") and n.endswith(".weight")
+                         and not OFF_LIMITS.search(n) and n in model.W and len(model.store.shape(n)) == 2)
     return [n for n, W in model.W.items() if n.startswith("blk.") and n.endswith(".weight") and not OFF_LIMITS.search(n)
             and hasattr(W, "mm") and not isinstance(W, torch.Tensor) and len(getattr(W, "shape", None) or ()) == 2]
+
+
+def _parts_of(model, names, mixer: bool) -> list[str]:
+    """`candidate_targets` for a model that isn't written out in Periscope: what its own graph says its layers write with (and
+    with `mixer` the other matrices of whatever reads the text there: attention, state space, convolution…)."""
+    from .graph.anatomy import MIXER, base
+    out = {}
+    for a in model.parts:                                           # (a layer that runs twice is there twice)
+        last = [x["weight"] for x in a["mixers"]]
+        if a["neurons"] and not model.n_exp:
+            last.append(a["neurons"]["weight"])
+        # DeepSeek 4's output is two matrices, one for each head and then one for all
+        last = [n.replace("attn_output_a.", "attn_output_b.") for n in last if n]
+        more = [n for n in names if n.startswith(f"blk.{a['block']}.") and MIXER.match(base(n))] if mixer else []
+        out.update((n, None) for n in (*last, *more) if n in names)
+    return _by_layer(out)
 
 
 def candidate_targets(model, what: str | list[str] = "output") -> list[str]:
@@ -372,11 +441,14 @@ def candidate_targets(model, what: str | list[str] = "output") -> list[str]:
     if isinstance(what, str) and what not in ("output", "mixer"):
         what = [w.strip() for w in what.split(",") if w.strip()]
     if not isinstance(what, str):
-        out = [n for n in names if n in what or n.split(".", 2)[2].removesuffix(".weight") in what]
+        out = [n for n in names if n in what or _kind(n) in what]
         for w in what:
-            if not any(n == w or n.split(".", 2)[2].removesuffix(".weight") == w for n in out):
-                raise RuntimeError(f"A strand can't live in {w}: this model has no single matrix of that name to train.")
-        return sorted(out, key=lambda n: (int(n.split(".")[1]), n))
+            if not any(n == w or _kind(n) == w for n in out):
+                raise RuntimeError(f"A strand can't live in {w}: this model has no single matrix of that name to train."
+                                   + (f" It has: {', '.join(sorted({_kind(n) for n in names}))}." if names else ""))
+        return _by_layer(out)
+    if hasattr(model, "lora_targets"):
+        return _parts_of(model, names, what == "mixer")
     # The few layers of a big model whose FFN is one plain matrix are at its bottom: training them would make every step
     # go back through the whole model.
     parts = [p for p in OUTPUTS if p != "ffn_down" or not (getattr(model, "big", False) and getattr(model, "n_exp", 0))]
@@ -401,13 +473,14 @@ def attach(model, names: list[str], r: int, alpha: float, deltas: dict | None = 
 
 def detach(model, names=None):
     """Take LoRA weights off (all of them, or `names`), putting the frozen weights back."""
-    for n, W in list(model.W.items()):
-        if isinstance(W, LoRAWeight) and (names is None or n in names):
+    for n, W in live(model).items():
+        if names is None or n in names:
             model.W[n] = W.base
 
 
 def live(model) -> dict[str, LoRAWeight]:
-    return {n: W for n, W in model.W.items() if isinstance(W, LoRAWeight)}
+    # (`over`: what stands in for weights of the file; going through all the others would read them)
+    return {n: W for n, W in getattr(model.W, "over", model.W).items() if isinstance(W, LoRAWeight)}
 
 
 def _check(job):
@@ -470,7 +543,7 @@ def saliency(model, tok, arch, examples: list[dict], max_len: int = 384, n: int 
 
     A big model takes the examples in one pass, so there it is the pull of all of them together, which is the pull a
     delta that has to serve them all will feel. The others add up the pulls of one example at a time."""
-    names = candidate_targets(model, what)
+    names, max_len = candidate_targets(model, what), fitting(model, max_len)
     probes = attach(model, names, r=4, alpha=4.0)
     params = []
     for lw in probes.values():
@@ -482,7 +555,8 @@ def saliency(model, tok, arch, examples: list[dict], max_len: int = 384, n: int 
         if getattr(model, "big", False):
             seqs = [enc for ex in examples[:n] if (enc := encode_example(tok, arch, ex, max_len))]
             log(f"analysing {len(seqs)} examples in one pass")
-            for part in _parts(seqs, _tokens, tokens_at_once(model)):
+            room = tokens_at_once(model, longest=max(map(_tokens, seqs), default=1))
+            for part in _parts(seqs, _tokens, room):
                 sum(-lp / max(cnt, 1) for lp, cnt in target_logprobs(model, part, True, job)).backward()
             for name, lw in probes.items():
                 if lw.B.grad is not None:
@@ -512,8 +586,11 @@ def pick_targets(sal: dict[str, float], model, layers: str | int = "auto") -> li
     """The projections to train: the ones the probe ranks highest. `layers`: how many ("auto": two thirds of the model's
     layers), or "all". Where several matrices of a mixer are candidates, whole layers are ranked and all of theirs taken."""
     if layers == "all":
-        return sorted(sal, key=lambda n: (int(n.split(".")[1]), n))
-    if any(n.split(".")[2] in INPUTS for n in sal):
+        return _by_layer(sal)
+    general = hasattr(model, "lora_targets")
+    reads = set(sal) & (set(candidate_targets(model, "mixer")) - set(candidate_targets(model))) if general else \
+        {n for n in sal if n.split(".")[2] in INPUTS}
+    if reads:
         by: dict[int, list[str]] = {}
         for n in sal:
             by.setdefault(int(n.split(".")[1]), []).append(n)
@@ -524,8 +601,9 @@ def pick_targets(sal: dict[str, float], model, layers: str | int = "auto") -> li
     if isinstance(layers, int) or (isinstance(layers, str) and layers.isdigit()):
         k = max(1, int(layers))
     else:
-        k = max(2, min(len(ranked), round(model.L * 2 / 3)))
-    return sorted(ranked[:k], key=lambda n: (int(n.split(".")[1]), n))
+        many = len({model.block(l) for l in range(model.L)}) if general else model.L        # (some layers may run again)
+        k = max(2, min(len(ranked), round(many * 2 / 3)))
+    return _by_layer(ranked[:k])
 
 
 @torch.no_grad()
@@ -533,7 +611,7 @@ def contrast(model, tok, arch, examples: list[dict], max_len: int = 384, n: int 
     """Recorder pass over the accepted answers (and, for pairs, the rejected ones): the components most active on
     accepted answer tokens compared with the context, and the accepted-minus-rejected residual direction per layer."""
     from .qwen35 import Recorder
-    L = model.L
+    L, max_len = model.L, fitting(model, max_len)
     if getattr(model, "big", False):
         return _contrast_together(model, tok, arch, examples[:n], max_len, job)
     comp_score = None
@@ -650,15 +728,16 @@ def defaults(model, n: int) -> dict:
             "final_lr": 0.1, "hold_out": 0.1, "eval_every": None, "patience": 3, "targets": "output", "layers": "auto"}
 
 
-def settings(model, sizes: list[int], cfg: dict | None = None) -> dict:
-    """`defaults` with what `cfg` asks for and the rest worked out. `sizes`: the tokens of each example (`example_size`)."""
+def settings(model, sizes: list[int], cfg: dict | None = None, most: int | None = None) -> dict:
+    """`defaults` with what `cfg` asks for and the rest worked out. `sizes`: the tokens of each example (`example_size`);
+    most: of the longest text among them (`longest`)."""
     n = max(1, len(sizes))
     d = defaults(model, n)
     out = {**d, **{k: v for k, v in (cfg or {}).items() if v is not None}}
     if "alpha" not in (cfg or {}) and "rank" in (cfg or {}) and getattr(model, "big", False):
         out["alpha"] = 2.0 * int(out["rank"])
     if out["batch"] is None:
-        room, sizes = tokens_at_once(model), sorted(sizes, reverse=True)
+        room, sizes = tokens_at_once(model, longest=most or max(sizes, default=1)), sorted(sizes, reverse=True)
         out["batch"] = next((b for b in range(min(BATCH, n), 1, -1) if sum(sizes[:b]) <= room), 1)
     out["batch"] = max(1, min(int(out["batch"]), n))
     if out["steps"] is None:
@@ -670,8 +749,18 @@ def settings(model, sizes: list[int], cfg: dict | None = None) -> dict:
     return out
 
 
+def fitting(model, max_len: int) -> int:
+    """How long an example may be: max_len, or what this model can read at once."""
+    return min(int(max_len), int(getattr(model, "n_ctx", None) or max_len))
+
+
 def _tokens(seq) -> int:
     return len(seq[0])
+
+
+def longest(items: list[dict]) -> int:
+    """The tokens of the longest text among encoded examples."""
+    return max((_tokens(q) for it in items for q in _texts([it])[0]), default=1)
 
 
 def example_size(item: dict) -> int:
@@ -679,10 +768,19 @@ def example_size(item: dict) -> int:
     return sum(map(_tokens, _texts([item])[0]))
 
 
-def tokens_at_once(model, grad: bool = True) -> float:
+def tokens_at_once(model, grad: bool = True, longest: int | None = None, targets: list[str] | None = None) -> float:
     """How many tokens a big model may take in one pass on this computer (big/common.py): with gradients, what goes into
-    every layer is kept for the way back."""
-    return model.batch_tokens(model.L if grad else 0) if getattr(model, "big", False) else math.inf
+    every layer is kept for the way back. longest: tokens of the longest text, where it matters (every token looks at every
+    other: graph/general.py). targets: what is trained; the layers below the first of them keep nothing."""
+    if not getattr(model, "big", False):
+        return math.inf
+    layers = model.L if grad else 0
+    if not hasattr(model, "lora_targets"):
+        return model.batch_tokens(layers)
+    if grad and targets:
+        first = {int(n.split(".")[1]) for n in targets}
+        layers -= next((l for l in range(model.L) if model.block(l) in first), 0)
+    return model.batch_tokens(layers, longest) if grad else model.batch_tokens()
 
 
 def _parts(items: list, size, room: float) -> list[list]:
@@ -848,7 +946,7 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
     after, on the examples and on the held-out ones, and in words. For the time left: `pace`, seconds a step should take,
     until one has been timed, and `after`, seconds the job goes on for when the training is over."""
     torch.manual_seed(seed)
-    big = getattr(model, "big", False)
+    big, max_len = getattr(model, "big", False), fitting(model, max_len)
     encoded = encode_all(tok, arch, examples, max_len)
     if not encoded:
         raise RuntimeError("Nothing to learn from: no accepted answers or document text in the evidence.")
@@ -856,7 +954,8 @@ def train(model, tok, arch, examples: list[dict], targets: list[str], r: int = 8
     lws = attach(model, targets, r, alpha, init)
     params = [p for lw in lws.values() for p in lw.trainable(True)]
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
-    room = [tokens_at_once(model) if big else 0]          # a small model's examples go back one by one
+    # A small model's examples go back one by one.
+    room = [tokens_at_once(model, longest=longest(encoded), targets=targets) if big else 0]
     cost = {id(it): example_size(it) for it in encoded}
 
     def loss_of(items, share):

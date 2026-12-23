@@ -4,8 +4,9 @@
 
 The numbers are compared with ones worked out here another way (the model run directly with a plain recorder, a file
 written with the weights changed by hand), and the files Periscope writes are opened by llama.cpp when $LLAMA_SERVER
-names its llama-server: the probabilities it gives after a prompt are those Periscope gives. Nothing here ran on the real
-models, or on a Mac's GPU.
+names its llama-server: the probabilities it gives after a prompt are those Periscope gives. With PERISCOPE_ENGINE=graph the
+general engine opens these models, and must do the same as the code written for them. Nothing here ran on the real models,
+or on a Mac's GPU.
 """
 from __future__ import annotations
 
@@ -46,6 +47,7 @@ from periscope.qwen35 import Intervention, Recorder  # noqa: E402
 from tiny_model import write_tiny_gemma  # noqa: E402
 
 LLAMA = os.environ.get("LLAMA_SERVER")
+GRAPH = os.environ.get("PERISCOPE_ENGINE") == "graph"      # all of this on the general engine, which must do the same
 PROMPT = "What is a node, and what is a scene?"
 # two texts and two questions of each kind: the tiny models know nothing anyway
 FEW = {k: v[:2] for k, v in CORPUS.items()}
@@ -256,7 +258,7 @@ class Loading(Env):
         t = G.tiny_tensors()
         del t["blk.3.ffn_down_exps.weight"]
         st = self.load(G.write_tiny_glm(str(self.dir / "bad.gguf"), t), ok=False)
-        self.assertIn("incomplete: it holds no “blk.3.ffn_down_exps.weight”", st["msg"])
+        self.assertIn("no weights called “blk.3" if GRAPH else "incomplete: it holds no “blk.3.ffn_down_exps.weight”", st["msg"])
         self.assertNotIn("bad.gguf", self.files())
         self.post("/trace", {"prompt": "Hi"}, 400)
         self.load(q)
@@ -364,7 +366,9 @@ class Everything:
         self.assertEqual(s["plan"]["text"], self.plan_text)
         self.assertGreater(s["speed"]["tokens_per_second"], 0)
         self.assertGreater(s["speed"]["pass_seconds"], 0)
-        self.assertEqual([(x["type"], x["mixer"], x["ffn"]["n"], x["ffn"]["kind"], x.get("engram", False)) for x in s["layers"]],
+        self.assertEqual(s.get("engine"), "graph" if GRAPH else None)
+        shape = lambda x: [x["n"], x["dim"]] if GRAPH else x                                         # noqa: E731
+        self.assertEqual([(x["type"], shape(x["mixer"]), x["ffn"]["n"], x["ffn"]["kind"], x.get("engram", False)) for x in s["layers"]],
                          self.LAYERS)
         names = {t["name"] for x in s["layers"] for t in x["tensors"]} | {t["name"] for t in s["global"]}
         self.assertEqual(names, {n for n in self.E.gf.tensors if not n.startswith("blk.") or int(n.split(".")[1]) < self.m.L})
@@ -796,7 +800,8 @@ class Everything:
         """Every kind of edit does to the answers what the same change in the file does; it survives a restart, and undoing
         it brings the model back to the last bit."""
         plain = self.logits()
-        mats = {"blk.1.attn_output.weight": 1, "blk.0.ssm_out.weight": 1, "output_norm.weight": 0, "output_hc_norm.weight": 0}
+        mats = {"blk.1.attn_output.weight": 1, "blk.0.ssm_out.weight": 1, "output_norm.weight": 0, "output_hc_norm.weight": 0,
+                "output.weight": 1}
         name = self.experts_tensor()
         a = self.weights()[name]
         out, inp = a.shape[1:]
@@ -818,6 +823,9 @@ class Everything:
                 self.post("/edits", {"tensor": mat, "op": "scale", "k": 0.5, "x0": 1, "x1": 6, **({"y0": 2, "y1": 9} if two else {})})
                 change[mat] = lambda w, two=two: (w.__setitem__((slice(2, 10), slice(1, 7)) if two else slice(1, 7), 0.5 * (
                     w[2:10, 1:7] if two else w[1:7])), w)[1]
+        words = sorted({int(i) for i in self.ids})[:3]                             # what the model reads of these words
+        self.post("/edits", {"tensor": "token_embd.weight", "op": "scale", "k": 0.5, "axis": "y", "idx": words})
+        change["token_embd.weight"] = lambda w: (w.__setitem__(words, 0.5 * w[words]), w)[1]
         want, got = self.changed_by_hand(change, self.ids), self.logits()
         self.assertGreater(gap(got, plain), 0.05)
         self.assertLess(gap(got, want), 1e-3)
@@ -862,8 +870,9 @@ class Everything:
         name = self.experts_tensor()
         sh = self.E.gf.tensors[name].shape
         whole = {"x0": 0, "x1": 1, "y0": 0, "y1": 1}
-        self.fails("/edits", {"tensor": "token_embd.weight", "op": "zero", **whole}, "embedding")
-        self.fails("/edits", {"tensor": "output.weight", "op": "zero", **whole}, "word tables")
+        self.fails("/edits", {"tensor": "token_embd.weight", "op": "zero", **whole, "y1": self.m.vocab}, "rows 0 to")
+        if "per_layer_token_embd.weight" in self.E.gf.tensors and not GRAPH:
+            self.fails("/edits", {"tensor": "per_layer_token_embd.weight", "op": "zero", **whole}, "short phrases")
         self.fails("/edits", {"tensor": "blk.77.nothing", "op": "zero", **whole}, "Unknown tensor")
         self.fails("/edits", {"tensor": name, "op": "explode", **whole}, "explode")
         self.fails("/edits", {"tensor": name, "op": "zero", **whole, "y1": sh[1] * sh[2]}, "rows 0 to")
@@ -1227,7 +1236,7 @@ class AnOlderFamily(Env):
 
     def test_everything_once(self):
         s = self.get("/structure")
-        self.assertEqual((s["big"], s["plan"]), (False, None))
+        self.assertEqual((s["big"], s["plan"] is None), (GRAPH, not GRAPH))
         self.assertGreater(s["speed"]["tokens_per_second"], 0)
         for op in ("label", "skills", "trace", "saliency", "train"):
             self.assertGreater(self.get("/estimate", op=op)["seconds"][1], 0)
@@ -1244,8 +1253,25 @@ class AnOlderFamily(Env):
         self.post("/edits", {"tensor": name, "op": "zero", "x0": 0, "x1": 3, "y0": 0, "y1": 3})
         self.assertEqual(self.get("/tensor/value", name=name, x=0, y=0)["v"], 0)
         r = self.post("/export", {"name": "changed", "register": False})
+        r = self.wait(r)["result"] if GRAPH else r
         self.assertEqual((r["form"], r["tensors"]), ("full", [name]))
         self.assertEqual(float(np.abs(GGUFFile.open(r["path"]).load(name)[:4, :4]).max()), 0)
+
+
+class TimeLeft(unittest.TestCase):
+    def left(self, expect, ran, progress):
+        job = engine_module.Job("try", expect)
+        with mock.patch.object(engine_module.time, "monotonic", return_value=job._t0 + ran):
+            job.progress = progress
+            return job.eta
+
+    def test_an_estimate_that_was_too_short(self):
+        """Once it is used up, how far the work is says how long it still takes, also in the first two seconds."""
+        self.assertEqual(self.left(0.1, 0.5, 0.25), 1.5)
+        self.assertEqual(self.left(60, 1, 0.03), 59)              # (this early that would say little)
+        self.assertEqual(self.left(60, 30, 0.25), 90)
+        self.assertIsNone(self.left(None, 1, 0.5))
+        self.assertEqual(self.left(None, 3, 0.5), 3)
 
 
 if __name__ == "__main__":

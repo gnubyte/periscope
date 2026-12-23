@@ -10,6 +10,10 @@ name: Release
 # Re-run for a tag that already exists (after a failed run, or to rebuild): Actions > Release > Run workflow, and type
 # the tag. The release for that tag is deleted and created again; the tag itself is kept.
 #
+# Both downloads contain the graph helper (engine/native: llama.cpp's part of the engine, through which it opens every
+# model it has no code of its own for). It is compiled here, for each system on that system, and the finished downloads are
+# unpacked and have to open a small model with it (app/scripts/check-engine.py).
+#
 # Trial builds publish nothing. A pull request that changes how the downloads are built (the paths below) builds and
 # checks the Mac and Windows files the same way, without the tag check and without the publish job. So does Actions >
 # Release > Run workflow with the tag left empty (it builds the branch picked there) or with "Publish" unticked. The
@@ -26,6 +30,8 @@ on:
       - app/package-lock.json
       - app/build/**
       - app/scripts/**
+      - engine/native/**
+      - engine/periscope/graph/llama.py   # where the engine looks for the helper
       - engine/periscope-engine.spec
       - engine/requirements.txt
   workflow_dispatch:
@@ -125,7 +131,7 @@ jobs:
     name: Mac (Apple Silicon DMG)
     needs: check
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 110
     env:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
@@ -157,14 +163,15 @@ jobs:
 
       - name: Build the DMG (npm run dist:mac)
         working-directory: app
-        timeout-minutes: 60
+        timeout-minutes: 70
         env:
           # electron-builder skips signing in pull-request builds unless told otherwise. A trial build must be signed
           # the way a release is, or the check below tests something the release never ships. Ad-hoc: no secrets.
           CSC_FOR_PULL_REQUEST: 'true'
         run: |
-          # Freezes the engine with PyInstaller (engine/.venv, engine/periscope-engine.spec), then builds the app and
-          # the DMG. The app is ad-hoc signed (package.json: mac.identity "-"), not notarized.
+          # Compiles the graph helper (engine/native/build.py), freezes the engine with PyInstaller (engine/.venv,
+          # engine/periscope-engine.spec), then builds the app and the DMG. The app and every program in it are ad-hoc
+          # signed (package.json: mac.identity "-"), not notarized.
           npm run dist:mac 2>&1 | tee "$LOGS/dist-mac.log"
           ls -l dist
 
@@ -215,6 +222,38 @@ jobs:
             kill "$pid"
           } 2>&1 | tee "$LOGS/check-app.log"
 
+      - name: Check the graph helper in the app
+        working-directory: app
+        timeout-minutes: 5
+        run: |
+          {
+            helper="dist/mac-arm64/Periscope.app/Contents/Resources/engine/periscope-graph"
+            test -x "$helper" || { echo "No program $helper"; exit 1; }
+            ls -lh "$helper"
+            archs=$(lipo -archs "$helper")
+            [ "$archs" = arm64 ] || { echo "The helper is for $archs, not arm64."; exit 1; }
+            # The oldest macOS it runs on: the app's own (Electron 39 needs macOS 12).
+            minos=$(vtool -show-build "$helper" | awk '$1 == "minos" { print $2 }')
+            [ "$minos" = 12.0 ] || { echo "The helper needs macOS '$minos', not 12.0 (CMAKE_OSX_DEPLOYMENT_TARGET in engine/native/build.py)."; exit 1; }
+            # Only libraries that every Mac has. One from Homebrew would work here and on no other Mac.
+            otool -L "$helper"
+            others=$(otool -L "$helper" | tail -n +2 | awk '{ print $1 }' | grep -vE '^(/usr/lib|/System/Library)/' || true)
+            [ -z "$others" ] || { echo "The helper needs libraries that aren't part of macOS: $others"; exit 1; }
+            codesign --verify --strict --verbose=2 "$helper"
+            sig=$(codesign -dv "$helper" 2>&1 || true)
+            grep -qx 'Signature=adhoc' <<< "$sig" || { echo "The helper is not ad-hoc signed: $sig"; exit 1; }
+            "$helper" --version < /dev/null   # it starts, and ends when nobody asks anything
+            test -f "$(dirname "$helper")/LICENSE-llama.cpp.txt" || { echo "llama.cpp's licence is missing."; exit 1; }
+          } 2>&1 | tee "$LOGS/check-helper.log"
+
+      - name: Open a model with the app from the DMG
+        working-directory: app
+        timeout-minutes: 20
+        run: |
+          # The app is copied out of the DMG into a folder with an odd name, as people do, and its engine opens, reads and
+          # answers with a small model of a kind that needs the helper.
+          python scripts/check-engine.py "dist/Periscope-$VERSION-arm64.dmg" 2>&1 | tee "$LOGS/check-dmg.log"
+
       - name: Show why it failed
         if: failure() || cancelled()
         run: bash .github/scripts/annotate-failure.sh mac "$LOGS" "${{ job.status }}"
@@ -223,7 +262,7 @@ jobs:
     name: Windows (zip and installer)
     needs: check
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 110
     env:
       VERSION: ${{ needs.check.outputs.version }}
       LOGS: ../ci-logs   # relative to app/: plain paths, no D:\ in Git Bash
@@ -244,16 +283,39 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
 
+      - name: Set up Python 3.12
+        # For building the graph helper, and as the Python that a person has: the zip's engine is run with it below.
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: engine/requirements.txt
+
       - name: npm ci
         timeout-minutes: 15
         run: |
           mkdir -p "$LOGS"
           npm ci 2>&1 | tee "$LOGS/npm-ci.log"
 
+      - name: Build the graph helper
+        timeout-minutes: 25   # about 4 minutes normally
+        run: |
+          {
+            python ../engine/native/build.py
+            helper=../engine/native/build/periscope-graph.exe
+            test -f "$helper"
+            "$helper" --version < /dev/null   # it starts, and ends when nobody asks anything
+            # Microsoft's C++ runtime is linked in: many Windows computers don't have it. (This one does.)
+            if grep -aoiE '(vcruntime|msvcp|vcomp|concrt)[0-9_a-z]*\.dll' "$helper"; then
+              echo "The helper needs these DLLs, which a download doesn't have (CMAKE_MSVC_RUNTIME_LIBRARY in engine/native/CMakeLists.txt)."
+              exit 1
+            fi
+          } 2>&1 | tee "$LOGS/helper.log"
+
       - name: Build the zip
         timeout-minutes: 15
         run: |
-          # The engine ships as Python source: on first launch the app makes a venv and installs PyTorch.
+          # The engine ships as Python source with the graph helper: on first launch the app makes a venv and installs PyTorch.
           npx electron-builder --win zip --x64 2>&1 | tee "$LOGS/dist-win-zip.log"
           test -f "dist/Periscope-$VERSION-win.zip"
 
@@ -291,6 +353,18 @@ jobs:
           compression-level: 0
           retention-days: ${{ needs.check.outputs.publish == 'true' && 90 || 14 }}
           overwrite: true   # "Re-run failed jobs" uploads them again under the same name
+
+      - name: Install what the app installs on first launch
+        # Here and not earlier, so files that fail the check below can still be looked at.
+        timeout-minutes: 20
+        run: python -m pip install -r ../engine/requirements.txt 2>&1 | tee "$LOGS/engine-packages.log"
+
+      - name: Open a model with the engine from the zip
+        timeout-minutes: 20
+        run: |
+          # The zip is unpacked into a folder with an odd name, and its engine opens, reads and answers with a small model of
+          # a kind that needs the helper. (Only the engine: the window isn't opened here.)
+          python scripts/check-engine.py "dist/Periscope-$VERSION-win.zip" 2>&1 | tee "$LOGS/check-zip.log"
 
       - name: Show why it failed
         if: failure() || cancelled()

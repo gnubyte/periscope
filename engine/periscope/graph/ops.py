@@ -416,7 +416,8 @@ def _argsort(n):
 @op("TOP_K")
 def _top_k(n):
     k = n.shape[3]
-    return lambda a: a.topk(k, -1).indices
+    # Between scores of exactly 0 the earlier one is taken, as llama.cpp's sort does; a device's own topk takes any.
+    return lambda a: (a - 1e-30 * torch.arange(a.shape[-1], device=a.device)).topk(k, -1).indices
 
 
 @op("COUNT_EQUAL", raw=True)
@@ -788,22 +789,32 @@ def _mul_mat_id(n):
 
     def f(run, w, b, ids, scale=None, _=None):
         x = b.reshape(-1, inp)
-        groups = run.groups(ids_at, ids, shape[1:3])
         if isinstance(w, torch.Tensor):
             w = _Plain(w.reshape(E, out, inp))
-        frozen = hasattr(type(w), "back_many")
-        if not torch.is_grad_enabled() or frozen and not x.requires_grad:
-            y = expert_products(w, x, groups, per, out)
-        elif frozen:
-            y = _Frozen.apply(x, w, groups, per, out)
-        else:                                      # plain tensors, or experts with something that learns on top
-            ys = [_many(w, es, x[rows]).reshape(-1, out) for es, _, rows in groups.rows(per)]
-            y = torch.cat(ys + [x.new_zeros(1, out)])[_places(groups, x.device)]
+        if run.meets:                              # other texts are on their way to these experts: once for all of them
+            if run.met is None:
+                run.met = w, x, ids, shape[1:3], per, out, ids_at
+                return None
+            y, run.met = run.met, None
+        else:
+            y = picked_products(w, x, run.groups(ids_at, ids, shape[1:3]), per, out)
         if scaled:
             e = ids.reshape(-1).clamp(min=0)
             y = y * (scale.reshape(E, out)[e] if each == 1 else scale.reshape(-1)[e][:, None] if each else scale.reshape(()))
         return y.reshape(shape)
     return f
+
+
+def picked_products(w, x, groups, per, out):
+    """`expert_products`, for the way back too."""
+    frozen = hasattr(type(w), "back_many")
+    if not torch.is_grad_enabled() or frozen and not x.requires_grad:
+        return expert_products(w, x, groups, per, out)
+    if frozen:
+        return _Frozen.apply(x, w, groups, per, out)
+    # plain tensors, or experts with something that learns on top
+    ys = [_many(w, es, x[rows]).reshape(-1, out) for es, _, rows in groups.rows(per)]
+    return torch.cat(ys + [x.new_zeros(1, out)])[_places(groups, x.device)]
 
 
 def _places(groups, device):

@@ -1,4 +1,5 @@
-"""Make a Qwen4 LoRA loadable by llama.cpp: fuse the adapters of split projections into the GGUF's fused tensors.
+"""Make a LoRA trained elsewhere loadable by llama.cpp when the GGUF has fused tensors (Qwen4, Qwen 3.5): fuse the adapters
+of split projections into them. (An adapter that Periscope trains itself is on the file's own tensors: it needs none of this.)
 
     from periscope.packs import lora_fuse
     base = lora_fuse.inspect_base("Qwen4-35B-A3B-UD-Q4_K_XL.gguf")     # header only: no weights are read
@@ -209,7 +210,8 @@ FUSED_PATTERNS: list[dict] = [
      "sizes": [["attn_q", "attn_k", "attn_v"], ["attn_q_gated", "attn_k", "attn_v"]],
      "unless": ["attn_gate", "ssm_conv1d", "ssm_out"], "hf_modules": ["self_attn.q_proj", "self_attn.k_proj",
                                                                        "self_attn.v_proj"],
-     "archs": ["any, with convert_hf_to_gguf.py --fuse-qkv"],
+     "archs": ["any, with convert_hf_to_gguf.py --fuse-qkv", "those whose checkpoint has one projection for the three "
+               "itself (GPT-2, Falcon, BLOOM, MPT...: `one_projection`): an adapter for it needs no fusing"],
      "order_source": "llama.cpp conversion/base.py --fuse-qkv (torch.cat([q, k, v], dim=0))"},
 ]
 
@@ -330,6 +332,14 @@ def _open_base(gguf_path):
         yield g
 
 
+def one_projection(arch: str) -> bool:
+    """Whether models of this llama.cpp architecture have one projection for q, k and v themselves (GPT-2, Falcon, BLOOM, MPT):
+    blk.N.attn_qkv then isn't fused by the converter, and an adapter trained on that projection is named after it already."""
+    G = gguf_io._gguf
+    names = next((G.MODEL_TENSORS.get(k, []) for k, v in G.MODEL_ARCH_NAMES.items() if v == arch), [])
+    return G.MODEL_TENSOR.ATTN_QKV in names and G.MODEL_TENSOR.ATTN_Q not in names
+
+
 def _inspect_open_base(g: GGUFSet, gguf_path, table: list[dict]) -> dict:
     """inspect_base() on an open file set (the metadata is read while it is open)."""
     arch = str(g.field("general.architecture", "") or "")
@@ -350,7 +360,7 @@ def _inspect_open_base(g: GGUFSet, gguf_path, table: list[dict]) -> dict:
         m = _BLK.match(name)
         if m:
             by_layer.setdefault(int(m.group(1)), set()).add(m.group(2))
-    layers = hp("block_count") or (max(by_layer) + 1 if by_layer else 0)
+    layers, own = hp("block_count") or (max(by_layer) + 1 if by_layer else 0), one_projection(arch)
     fused, notes = [], [f"{w} (gguf reader)" for w in getattr(g, "warnings", [])]
     for il in sorted(by_layer):
         names = by_layer[il]
@@ -381,7 +391,10 @@ def _inspect_open_base(g: GGUFSet, gguf_path, table: list[dict]) -> dict:
             fused.append({"fused_name": fname, "kind": p["kind"], "layer": il,
                           "parts": [f"blk.{il}.{x}.weight" for x in p["parts"]], "rows": rows, "cols": cols,
                           "part_rows": part_rows, "sizes_from": sizes_from, "order_source": p["order_source"],
-                          "hf_modules": list(p["hf_modules"])})
+                          "hf_modules": [] if own and p["kind"] == "attn_qkv" else list(p["hf_modules"])})
+    if own and any(f["kind"] == "attn_qkv" for f in fused):
+        notes.append(f"{arch} models have one projection for q, k and v themselves: an adapter trained on it is named attn_qkv "
+                     "already and needs no fusing")
     if gtype == "adapter":
         notes.append("this file is an adapter (general.type = adapter), not a base model")
     return {"path": str(gguf_path), "files": files, "arch": arch, "general_type": gtype, "layers": int(layers),

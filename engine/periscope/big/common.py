@@ -63,6 +63,10 @@ class Memory:
     def clone(self):
         return self._copy(dict)
 
+    def trial(self):
+        """What a pass works on, so that this one stays as it is until the pass has gone well."""
+        return self.clone()
+
     def only(self, l):
         """What one layer needs of it: its own entries, and what is not kept by layer."""
         return self._copy(lambda d: {l: d[l]} if l in d else {})
@@ -261,6 +265,14 @@ class BigModel:
 
     def ffn_units(self, l) -> tuple[int, str]:
         return (self.n_exp, "expert")
+
+    def neurons(self, l) -> int:
+        """How many neurons the layer's ordinary FFN has (0: experts instead); a cluster is `neurons(l) // 24` in a row."""
+        return self.FF if self.is_dense(l) else 0
+
+    def block(self, l) -> int:
+        """The number of layer l in the names of its weights."""
+        return l
 
     def hp_info(self) -> dict:
         raise NotImplementedError
@@ -698,7 +710,7 @@ class BigModel:
             if v is not None and len(v) != len(batch):
                 raise ValueError(f"{len(batch)} texts came with {len(v)} {what}.")
         grad = torch.is_grad_enabled()
-        sts = [st.clone() for st in states] if states is not None else [self.new_state() for _ in batch]
+        sts = [st.trial() for st in states] if states is not None else [self.new_state() for _ in batch]
         marks = [(r, {k: len(v) for k, v in vars(r).items() if isinstance(v, list)}) for r in recs if r is not None]
         asked = [None if w == "none" else [len(ids) - 1] if w == "last" else range(len(ids)) if w == "all" else
                  [p + len(ids) if p < 0 else p for p in w] for ids, w in zip(batch, want)]

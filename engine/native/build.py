@@ -4,10 +4,12 @@
     python engine/native/build.py                  # -> engine/native/build/periscope-graph
     python engine/native/build.py --out FOLDER     # ... and put the program (and llama.cpp's licence) there too
     python engine/native/build.py tests FOLDER     # write llama.cpp's tiny test models (one or two per architecture)
+                                                   # and its llama-quantize there, for Periscope's own tests
 
-Needs git, CMake 3.18 or newer and a C++ compiler (Xcode's command line tools, Visual Studio 2022, or gcc/clang). The
-first run fetches llama.cpp at the one commit this was written for and compiles it, which takes a few minutes; later runs
-compile only what changed. --llama FOLDER uses a copy of llama.cpp you already have, if it is at that commit.
+Needs git, CMake 3.18 or newer (`python -m pip install cmake` will do) and a C++ compiler (Xcode's command line tools,
+Visual Studio 2022, or gcc/clang). The first run fetches llama.cpp at the one commit this was written for and compiles it,
+which takes a few minutes; later runs compile only what changed. --llama FOLDER uses a copy of llama.cpp you already have,
+if it is at that commit.
 """
 from __future__ import annotations
 
@@ -17,6 +19,8 @@ import platform
 import shutil
 import subprocess
 import sys
+import sysconfig
+import time
 from pathlib import Path
 
 TAG = "b13562"
@@ -30,6 +34,24 @@ LICENCE = "LICENSE-llama.cpp.txt"
 def run(*args, **kw):
     print(">", *args, flush=True)
     subprocess.run([str(a) for a in args], check=True, **kw)
+
+
+def tool(name: str) -> str | None:
+    """A program in the PATH, or one that pip installed for the Python that runs this."""
+    return shutil.which(name) or shutil.which(name, path=sysconfig.get_path("scripts"))
+
+
+def put(made: Path, folder: Path):
+    """Puts a built program in a folder. An older one there may be running, and macOS kills a program whose file was written
+    over (it remembers the old one's signature), so the new one is a new file that takes the old one's name."""
+    folder.mkdir(parents=True, exist_ok=True)
+    new = folder / (made.name + ".new")
+    shutil.copy2(made, new)
+    try:
+        os.replace(new, folder / made.name)
+    except PermissionError:                             # Windows: a running program's file can't be replaced
+        new.unlink()
+        sys.exit(f"{folder / made.name} is in use. Close Periscope (its engine too), then run this again.")
 
 
 def commit_of(folder: Path, ref="HEAD") -> str:
@@ -52,7 +74,15 @@ def llama_source(build: Path, given: str | None) -> Path:
     src.mkdir(parents=True)
     git = ["git", "-c", "advice.detachedHead=false", "-C", src]
     run("git", "init", "-q", src)
-    run(*git, "fetch", "-q", "--depth", "1", REPO, COMMIT)
+    for wait in (5, 20, None):
+        try:
+            run(*git, "fetch", "-q", "--depth", "1", REPO, COMMIT)
+            break
+        except subprocess.CalledProcessError:
+            if wait is None:
+                raise
+            print(f"That didn't work. Once more in {wait} seconds.", flush=True)
+            time.sleep(wait)
     if commit_of(src, "FETCH_HEAD") != COMMIT:
         sys.exit(f"{REPO} gave another commit than {COMMIT}.")
     run(*git, "checkout", "-q", "FETCH_HEAD")
@@ -70,33 +100,54 @@ def main():
     a = ap.parse_args()
     if a.what and (len(a.what) != 2 or a.what[0] != "tests"):
         ap.error("the only other thing to build is: tests FOLDER")
-    for tool in ("git", "cmake"):
-        if not shutil.which(tool):
-            sys.exit(f"Building periscope-graph needs {tool}, which isn't installed.")
+    if not tool("git"):
+        sys.exit("Building periscope-graph needs git, which isn't installed (https://git-scm.com).")
+    cmake = tool("cmake")
+    if not cmake:
+        sys.exit(f"Building periscope-graph needs CMake, which isn't installed. This installs it: \"{sys.executable}\" -m pip install cmake")
     build = a.build.resolve()
     build.mkdir(parents=True, exist_ok=True)
     src = llama_source(build, a.llama)
     objects = build / ("cmake-tests" if a.what else "cmake")
-    options = ["-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_CPP={src.as_posix()}", f"-DPERISCOPE_TINY_MODELS={'ON' if a.what else 'OFF'}"]
+    options = ["-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_CPP={src.as_posix()}", f"-DLLAMA_CPP_TAG={TAG}", f"-DLLAMA_CPP_COMMIT={COMMIT}",
+               f"-DPERISCOPE_TINY_MODELS={'ON' if a.what else 'OFF'}"]
     if shutil.which("ninja") and os.name != "nt":
         options += ["-G", "Ninja"]
     if platform.system() == "Darwin":       # the app is for Apple silicon, and starts on macOS 12
         options += ["-DCMAKE_OSX_ARCHITECTURES=arm64", f"-DCMAKE_OSX_DEPLOYMENT_TARGET={os.environ.get('MACOSX_DEPLOYMENT_TARGET', '12.0')}"]
-    run("cmake", "-S", HERE, "-B", objects, *options, *a.cmake)
-    target = "tiny-models" if a.what else "periscope-graph"
-    run("cmake", "--build", objects, "--config", "Release", "--target", target, "--parallel", a.jobs)
-    made = next((p for p in (objects / "bin" / (target + e) for e in (EXE, "", ".exe")) if p.is_file()), None)
-    if made is None:
+    before = (objects / "CMakeCache.txt").exists()
+    try:
+        try:
+            run(cmake, "-S", HERE, "-B", objects, *options, *a.cmake)
+        except subprocess.CalledProcessError:
+            if not before:
+                raise
+            print("What an earlier build left behind doesn't fit (this folder was moved, or there is another compiler). Once more, from scratch.", flush=True)
+            shutil.rmtree(objects)
+            run(cmake, "-S", HERE, "-B", objects, *options, *a.cmake)
+    except subprocess.CalledProcessError:
+        sys.exit("CMake couldn't get ready to compile (its words are above). If it found no C++ compiler, install one: " +
+                 {"Darwin": "xcode-select --install", "Windows": "Visual Studio 2022 or its Build Tools, with 'Desktop development with C++'"}
+                 .get(platform.system(), "g++ or clang, from your system's packages") + ". Then run this again.")
+
+    def make(target):
+        run(cmake, "--build", objects, "--config", "Release", "--target", target, "--parallel", a.jobs)
+        for e in (EXE, "", ".exe"):
+            if (objects / "bin" / (target + e)).is_file():
+                return objects / "bin" / (target + e)
         sys.exit(f"{target} was not built.")
     if a.what:
         folder = Path(a.what[1]).resolve()
         folder.mkdir(parents=True, exist_ok=True)
-        run(made, "-s", 1, "-o", folder, stdout=subprocess.DEVNULL)      # (the same numbers every time)
-        print(f"{len(list(folder.glob('*.gguf')))} tiny models in {folder}")
+        run(make("tiny-models"), "-s", 1, "-o", folder, stdout=subprocess.DEVNULL)      # (the same numbers every time)
+        put(make("llama-quantize"), folder)
+        print(f"{len(list(folder.glob('*.gguf')))} tiny models and llama-quantize in {folder}")
         return
+    made = make("periscope-graph")
+    if not any("CMAKE_SYSTEM_NAME" in x for x in a.cmake):      # (one built for another system can't be tried here)
+        run(made, stdin=subprocess.DEVNULL)                     # it starts, hears nothing and ends
     for folder in filter(None, (build, a.out and a.out.resolve())):
-        folder.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(made, folder / made.name)
+        put(made, folder)
         shutil.copyfile(HERE / LICENCE, folder / LICENCE)
         print(f"{folder / made.name}  ({made.stat().st_size / 1e6:.1f} MB)")
 

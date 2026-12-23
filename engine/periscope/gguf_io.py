@@ -149,9 +149,10 @@ class _Header:
             at += 8 + int.from_bytes(buf[at:at + 8], "little")
         self.at = at
 
-    def read(self, tensors: bool = True, jump: bool = True) -> dict:
+    def read(self, tensors: bool = True, jump: bool = True, index: bool = False) -> dict:
         """{meta: {key: value} without the lists, and if `tensors`: params (elements of all tensors), kinds ({ggml type:
-        elements of the layers' tensors}), end (bytes the whole file must have)}."""
+        elements of the layers' tensors}), end (bytes the whole file must have)}. index: also `index`, {tensor: (its shape,
+        ggml type, bytes)}, and in `meta` the lists of numbers that aren't as long as a vocabulary."""
         self.at, self.jumped = 0, False
         if self.size < 24 or self.nums("4s")[0] != b"GGUF":
             return {"meta": {}}
@@ -170,12 +171,14 @@ class _Header:
                 et, n = self.nums("IQ")
                 if et == 8:
                     self.skip_strings(n, jump)
+                elif index and n <= 4096:
+                    meta[key] = list(self.nums(f"{n}{self.FMT[et]}"))
                 else:
                     self.at += self.SIZES[et] * n
         out = {"meta": meta}
         if not tensors and not self.jumped:     # after a jump the tensor list has to agree too: a key that sits between
             return out                          # two lists of strings would be missing here, and a tensor read as a key
-        align, params, kinds, spans = int(meta.get("general.alignment") or 32), 0, {}, []
+        align, params, kinds, spans, names = int(meta.get("general.alignment") or 32), 0, {}, [], {}
         for _ in range(n_tensors):
             name = self.text()
             dims, = self.nums("I")
@@ -188,6 +191,8 @@ class _Header:
                 kinds[kind] = kinds.get(kind, 0) + n
             block, size = _gguf.GGML_QUANT_SIZES.get(kind, (1, None))    # a dict keyed by an IntEnum
             spans.append((start, None if size is None else n // block * size))
+            if index:
+                names[name] = (shape, kind, spans[-1][1] or 0)
         data, at = -(-self.at // align) * align, 0
         for start, size in spans:
             if start != at and at is not None or start % align:
@@ -196,19 +201,19 @@ class _Header:
         start, size = spans[-1] if spans else (0, 0)
         end = self.at if not spans else None if size is None else data + start + size
         if tensors:
-            out.update(params=params, kinds=kinds, end=end)
+            out.update(params=params, kinds=kinds, end=end, **({"index": names} if index else {}))
         return out
 
 
-def read_header(path: str, tensors: bool = True) -> dict:
+def read_header(path: str, tensors: bool = True, index: bool = False) -> dict:
     with open(path, "rb", buffering=0) as fh:
         h = _Header(fh, os.fstat(fh.fileno()).st_size)
         try:
-            return h.read(tensors)
+            return h.read(tensors, index=index)
         except (ValueError, KeyError, struct.error):
             pass
         try:
-            return h.read(tensors, jump=False)
+            return h.read(tensors, jump=False, index=index)
         except (ValueError, KeyError, struct.error) as e:
             if not tensors:
                 raise
@@ -219,6 +224,36 @@ def read_header(path: str, tensors: bool = True) -> dict:
 def quick_meta(path: str, max_kv: int = 64) -> dict:
     """Read scalar metadata from a GGUF header without loading tensor info or big arrays (fast)."""
     return read_header(path, tensors=False)["meta"]
+
+
+class HeaderOnly:
+    """A model as the headers of its files say it is, in a few milliseconds: `meta`, `tensors`, `where`, `hp` and `arch` as an
+    open one has them (without the vocabulary), for what is worked out about a model before it is opened (memory.plan)."""
+
+    def __init__(self, parts: list):
+        self.paths, self.meta, self.tensors, self._bytes = [Path(p) for p in parts], {}, {}, {}
+        for p in self.paths:
+            h = read_header(str(p), index=True)
+            if "index" not in h:
+                raise ValueError(f"{p.name} is damaged or cut short")
+            self.meta = {**h["meta"], **self.meta}
+            for name, (shape, kind, size) in h["index"].items():
+                shape = _own_shape(name, shape)
+                self.tensors[name] = TensorInfo(name, _kind_name(kind), shape, math.prod(shape))
+                self._bytes[name] = size
+
+    @property
+    def path(self) -> str:
+        return str(self.paths[0])
+
+    def arch(self) -> str:
+        return self.meta.get("general.architecture", "")
+
+    def hp(self, key: str, default=None):
+        return self.meta.get(f"{self.arch()}.{key}", default)
+
+    def where(self, name: str):
+        return SimpleNamespace(n_bytes=self._bytes[name], shape=tuple(self.tensors[name].shape))
 
 
 def disk_models(stores: list[Path] | None = None) -> list[dict]:
@@ -359,14 +394,25 @@ class _ArrayParts:
         return (self[i] for i in range(len(self)))
 
 
+# Tensors whose own shape ends in a 1, and their dimensions as the converters write them: Qwen's gate for the shared
+# expert is a matrix with one output, [D, 1], and GLM's convolutions are [kernel, 1, channels, 1].
+_ENDS_IN_ONE = {"ffn_gate_inp_shexp.weight": 2, "ssm_conv1d_q.weight": 4, "ssm_conv1d_k.weight": 4, "ssm_conv1d_v.weight": 4}
+
+
+def _own_shape(name: str, shape) -> list[int]:
+    """A tensor's dimensions without the ones that llama-quantize fills them up to four with (see `_Reader._own_dims`)."""
+    n = len(shape)
+    while n > 1 and int(shape[n - 1]) == 1:
+        n -= 1
+    n = max(n, _ENDS_IN_ONE.get(name.split(".", 2)[-1], 1))
+    return [int(x) for x in shape[:n]] + [1] * (n - len(shape))
+
+
 class _Reader(GGUFReader):
     """gguf's reader, except that metadata arrays are indexed in one go instead of element by element. Same fields,
     same values, same errors for a damaged file; opening a model with a big vocabulary takes tenths of a second."""
 
     MOST = 1 << 30           # gguf.cpp's limit on array elements and string bytes
-    # Tensors whose own shape ends in a 1, and their dimensions as the converters write them: Qwen's gate for the shared
-    # expert is a matrix with one output, [D, 1], and GLM's convolutions are [kernel, 1, channels, 1].
-    ENDS_IN_ONE = {"ffn_gate_inp_shexp.weight": 2, "ssm_conv1d_q.weight": 4, "ssm_conv1d_k.weight": 4, "ssm_conv1d_v.weight": 4}
 
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
@@ -377,10 +423,7 @@ class _Reader(GGUFReader):
         """llama-quantize writes four dimensions for every tensor (a matrix as [in, out, 1, 1]), the converters only a
         tensor's own. The same model must look the same either way, and as the converter wrote it: fingerprints hash the
         shapes, and an adapter must fit them."""
-        n = len(t.shape)
-        while n > 1 and int(t.shape[n - 1]) == 1:
-            n -= 1
-        n = max(n, cls.ENDS_IN_ONE.get(t.name.split(".", 2)[-1], 1))
+        n = len(_own_shape(t.name, t.shape))
         if n == len(t.shape):
             return t
         shape = np.ones(n, dtype=t.shape.dtype)
@@ -1117,6 +1160,30 @@ def _human(n: float) -> str:
 _META_CACHE: dict = {}
 
 
+# What these do isn't in their metadata, so it is written here by the names llama.cpp gives them. (A model that isn't listed
+# says it itself when it is opened.)
+_SILENT = {
+    **dict.fromkeys(("t5", "t5encoder", "cohere_asr_v2", "eagle3", "dflash", "gemma4-assistant"), "encoder"),
+    **dict.fromkeys(("dream", "llada", "llada-moe", "rnd1"), "whole"),
+    **dict.fromkeys(("bert", "eurobert", "jina-bert-v2", "jina-bert-v3", "modern-bert", "neo-bert", "nomic-bert", "nomic-bert-moe",
+                     "gemma-embedding", "gemma-embedding2", "llama-embed"), "compares"),
+    **dict.fromkeys(("wavtokenizer-dec", "kokoro", "tiny-voca", "qwen3tts", "pockettts", "zonos3"), "speaks"),
+    "moshi": "listens"}
+
+
+def _silent(meta: dict) -> str | None:
+    """Of a model that doesn't write text word by word, what it does instead: "compares" texts (embeddings, judges), fills in a
+    "whole" text at once, "speaks" or "listens", is an "encoder" (or a helper) of another, or has no words ("wordless"). None: nothing here says so."""
+    arch = meta.get("general.architecture")
+    if arch in _SILENT:
+        return _SILENT[arch]
+    if meta.get(f"{arch}.pooling_type") in (1, 2, 3, 4):             # mean, first, last, judge
+        return "compares"
+    if meta.get("tokenizer.ggml.model") in ("none", "no_vocab"):
+        return "wordless"
+    return "whole" if meta.get(f"{arch}.attention.causal") is False else None
+
+
 def gguf_file_info(path: str) -> dict:
     """Header facts about one .gguf file (cached by path, size and time of change). Keys starting with _ are for
     `_model_facts`, which adds up the parts of a split model."""
@@ -1132,6 +1199,7 @@ def gguf_file_info(path: str) -> dict:
                     "experts": f(f"{arch}.expert_count"), "parameter_size": f("general.size_label"),
                     "title": f("general.name"), "gguf_type": f("general.type"),
                     "quantization": _known_quant(ft),
+                    "silent": _silent(h["meta"]),
                     "_params": h.get("params"), "_stated": f("general.parameter_count"), "_kinds": h.get("kinds") or {},
                     "_split": f("split.count") or 1}
             if h.get("cut"):
@@ -1161,6 +1229,7 @@ def _model_facts(parts: list[str], missing: list[str] = (), named: str = "") -> 
     n_params                 how many weights it has. `n_params_from` says how that is known: "shapes" (every tensor of
                              every part counted), "metadata" (general.parameter_count), "label" (the 35B of its name)
                              or "estimate" (parts are missing: as many weights in each as in those that are there)
+    silent                   None, or what it does instead of writing text word by word (see `_silent`)
     mem_need                 bytes to hold all of it as 8-bit numbers, a tenth added for working room. A model that is
                              read from disk piece by piece needs far less
     parts, missing_parts     of a split model: its files' paths, and the names of those that aren't there"""
@@ -1297,7 +1366,7 @@ def _hf_safetensors(root: Path) -> list[dict]:
     return out
 
 
-_HEADERS = {"file": "model-headers.json", "version": 1, "most": 5000}
+_HEADERS = {"file": "model-headers.json", "version": 2, "most": 5000}
 _KEPT: dict = {}                    # cache folder -> (how many headers its file holds, the newest one's file)
 
 

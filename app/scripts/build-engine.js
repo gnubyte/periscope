@@ -1,8 +1,11 @@
 // Packages the Python engine into a self-contained folder with PyInstaller:
 //   engine/dist/periscope-engine/periscope-engine(.exe)
-// electron-builder then copies that folder into the app's resources/engine.
+// with the graph helper beside it (periscope-graph, built from llama.cpp by engine/native/build.py), through which the
+// engine opens every model it has no code of its own for. electron-builder then copies that folder into the app's
+// resources/engine.
 // Run on each target OS (PyInstaller does not cross-compile): npm run build:engine
-const { execFileSync } = require('child_process');
+// Needs git and a C++ compiler for the helper (engine/native/build.py says more), and gets CMake from PyPI if there is none.
+const { execFileSync, spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
@@ -20,6 +23,14 @@ const python = fs.existsSync(venvPy) ? venvPy : py;
 const pip = (args) => { console.log('> pip', args.join(' ')); execFileSync(python, ['-m', 'pip', ...args], { cwd: engineDir, stdio: 'inherit' }); };
 // PyInstaller is held to 6.x, so a new major version can't change a release build without anyone choosing it.
 pip(['install', '-q', '-r', 'requirements.txt', 'pyinstaller>=6.22,<7']);
+
+// The graph helper first: if there is no compiler, better to hear it now than after PyInstaller. It goes to
+// engine/native/build; a later run compiles only what changed.
+const helper = win ? 'periscope-graph.exe' : 'periscope-graph';
+const helperDir = path.join(engineDir, 'native', 'build');
+if (spawnSync('cmake', ['--version']).status !== 0) pip(['install', '-q', 'cmake>=3.18']);
+console.log('> python native/build.py');
+execFileSync(python, [path.join('native', 'build.py')], { cwd: engineDir, stdio: 'inherit' });
 
 // Python's build-config module (_sysconfigdata_*) records where Python was installed, which is usually under the
 // builder's home folder (e.g. /Users/<name>/...). Bundle a copy with that prefix replaced so release builds don't
@@ -51,4 +62,9 @@ execFileSync(python, [
 
 const out = path.join(engineDir, 'dist', 'periscope-engine', win ? 'periscope-engine.exe' : 'periscope-engine');
 if (!fs.existsSync(out)) { console.error('Build failed: ' + out + ' not found'); process.exit(1); }
+
+// The engine looks for the helper next to its own program (periscope/graph/llama.py). Not through the .spec: PyInstaller
+// would put it in _internal, and it needs nothing from there. The licence is llama.cpp's.
+for (const f of [helper, 'LICENSE-llama.cpp.txt']) fs.copyFileSync(path.join(helperDir, f), path.join(path.dirname(out), f));
+execFileSync(path.join(path.dirname(out), helper), { stdio: ['ignore', 'inherit', 'inherit'], timeout: 60000 });   // it starts, and ends when nobody asks anything
 console.log('\nEngine built: ' + out);
