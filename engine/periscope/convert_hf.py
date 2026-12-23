@@ -85,13 +85,31 @@ def follow_parent(home: str):
     """Ends this process when Periscope is gone, which would have deleted `home`: it holds the other end of stdin, which closes with it."""
     def wait():
         try:
-            while os.read(0, 4096):
-                pass
+            until_closed()
         except OSError:
             pass
         shutil.rmtree(home, ignore_errors=True)
         os._exit(1)
     threading.Thread(target=wait, daemon=True).start()
+
+
+def until_closed():
+    """Returns when the other end of stdin has closed."""
+    if os.name != "nt":
+        while os.read(0, 4096):
+            pass
+        return
+    # While one thread reads from a pipe on Windows, whoever only asks what kind of file it is waits too, and every DLL with a C
+    # library of its own asks that as it is loaded: importing torch would never end. So look at the pipe now and then instead.
+    import ctypes
+    import msvcrt
+    import time
+    peek = ctypes.WinDLL("kernel32").PeekNamedPipe
+    peek.argtypes, pipe = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, *[ctypes.c_void_p] * 3], msvcrt.get_osfhandle(0)
+    if not peek(pipe, None, 0, None, None, None):
+        threading.Event().wait()                     # no pipe: somebody runs this by hand
+    while peek(pipe, None, 0, None, None, None):
+        time.sleep(0.5)
 
 
 def main(argv: list[str]):
