@@ -105,14 +105,14 @@ screens('Get a model', (open) => {
     await page.click('#pkGood'); await page.waitForSelector('.gm-row'); await search(o, 'sage'); await o.has('.gm-list .panel-h', '1 found'); await page.check('#gmAny'); await o.has('.gm-list .panel-h', '2 found'); await o.has('.gm-list', 'needs converting'); await o.fine('the list');
     await page.click('.gm-row[data-repo="tiny-lab/Sage-1.7B"]'); await o.has('#gmBody', 'others have made these from it already'); await o.has('.gm-top', 'The original files'); await o.fine('only the original');
     await page.click('.gm-top [data-gm="get"]'); await dl(o, 'done'); await o.has('#dlChip', 'Making Sage-1.7B ready'); await o.has('#gmAside', 'Making a file ready'); await o.fine('being made ready');
-    await o.until(() => S.struct && document.querySelector('#gmOpening [data-gm="tune"]')); assert.deepEqual(o.last(/^\/convert$/), { path: '/home/me/.periscope/models/tiny-lab/Sage-1.7B', quant: 'auto' }); assert.match(o.last(/^\/load$/).path, /Sage-1\.7B-BF16\.gguf$/); await o.has('#gmAside', 'Make another size…');
+    await o.until(() => S.struct && document.querySelector('#gmOpening [data-gm="tune"]')); assert.deepEqual(o.last(/^\/convert$/), { path: '/home/me/.periscope/models/tiny-lab/Sage-1.7B', quant: 'auto' }); assert.match(o.last(/^\/load$/).path, /Sage-1\.7B-Q8_0\.gguf$/); await o.has('#gmAside', 'Make another size…');
   });
 
   test('making a file ready yourself, in the size you want', async (t) => {
     const o = await open(t, { view: 'get' }); if (!o) return; const { page } = o, at = '/home/me/.periscope/models/tiny-lab/Sage-1.7B';
-    await page.evaluate((p) => getGo({ convert: p }), at); await page.waitForSelector('[name="gmQuant"]'); await o.has('.gm-c.on', 'BF16 the original numbers: nothing is lost best for this computer'); await o.fine('sizes');
-    await page.focus('[name="gmQuant"]:checked'); await page.keyboard.press('ArrowDown'); await o.has('.gm-c.on', 'Q8_0'); await page.fill('#gmConvName', ''); await page.click('[data-gm="convert"]'); await o.until(() => window.__toasts.includes('Give the file a name')); await page.fill('#gmConvName', 'My Sage');
-    await page.click('[data-gm="convert"]'); await o.has('#gmAside', 'Ready to open'); assert.deepEqual(o.last(/^\/convert$/), { path: at, quant: 'Q8_0', name: 'My Sage' }); assert.equal(o.posts(/^\/load$/).length, 0, 'a model is open: the new one doesn’t push it aside');
+    await page.evaluate((p) => getGo({ convert: p }), at); await page.waitForSelector('[name="gmQuant"]'); await o.has('.gm-c.on', 'Q8_0 8 bits a number: as good as the original best for this computer'); await o.fine('sizes');
+    await page.focus('[name="gmQuant"]:checked'); await page.keyboard.press('ArrowDown'); await o.has('.gm-c.on', 'Q6_K'); await page.fill('#gmConvName', ''); await page.click('[data-gm="convert"]'); await o.until(() => window.__toasts.includes('Give the file a name')); await page.fill('#gmConvName', 'My Sage');
+    await page.click('[data-gm="convert"]'); await o.has('#gmAside', 'Ready to open'); assert.deepEqual(o.last(/^\/convert$/), { path: at, quant: 'Q6_K', name: 'My Sage' }); assert.equal(o.posts(/^\/load$/).length, 0, 'a model is open: the new one doesn’t push it aside');
     await o.fine('done'); await page.click('#gmAside [data-gm="open"]'); await o.has('#gmOpening', 'What now?');
     // what can't be: programs in the folder, and a folder that is gone
     await page.evaluate(() => getGo({ convert: '/home/me/models/custom' })); await o.has('#gmBody .banner.err', 'Periscope never runs those'); await o.fine('refused'); assert.equal(await page.$('[data-gm="convert"]'), null);

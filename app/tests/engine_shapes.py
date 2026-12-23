@@ -15,7 +15,7 @@ root, model = sys.argv[1], sys.argv[2]
 sys.path[:0] = [root, str(Path(root) / "tests")]
 tmp = Path(tempfile.mkdtemp(prefix="periscope-shapes-"))
 os.environ.update(KNOWLEDGE_PACKS=str(tmp / "packs"), PERISCOPE_DATA=str(tmp / "data"), PERISCOPE_CACHE=str(tmp / "cache"),
-                  PERISCOPE_DEVICE="cpu")
+                  PERISCOPE_DEVICE="cpu", PERISCOPE_ENGINE="own" if sys.argv[2] == "gemma" else "")
 try:
     from fastapi.testclient import TestClient
     from periscope import engine, server

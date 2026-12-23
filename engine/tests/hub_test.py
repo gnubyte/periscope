@@ -274,7 +274,7 @@ class Sources(Base):
             self.assertEqual((c["size"], c["files"][0]["sha256"], c["fits"], c["supported"], c["estimate"], c["have"], c["arch"]), (len(f), sha(f), "memory", True, False, False, "llama"))
             self.assertIn("this Mac’s 48 GB of memory", c["text"])
         self.assertLess(m["choices"][0]["bits"], 4)
-        self.assertEqual((m["license"], m["arch"], m["supported"], m["recommended"], len(m["mmproj"]), m["context"], m["locked"]), ("mit", "llama", True, "BF16", 1, 4096, None))
+        self.assertEqual((m["license"], m["arch"], m["supported"], m["recommended"], len(m["mmproj"]), m["context"], m["locked"]), ("mit", "llama", True, "Q8_0", 1, 4096, None))
         self.assertIn("room left to train it", m["why_recommended"])
         # The vocabulary (1.5 MB of each header) was fetched once; of the other files only what differs.
         sent = sorted(sum(r["sent"] for r in s.asked("/store/")[i:i + 1]) for i in range(len(s.asked("/store/"))))
@@ -477,9 +477,10 @@ class Recommend(unittest.TestCase):
         cs = [self.c("4b-Q8_0", 4.3, "memory", True, n=4e9), self.c("9b-Q6_K", 7.4, "memory", True, n=8.95e9), self.c("9b-mtp-Q6_K", 7.6, "memory", True, n=9.2e9),
               self.c("9b-Q4_K_M", 5.7, "memory", True, n=8.95e9), self.c("9b-Q8_0", 9.5, "memory", n=8.95e9)]
         self.assertEqual(H.recommend(cs)[0], "9b-Q6_K")
-        kept = [self.c("Q4_K_M", 5, "memory", True, kept_at=8), self.c("Q8_0", 8.5, "memory", True, kept_at=8), self.c("BF16", 16, "memory", True, kept_at=8)]
-        self.assertEqual(H.recommend(kept)[0], "Q8_0")
-        self.assertIn("at 8 bits a weight", H.recommend(kept)[1])
+        small = [self.c("Q4_K_M", 5, "memory", True), self.c("Q8_0", 8.5, "memory", True), self.c("BF16", 16, "memory", True)]
+        self.assertEqual(H.recommend(small)[0], "Q8_0")                       # as good as 16 bits, at half the size
+        self.assertIn("answer no better", H.recommend(small)[1])
+        self.assertEqual(H.recommend([small[0], small[2]])[0], "BF16")
 
     def test_from_the_drive(self):
         n = 320e9

@@ -108,7 +108,7 @@ const MODELS = {
 
 function openModel(kind, path) {
   const m = path && path !== MODELS[kind].path ? { ...MODELS[kind], path } : MODELS[kind];
-  return { kind, m, labels: null, skills: null, sweeps: {}, project: { symbols: {}, frozen: {}, breakpoints: [], edits: [], modules: {} }, traces: {}, strands: [], live: null };
+  return { kind, m, labels: null, skills: null, sweeps: {}, project: { symbols: {}, frozen: {}, breakpoints: [], edits: [], modules: {}, engine: m.graph ? 'graph' : 'own' }, traces: {}, strands: [], live: null };
 }
 const nff = (m) => (m.graph ? m.traceF || m.F : m.E || m.clusters);      // (a trace may have more rows than any layer has parts: zeros)
 const ffnOf = (m, l) => (m.graph ? m.rows[l].ffn : m.ffn ? m.ffn(l) : { n: nff(m), kind: m.moe ? 'expert' : 'cluster' });

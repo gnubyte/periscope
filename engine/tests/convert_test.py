@@ -210,7 +210,7 @@ class LookTest(Case):
         self.assertEqual(r["size"], sum(f.stat().st_size for f in self.m.glob("*.safetensors")))
         self.assertEqual([c["quant"] for c in r["choices"]], ["BF16", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q3_K_M", "Q2_K"])
         self.assertEqual(sorted((c["size"] for c in r["choices"]), reverse=True), [c["size"] for c in r["choices"]])
-        self.assertEqual(r["recommended"], "BF16")
+        self.assertEqual(r["recommended"], "Q8_0")
         for given in (self.m / "model-00001-of-00002.safetensors", self.m / "config.json"):       # any file of it will do
             self.assertEqual(C.look(given)["path"], str(self.m))
 
@@ -235,7 +235,7 @@ class LookTest(Case):
         for kind, gb in {"BF16": 16.07, "Q8_0": 8.54, "Q6_K": 6.60, "Q5_K_M": 5.73, "Q4_K_M": 4.92, "Q3_K_M": 4.02, "Q2_K": 3.18}.items():
             self.assertAlmostEqual(got[kind] / gb, 1, delta=0.03, msg=f"{kind}: {got[kind]:.2f} GB, not {gb}")
         best = {gb: C.look(self.m, total=gb * 1.073e9, device="cpu")["recommended"] for gb in (128, 32, 16, 8)}
-        self.assertEqual(best, {128: "BF16", 32: "Q8_0", 16: "Q4_K_M", 8: "Q4_K_M"})
+        self.assertEqual(best, {128: "Q8_0", 32: "Q8_0", 16: "Q4_K_M", 8: "Q4_K_M"})
 
     def test_what_cannot_be_converted_and_why(self):
         self.assertIn("“NewForCausalLM”", self.why(architectures=["NewForCausalLM"]))
@@ -653,7 +653,7 @@ class ServedTest(Case):
 
     def test_convert(self):
         look = self.c.get("/convert/look", params={"path": str(self.m)}).json()
-        self.assertEqual((look["supported"], look["recommended"], look["maker"]), (True, "F16", "me"))
+        self.assertEqual((look["supported"], look["recommended"], look["maker"]), (True, "Q8_0", "me"))
         r = self.c.post("/convert", json={"path": str(self.m), "quant": "Q4_K_M"})
         self.assertEqual((r.json()["kind"], r.json()["quant"], r.json()["stoppable"]), ("convert", "Q4_K_M", True))
         j = self.wait(r)

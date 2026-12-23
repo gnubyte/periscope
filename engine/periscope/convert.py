@@ -306,13 +306,14 @@ def _choices(sizes: dict, device, total, have=lambda kind: None) -> tuple[list[d
     for kind, n in sizes.items():
         f = _fit(n, device, total)
         out.append({"quant": kind, "size": n, "fits": f["fits"], "trains": f["trains"], "text": f"{SIZES[kind].text}. {f['text']}", "have": have(kind)})
-    first = next((c["quant"] for c in out if c["trains"] and c["quant"] in ("F16", "BF16", "Q8_0", "Q4_K_M")), None)
+    trains = {c["quant"] for c in out if c["trains"]}             # 8 bits answer as well as 16, in half the memory and time
+    first = next((kind for kind in ("Q8_0", "Q4_K_M", "F16", "BF16") if kind in trains), None)
     return out, first or next((c["quant"] for c in out if c["quant"] == "Q4_K_M"), out[-1]["quant"])
 
 
 def _why(best: str) -> str:
     return {"F16": "Nothing is lost, and there is room for training.", "BF16": "Nothing is lost, and there is room for training.",
-            "Q8_0": "The finest size that leaves room for training in this computer's memory."}.get(
+            "Q8_0": "It answers as well as the original at half the size, and there is room for training."}.get(
                 best, "The usual choice when a model is large for the computer: small, and still close to the original.")
 
 

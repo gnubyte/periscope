@@ -1025,12 +1025,13 @@ def judge(gf: Distant, sure: bool = True, total: float | None = None, device: st
         text = (f"Bigger than the memory: {_amount(s['streamed'])} of weights are at work and {_amount(room)} fit in {here}. The rest is read from "
                 f"the drive when it is needed.{speed}")
     return {"supported": why is None, "why": why, "fits": "no" if plan["refused"] else "memory" if fits else "drive", "text": text, "room_to_train": bool(train),
-            "tokens_per_second": [round(x, 3) for x in tps] if tps else None, "kept_at": 8 if whole else None, "arch": arch, "n_params": n, "bits": round(gf.bits, 2), "estimate": not sure}
+            "tokens_per_second": [round(x, 3) for x in tps] if tps else None, "arch": arch, "n_params": n, "bits": round(gf.bits, 2), "estimate": not sure}
 
 
 def recommend(choices: list[dict]) -> tuple[str | None, str | None]:
-    """The size to take and why: the largest that fits in memory with room to train it; if there is none, the best that runs from
-    the drive. Of several models in one place, the biggest one that does."""
+    """The size to take and why: the largest that fits in memory with room to train it, up to 8 bits a weight, which answers as well as
+    16 in half the memory and time; if there is none, the best that runs from the drive. Of several models in one place, the biggest
+    one that does."""
     can = [c for c in choices if c["supported"] and c["kind"] == "gguf" and c["fits"] in ("memory", "drive")]
     can = [c for c in can if c["quant"] not in ("F32", "UD-F32")] or can                 # twice the size of 16 bits, and nothing more in it
     if not can:
@@ -1041,14 +1042,13 @@ def recommend(choices: list[dict]) -> tuple[str | None, str | None]:
     top = lambda cs: [c for c in cs if big(c) >= 0.9 * max(map(big, cs))]        # noqa: E731 - the biggest model of them, in all its sizes
     whole = lambda c: "mtp" not in c["id"].lower()       # noqa: E731 - with an extra part for guessing several words at once, which isn't used here
     good = [c for c in can if c["bits"] >= GOOD_BITS] or can
-    bits = lambda c: min(c["bits"], c.get("kept_at") or 99)       # noqa: E731 - what Periscope keeps at 8 bits a weight is no better with 16 in the file
-    best = lambda cs: max(top(cs), key=lambda c: (round(bits(c)), whole(c), bits(c), -c["size"] if c.get("kept_at") else c["size"]))       # noqa: E731
+    best = lambda cs: max(top(cs), key=lambda c: (round(min(c["bits"], 8)), whole(c), min(c["bits"], 8), -c["size"]))       # noqa: E731
     least = lambda cs: min(top(cs), key=lambda c: c["size"])                                                              # noqa: E731
     memory_, drive = [c for c in good if c["fits"] == "memory"], [c for c in good if c["fits"] == "drive"]
     if some := [c for c in memory_ if c["room_to_train"]]:
         pick = best(some)
         if any(c["bits"] > pick["bits"] + 1 and c in top(some) for c in some):
-            return pick["id"], "It fits in memory with room left to train it. A bigger file would be no better: Periscope keeps this kind of model at 8 bits a weight." + short
+            return pick["id"], "It fits in memory with room left to train it. The bigger files answer no better, only more slowly." + short
         return pick["id"], "The largest that fits in memory with room left to train it." + short
     if memory_:
         return least(memory_)["id"], "It fits in memory. Training it works too, but slowly: there is little room left beside it." + short
