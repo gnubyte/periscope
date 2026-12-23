@@ -297,12 +297,12 @@ class VariantTest(unittest.TestCase):
                     (low, high), mp = est["seconds"], info["memory_plan"]
                     self.assertTrue(300 < low < high < 8 * 86400, (path, gb, est["seconds"]))
                     self.assertTrue(0 < mp["pass_seconds"][0] < mp["pass_seconds"][1] < 400, mp["pass_seconds"])
-                    self.assertEqual((est["parts"]["training"]["steps"], est["parts"]["training"]["batch"]), (60, 8))
+                    self.assertEqual((est["parts"]["training"]["steps"], est["parts"]["training"]["batch"]), (120, 8))
                     self.assertEqual(est["parts"]["questions"], {**est["parts"]["questions"], "asked": 24, "answers": 96})
                     self.assertEqual(est["parts"]["godot"]["tasks"], 4)
                     self.assertAlmostEqual(sum(p["seconds"][0] for p in est["parts"].values()), low)
                     self.assertFalse(est["measured"])
-                    for words in ("60 training steps of 8 examples", "24 held-out questions asked four ways", "4 Godot tasks before and after",
+                    for words in ("at most 120 training steps of 8 examples", "24 held-out questions asked four ways", "4 Godot tasks before and after",
                                   "an estimate"):
                         self.assertIn(words, est["text"])
                     self.assertLess(est["disk"]["adapter"], 200e6)
@@ -334,10 +334,11 @@ class VariantTest(unittest.TestCase):
             slow = V.local_estimate(info, engine=here)
             self.assertTrue(slow["measured"])
             self.assertEqual((slow["pass_seconds"], slow["tokens_per_second"]), ([1000.0, 2000.0], [0.5, 1.0]))
-            self.assertEqual(slow["parts"]["training"]["seconds"], [3 * 70 * 1200.0, 3 * 70 * 2400.0])
+            self.assertEqual(slow["parts"]["training"]["seconds"], [3 * (0.3 * 120 + 10) * 1200.0, 3 * 130 * 2400.0])
             self.assertEqual({op for op, _ in asked}, {"train"})
             self.assertIn("from its measured speed", slow["text"])
             self.assertEqual(V.local_estimate(info, cfg={"steps": 90})["parts"]["training"]["steps"], 90)
+            self.assertNotIn("at most", V.local_estimate(info, cfg={"steps": 90})["text"])
             self.assertEqual(V.local_estimate(info, examples=2000)["parts"]["training"]["steps"], 300)
             every = V.local_estimate(info, probes=60, judge={"questions": 0, "godot_tasks": 0}, godot=True)["parts"]
             self.assertEqual((every["questions"]["asked"], every["godot"]["tasks"]), (60, 0))

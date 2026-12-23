@@ -7,11 +7,12 @@ A strand is built in three steps, the way a compiler's debugger is used on a pro
    vision model, or its text layer). Accepted answers become targets; an answer the person corrected, paired with
    the answer they then accepted, becomes a preference pair.
 2. **Analysis with hooks.** The loaded model runs the evidence with Periscope's hooks on: a gradient probe on every
-   layer's output projections finds where the accepted behaviour needs the model to change (saliency), the
+   layer's output projections shows where the accepted behaviour pulls on the model (saliency), the
    recorder finds which heads and neuron clusters carry the accepted answers, and the residual stream gives the
    accepted-minus-rejected direction per layer (a steering vector).
-3. **Weights.** A low-rank delta (LoRA: W += B·A · α/r) is trained only on the projections the analysis picked —
-   next-token loss on accepted answers, plus a DPO term on the pairs — with the base weights frozen.
+3. **Weights.** A low-rank delta (LoRA: W += B·A · α/r) is trained on the output projections of the last two thirds of
+   the layers, or of those the probe points at (`pick_targets`) — next-token loss on accepted answers, plus a DPO
+   term on the pairs — with the base weights frozen, until it has learned them. Then it is asked what it was taught.
 
 The strand keeps the evidence, the analysis and one delta per model it was fitted on. On the same checkpoint, or
 another quantization of it (told apart by fingerprint, see periscope.packs.fingerprint), the delta is applied as it
@@ -866,22 +867,42 @@ def _contrast_result(model, comp_score, n_used, resid_c, resid_r, n_pairs) -> di
 
 LOOK = 8                    # examples whose loss is taken before and after (of the training set, and held out)
 BATCH = 8                   # examples per step, memory permitting
+ROUNDS = 15                 # how often a small set may be gone through until it is learned
 TOLD_APART = 0.35           # a pair's own loss (it starts at 0.69) below which the two answers count as told apart
 
 
+# Where the numbers of `defaults` come from: real models (4 and 8 bits, one core of a processor) that were taught twelve facts about an
+# invented robot, a step having 8 of them, and were then asked 16 questions about it in other words, and the 21 to 27 old ones they had
+# got right before. New ones right / old ones still right / steps until the loss of a round was below `enough`:
+#
+#                                               SmolLM2 135M     Gemma 3 270M     Qwen3 0.6B       Llama 3.2 1B
+#   the outputs of the last layers, lr 5e-4     13  18/21  32    12  22/27  14    14  18/22  14    16  21/25  10
+#     until 0.05 instead of 0.1                 12  17     35    11  22     15    15  21     15
+#     lr 1e-3, until 0.05                       13  18     23    13  18     15    14  21     12
+#   every matrix (most trainers), lr 2e-4       12  18     30    13  21     15    15  16     11    a step takes half as long again
+#   rank 8; 32                                                   12, 11  22, 24  17, 11
+#
+# (One run each, so one or two more or less say nothing.) At 1e-3 the loss of Gemma jumps about, and it said more of what it was taught
+# where it didn't belong; at 2e-3 SmolLM2 did so in 8 of 12 old answers; at 3e-4 it had learned 3 of 8 after 40 steps. Without some of
+# its own answers in every step (`own`) Gemma kept 3 of 12 old ones, with four of them 10. In a style they stand in the way (30 examples:
+# 4 of 12 answers in it, 11 without), so there are none.
+# How long: SmolLM2 took 104 steps for sixty facts about five things, 14 rounds of them, and Gemma 57; hence ROUNDS and "small".
 def defaults(model, n: int, preset: str | None = None) -> dict:
     """How a strand is trained when nobody says otherwise, on `n` examples. `preset`: one of PRESETS."""
     if preset not in (None, "", *PRESETS):
         raise ValueError(f"There is no preset “{preset}”: take {', '.join(PRESETS)}.")
-    return {"rank": 16, "alpha": None, "lr": 5e-4, "beta": 0.1, "steps": None, "rounds": 3, "least": 60, "most": 300, "batch": None,
+    return {"rank": 16, "alpha": None, "lr": 5e-4, "beta": 0.1, "steps": None, "rounds": 3, "least": 60, "small": 120, "most": 300, "batch": None,
             "warmup": None, "final_lr": 0.1, "hold_out": 0.1, "eval_every": None, "patience": 3, "targets": "output", "layers": "auto",
             "enough": 0.1, "own": None, **PRESETS.get(preset or "balanced", {})}
 
 
-# "quick": to see in a third of the time whether something can be learned at all; "thorough": where balanced didn't learn enough.
-PRESETS = {"quick": {"rank": 8, "enough": 0.3, "rounds": 1, "least": 30, "most": 100, "hold_out": 0.0},
+# "quick": to see in half the time whether something can be learned at all (the twelve facts in 16 steps on SmolLM2, where rank 8 at 5e-4
+# hadn't learned them in 30, and 9 on Gemma; of what it was taught it then gave 6 and 7 of 8). "thorough": where balanced didn't learn
+# enough. With every matrix it learns in fewer, longer steps (the sixty facts in 71 instead of 104, documents to a loss of 0.11 instead
+# of 0.31), but knows no more of small sets and keeps a little less of the old, so it isn't the default. (Nor did rank 32 do better there.)
+PRESETS = {"quick": {"lr": 1e-3, "enough": 0.3, "rounds": 1, "least": 30, "small": 60, "most": 100, "hold_out": 0.0},
            "balanced": {},
-           "thorough": {"rank": 32, "targets": "all", "layers": "all", "lr": 2e-4, "enough": 0.05, "rounds": 6, "least": 120, "most": 1000}}
+           "thorough": {"targets": "all", "layers": "all", "lr": 2e-4, "enough": 0.05, "rounds": 6, "least": 120, "small": 240, "most": 1000}}
 
 
 def settings(model, sizes: list[int], cfg: dict | None = None, most: int | None = None, examples: list[dict] = ()) -> dict:
@@ -900,10 +921,10 @@ def settings(model, sizes: list[int], cfg: dict | None = None, most: int | None 
     until = out.pop("until", None) or ("learned" if "enough" in asked or not {"steps", "rounds"} & set(asked) else "steps")
     if until != "learned":
         out["enough"] = None
-    least, limit, turn = out.pop("least"), out.pop("most"), n / out["batch"]
+    least, small, limit, turn = out.pop("least"), out.pop("small"), out.pop("most"), n / out["batch"]
     if out["steps"] is None:
         out["steps"] = math.ceil(out["rounds"] * turn if "rounds" in asked or until != "learned" else
-                                 min(max(limit, turn if whole else 0), max(least, out["rounds"] * turn)))
+                                 min(max(limit, turn if whole else 0), max(least, min(small, ROUNDS * turn), out["rounds"] * turn)))
     if out["own"] is None:
         out["own"] = math.ceil(out["batch"] / 2) if own_questions(examples) else 0
     if out["warmup"] is None:
@@ -1357,10 +1378,13 @@ def _learned(left: list[float], turn: int, warmup: int, enough: float) -> str:
 
 
 def _steps_left(left: list[float], step: int, steps: int, turn: int, enough: float | None) -> int:
-    """How many more steps it will take, if what is left to learn goes on falling as it did."""
+    """How many more steps it will take, if what is left to learn goes on falling as it did. Before that shows: half of those there may
+    be (sets of 12 to 60 examples took 10 to 43 of 60 steps, 57 and 104 of 113)."""
     rest, w = steps - step, max(4, turn)
-    if not enough or len(left) < 2 * w:
+    if not enough or 2 * w > steps:
         return rest
+    if len(left) < 2 * w:
+        return math.ceil(rest / 2)
     before, now = sum(left[-2 * w:-w]) / w, sum(left[-w:]) / w
     if now <= enough:
         return 0
@@ -1555,7 +1579,7 @@ def examine(model, tok, arch: str, examples: list[dict], held: list[dict] = (), 
             "documents": bool(enc and enc[0][0]["kind"] == "doc"), "answers": out}
 
 
-# Four short texts (300 words) on SmolLM2 135M: after 60 steps it could write on all four, and answered one of six questions about them.
+# Four short texts (300 words): SmolLM2 135M and Gemma 3 270M could then write on all four, and answered one and three of six questions.
 WORDING = "Questions about them it may still answer wrongly: to teach what they say, make questions and answers from them."
 
 
@@ -1580,7 +1604,7 @@ def judge(report: dict, exam: dict, cfg: dict | None = None) -> dict:
         if ended in ("limit", "stopped"):
             tips.append("train longer (it was still learning)")
         if ended == "stalled" or ended == "limit" and report["loss"]["after"] > 0.5 * report["loss"]["before"]:
-            tips.append("a larger rank, or all matrices (the preset “thorough”)")
+            tips.append("all matrices (the preset “thorough”), or a larger rank")
         if ended in ("learned", "worse") or n < 20:
             tips.append("more examples, with the same things asked in other words")
         report["advice"] = "What may help: " + "; ".join(tips) + "." if tips else ""

@@ -180,7 +180,7 @@ def plan_training(E, examples: list[dict], cfg: dict | None = None) -> dict:
     train, held, c = _split(E, examples, cfg or {})
     m, big, n, b = E.model, getattr(E.model, "big", False), len(train), c["batch"]
     parts = _parts_of_it(E, c, train, held)
-    soon = SOON if c["enough"] else 1.0
+    soon = soonest(c, n) / max(1, c["steps"])
     sec = [parts["before"][0] + soon * parts["training"][0] + parts["after"][0], sum(p[1] for p in parts.values())]
     mem = _memory(E, c)
     fits = mem["needs"] <= mem["has"]
@@ -213,6 +213,12 @@ def plan_training(E, examples: list[dict], cfg: dict | None = None) -> dict:
 
 
 SOON = 0.3                  # of the steps there may be, a small set of facts takes this part
+
+
+def soonest(c: dict, n: int) -> float:
+    """The steps that `n` examples take if they are learned soon (c: `strands.settings`). Not before all were seen twice: that they
+    are known shows in a whole round of them."""
+    return min(c["steps"], max(SOON * c["steps"], 2 * n / c["batch"])) if c["enough"] else c["steps"]
 
 
 def _too_long(E, ex: dict, max_len: int) -> bool:

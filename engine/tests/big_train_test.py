@@ -284,7 +284,7 @@ class Settings(Case):
     def test_steps_and_batch(self):
         m = self.open("qwen4")
         c = st.settings(m, [340] * 200)
-        self.assertEqual((c["batch"], c["steps"], c["rank"], c["alpha"]), (8, 75, 16, 32.0))
+        self.assertEqual((c["batch"], c["steps"], c["rank"], c["alpha"]), (8, 120, 16, 32.0))
         self.assertEqual(st.settings(m, [340] * 5)["steps"], 60)
         self.assertEqual(st.settings(m, [340] * 5)["batch"], 5)
         self.assertEqual(st.settings(m, [340] * 2000)["steps"], 300)

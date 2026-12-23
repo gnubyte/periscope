@@ -203,6 +203,7 @@ class UntilItHasLearned(Case):
         self.assertAlmostEqual(20 + f(falling[:20], 20, 100, 1, 0.1), at, delta=3)
         self.assertEqual(f(falling[:20], 20, 25, 1, 0.1), 5, "never more than there may be")
         self.assertEqual(f([2.0] * 20, 20, 100, 1, 0.1), 80)
+        self.assertEqual((f(falling[:4], 4, 60, 2, 0.1), f(falling[:4], 4, 60, 2, None), f(falling[:4], 4, 60, 40, 0.1)), (28, 56, 56), "too early to tell")
         self.assertEqual(f(falling[:20], 20, 100, 1, None), 80)
         self.assertEqual(f(falling[:at], at, 100, 1, 0.1), 0, "it is there")
 
@@ -340,16 +341,17 @@ class Plan(Case):
         f = lambda n, **k: st.settings(m, [40] * n, k)                                                            # noqa: E731
         got = lambda n, **k: (lambda c: (c["steps"], c["batch"], c["enough"]))(f(n, **k))                         # noqa: E731
         self.assertEqual(got(12), (60, 8, 0.1))
-        self.assertEqual(got(400), (150, 8, 0.1))
+        self.assertEqual([got(n)[0] for n in (30, 60, 200, 400, 600)], [60, 113, 120, 150, 225], "a small set more often than a large one")
         self.assertEqual(got(1600), (300, 8, 0.1))
         self.assertEqual(got(8000), (1000, 8, 0.1), "every example once")
-        self.assertEqual(got(8000, preset="quick"), (100, 8, 0.3))
+        self.assertEqual([got(n, preset="quick") for n in (12, 60, 8000)], [(30, 8, 0.3), (60, 8, 0.3), (100, 8, 0.3)])
         self.assertEqual(got(12, preset="thorough"), (120, 8, 0.05))
         self.assertEqual(got(12, steps=25), (25, 8, None), "asked for so many steps, it takes them")
         self.assertEqual(got(12, rounds=4, batch=4), (12, 4, None))
         self.assertEqual(got(12, steps=25, until="learned"), (25, 8, 0.1))
         self.assertEqual(got(12, until="steps")[2], None)
         self.assertEqual((f(12)["alpha"], f(12, rank=8)["alpha"], f(12, rank=8, alpha=8)["alpha"]), (32.0, 16.0, 8))
+        self.assertEqual([round(SJ.soonest(f(n), n)) for n in (12, 200, 1600)], [18, 50, 300], "a large set isn't learned in one round")
         with self.assertRaisesRegex(ValueError, "quick, balanced, thorough"):
             f(12, preset="best")
         self.assertEqual(set(st.candidate_targets(m, "all")), set(st.attachable(m)))
@@ -405,7 +407,7 @@ class Plan(Case):
                 self.assertTrue(p["text"].startswith("At most 60 steps of 4 examples (4 to learn from): "), p["text"])
                 self.assertIn("With 4 examples", p["warnings"][0])
                 quick = http.post("/strands/plan", json={**body, "preset": "quick"}).json()
-                self.assertEqual((quick["steps"], quick["settings"]["rank"]), (30, 8))
+                self.assertEqual((quick["steps"], quick["settings"]["enough"]), (30, 0.3))
                 self.assertIn("no preset", http.post("/strands/plan", json={**body, "preset": "best"}).json()["error"])
                 self.assertEqual(http.post("/strands/plan", json=body, headers={"Origin": "https://evil.example"}).status_code, 403)
                 job, seen = http.post("/strands/build", json={**body, "steps": 12}).json()["id"], []

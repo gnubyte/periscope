@@ -935,7 +935,7 @@ def _training(cfg: dict | None, examples: int) -> dict:
     from .. import strands as st
     model, cfg = SimpleNamespace(big=True), cfg or {}
     n = max(1, round(examples * (1 - st.defaults(model, examples)["hold_out"])))
-    return st.settings(model, [(0, 0)] * n, {"batch": min(st.BATCH, n), **cfg})
+    return {**st.settings(model, [(0, 0)] * n, {"batch": min(st.BATCH, n), **cfg}), "examples": n}
 
 
 def local_estimate(info: dict, *, examples: int = 100, tokens: int = 150, probes: int = 24, godot: bool = False,
@@ -948,15 +948,17 @@ def local_estimate(info: dict, *, examples: int = 100, tokens: int = 150, probes
     held-out questions there are (at most judge["questions"] are asked, four ways), `godot`: whether the Godot tasks
     run. `folder`: where the adapter goes.
 
-    Returns {"seconds": [low, high], "text", "measured", "parts": {"training": {"steps", "batch", "seconds"}, "questions":
+    Returns {"seconds": [low, high], "text", "measured", "parts": {"training": {"steps" (at most), "batch", "seconds"}, "questions":
     {"asked", "answers", "seconds"}, "godot": {"tasks", "seconds"}}, "pass_seconds", "tokens_per_second",
     "disk": {"adapter" (at most), "full" (a whole new model file instead), "free"}} (sizes in bytes)."""
+    from ..strand_jobs import soonest
     mp, judge = info["memory_plan"], _check_judge(judge)
     c = _training(cfg, examples)
     steps, batch, measured = c["steps"], c["batch"], bool(getattr(engine, "speed", None))
+    fewest = soonest(c, c["examples"])                              # it ends by itself when it has learned
     # A step goes through the weights three times: there, and on the way back every layer once more and its gradients. The
     # gradient probe, the recording of the accepted answers and the looks at held-out examples are about ten more.
-    count, words, z = steps + 10, tokens * batch, mp["sizes"]
+    count, words, z = (fewest + 10, steps + 10), tokens * batch, mp["sizes"]
 
     def one(n):
         """Seconds one pass over n tokens takes: every matrix, and each expert that one of the tokens goes to."""
@@ -965,7 +967,7 @@ def local_estimate(info: dict, *, examples: int = 100, tokens: int = 150, probes
         used = z["active"] / z["experts"] if z["experts"] else 1
         share = (z["weights_always"] + z["weights_active"] / used * (1 - (1 - used) ** n)) / mp["weights"]
         return [p * share + n * o for p, o in zip(mp["pass_seconds"], mp["ops"])]
-    train = [3 * count * s for s in one(words)]
+    train = [3 * n * s for n, s in zip(count, one(words))]
 
     def ask(n, lengths):
         """n answers from the base and n from the trained model, side by side: the questions, then a pass for every word."""
@@ -984,7 +986,7 @@ def local_estimate(info: dict, *, examples: int = 100, tokens: int = 150, probes
     total = [a + b + c for a, b, c in zip(train, questions, scripts)]
     adapter = 4 * mp["layers"] * 4 * mp["width"] * int(c["rank"]) * 4      # four matrices a layer, both halves, float32
     text = (f"About {_between(total)} on this computer ({'from its measured speed' if measured else 'an estimate'}): "
-            f"{steps} training steps of {batch} example{'s' if batch > 1 else ''} ({_between(train)}), "
+            f"{'at most ' if c['enough'] else ''}{steps} training steps of {batch} example{'s' if batch > 1 else ''} ({_between(train)}), "
             + (f"{asked} held-out question{'s' if asked != 1 else ''} asked four ways ({_between(questions)})" if asked else
                "no questions after it (the packs have none)")
             + (f", {tasks} Godot task{'s' if tasks != 1 else ''} before and after ({_between(scripts)})" if tasks else "")
