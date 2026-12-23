@@ -987,10 +987,17 @@ def describe(meta: dict, names=(), windows: list | None = None) -> dict:
     return _describe(meta, rows, "moe" if any(r["experts"] for r in rows) else "hybrid" if kinds - {"attention"} else "dense")
 
 
+WRITTEN = {"gemma3": "Gemma 3", "qwen35": "Qwen 3.5", "qwen35moe": "Qwen 3.5 MoE", "deepseek2": "DeepSeek", "smollm3": "SmolLM3", "minimax-m2": "MiniMax M2",
+           "granitehybrid": "Granite Hybrid"}
+
+
 def _name(meta) -> str:
     name = meta.get("general.basename")
     if isinstance(name, str) and name.strip():
-        return name.strip().replace("-", " ").replace("_", " ")
+        name = name.strip().replace("-", " ").replace("_", " ")
+        return name[:1].upper() + name[1:] if name.islower() else name
+    if (arch := str(meta.get("general.architecture") or "")) in WRITTEN:
+        return WRITTEN[arch]
     out = []
     for w in re.split(r"[-_ ]+", re.sub(r"(?<=[a-z0-9]{3})moe\b", " moe", str(meta.get("general.architecture") or ""))):
         short = not re.search("[aeiou]", w) or (out and re.fullmatch("[a-z]{1,3}", w))
