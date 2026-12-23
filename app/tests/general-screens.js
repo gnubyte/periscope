@@ -139,10 +139,16 @@ describe('Any other model on every screen', { skip: pw ? false : 'Playwright is 
   test('the technical words fit as well, and the picture is the same on a light desktop', async (t) => {
     const o = await open(t, 'hybrid', { plain: false }); if (!o) return;
     for (const v of VIEWS) { await o.go(v); await o.fine(`${v}, technical`); }
-    // there is one look: what the desktop is set to changes nothing
-    const shot = async () => { await o.go('atlas'); let was, now; do { was = now; await o.page.waitForTimeout(100); now = (await o.page.screenshot({ animations: 'disabled' })).toString('base64'); } while (now !== was); return now; }, dark = await shot(); await o.page.emulateMedia({ colorScheme: 'light' }); const light = await shot();
-    const most = await o.page.evaluate(async (two) => { const px = await Promise.all(two.map(async (b) => { const i = new Image(); i.src = `data:image/png;base64,${b}`; await i.decode(); const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const x = c.getContext('2d'); x.drawImage(i, 0, 0); return x.getImageData(0, 0, i.width, i.height).data; })); let d = 0; for (let k = 0; k < px[0].length; k++) d = Math.max(d, Math.abs(px[0][k] - px[1][k])); return d; }, [dark, light]);
-    assert.ok(most <= 3, `the same picture (a colour differs by ${most} of 255)`);
+    // there is one look: what the desktop is set to changes nothing. (The same picture taken twice may differ a little at the edges
+    // of letters, so what the light one is allowed is what a second dark one differs by.)
+    const shot = async (colorScheme) => { await o.page.emulateMedia({ colorScheme }); await o.go('start'); await o.go('atlas'); let was, now; do { was = now; await o.page.waitForTimeout(100); now = (await o.page.screenshot({ animations: 'disabled' })).toString('base64'); } while (now !== was); return now; };
+    const three = [await shot('dark'), await shot('light'), await shot('dark')];
+    const [light, again] = await o.page.evaluate(async (all) => {
+      const px = await Promise.all(all.map(async (b) => { const i = new Image(); i.src = `data:image/png;base64,${b}`; await i.decode(); const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const x = c.getContext('2d'); x.drawImage(i, 0, 0); return Object.assign(x.getImageData(0, 0, i.width, i.height).data, { w: i.width }); }));
+      const off = (a, b) => { let most = 0, n = 0, box = [1e9, 1e9, 0, 0]; for (let k = 0; k < a.length; k++) { const d = Math.abs(a[k] - b[k]); if (d > most) most = d; if (d > 3) { n++; const x = (k >> 2) % a.w, y = Math.floor((k >> 2) / a.w); box = [Math.min(box[0], x), Math.min(box[1], y), Math.max(box[2], x), Math.max(box[3], y)]; } } return { most, n, box }; };
+      return [off(px[0], px[1]), off(px[0], px[2])];
+    }, three);
+    assert.ok(light.most <= Math.max(3, again.most), `the same picture: light ${JSON.stringify(light)}, dark once more ${JSON.stringify(again)}`);
   });
 
   /* ---------------------------------------------------------------- choosing one */

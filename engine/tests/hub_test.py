@@ -33,8 +33,16 @@ from gguf import GGMLQuantizationType, GGUFWriter  # noqa: E402
 
 from periscope import downloads as D, hub as H, routes_hub  # noqa: E402
 from periscope.gguf_io import local_models  # noqa: E402
+from periscope.graph import llama  # noqa: E402
 from stub_hub import Repo, Stub, git, sha  # noqa: E402
 from tiny_model import write_tiny_gemma  # noqa: E402
+
+try:
+    llama.program()
+    HELPER = None
+except llama.LlamaError as e:
+    HELPER = str(e)
+needs_helper = unittest.skipIf(HELPER, HELPER or "")         # (which kinds of model open is known by the helper: engine/native/build.py)
 
 GIB = 1 << 30
 GONE = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_TOKEN_PATH", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME", "HTTP_PROXY", "http_proxy", "ALL_PROXY",
@@ -245,6 +253,7 @@ class Sources(Base):
         with self.assertRaisesRegex(H.HubError, "links to a model"):
             self.hub.search("https://example.org/page")
 
+    @needs_helper
     def test_sizes_come_from_the_files_own_headers(self):
         s, files = self.stub, {f"toy-{q}.gguf": toy(q, words=60000, d=256) for q in ("Q2_K", "Q4_0", "Q8_0", "BF16")}
         s.hf["acme/Toy-GGUF"] = Repo({**files, "mmproj-F16.gguf": b"m" * 99, "imatrix.gguf": b"i", "README.md": b"hello"})
@@ -265,6 +274,7 @@ class Sources(Base):
         self.assertEqual(len(s.seen), n + 1)                                  # only what the source says about the model: the headers are kept
         self.assertEqual([c["n_params"] for c in again["choices"]], [c["n_params"] for c in m["choices"]])
 
+    @needs_helper
     def test_a_header_that_is_laid_out_differently_is_read_whole(self):
         a, b = toy(words=30000), toy("Q4_0", words=52000, layers=3)
         self.stub.hf["acme/Two"] = Repo({"small-1b-Q8_0.gguf": a, "other-Q8_0.gguf": b})
@@ -274,6 +284,7 @@ class Sources(Base):
         self.assertGreater(n["other-Q8_0"], n["small-1b-Q8_0"])
         self.assertEqual(m["recommended"], "other-Q8_0")
 
+    @needs_helper
     def test_what_does_not_work_is_said(self):
         s, whole = self.stub, toy()
         s.hf["acme/Mixed"] = Repo({"future-Q8_0.gguf": toy(arch="martian"), "cut-Q4_0.gguf": whole[:len(whole) // 2], "page-Q2_K.gguf": b"<html>" * 5000, "extra-F16.gguf": toy("F16", first=9)})
@@ -815,6 +826,7 @@ class Fetching(Base):
         did = ds.add("hf", "acme/Big-GGUF", "Q8_0")["id"]
         self.same(self.wait(ds, did, "done")["path"], self.big)
 
+    @needs_helper
     def test_a_link(self):
         s, ds, whole = self.stub, self.downloads(), toy(words=60000)
         s.web["/web/my model-Q8_0.gguf"] = whole, '"v1"'

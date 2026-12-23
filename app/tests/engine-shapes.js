@@ -102,6 +102,7 @@ describe('The stand-in engine answers in the real one’s shapes', () => {
       delete want.load[1].plan_text; const got = await standIn(kind), out = [];
       assert.deepEqual(Object.keys(got).sort(), Object.keys(want).sort(), 'the same requests are jobs');
       for (const [k, [status, body]] of Object.entries(want)) {
+        if (k === 'sizes' && /isn't built yet/.test(body.error || '')) continue;      // (this job has no helper program; CI's engine job has)
         if (got[k][0] !== status) out.push(`${k}: ${status} from the engine, ${got[k][0]} from the stand-in`);
         const own = k.startsWith('structure');
         out.push(...differ(shape(body), shape(got[k][1])).filter((x) => !(own ? MODELS_OWN : k === 'models' ? SOME_FILES : SIGNATURE).test(x.replace(/^only the \S+ has /, '').split(' ')[0])).map((x) => `${k}: ${x}`));
