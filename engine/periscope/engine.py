@@ -385,9 +385,10 @@ class Engine:
         threading.Thread(target=run, daemon=True).start()
         return job.as_dict()
 
-    def training(self) -> Job | None:
-        """The job that trains the open big model, if there is one: hours in which nothing else can use or change it."""
-        return next((j for j in self.jobs.values() if self.big and not j.done and j.kind in TRAINING), None)
+    def training(self, small: bool = False) -> Job | None:
+        """The job that trains the open big model, if there is one: hours in which nothing else can use or change it. With `small`
+        also one that trains a model held in memory, which can be asked in between but mustn't go."""
+        return next((j for j in self.jobs.values() if (self.big or small) and not j.done and j.kind in TRAINING), None)
 
     def unchanged_by_hand(self):
         """Refuse a change asked for while a big model is trained (or asked its questions afterwards): it would wait for
@@ -555,8 +556,8 @@ class Engine:
     def _load(self, name: str, path: str | None, turn: bool):
         if self.status["state"] == "loading":
             raise RuntimeError("A model is already loading")
-        busy = None if turn else self.training()
-        if busy is not None:                         # hours of work on a big model: not to be thrown away by a click
+        busy = None if turn else self.training(small=True)
+        if busy is not None:                         # minutes or hours of work: not to be thrown away by a click
             raise RuntimeError(f"{self.model_name} is being trained ({busy.progress:.0%} done). Stop that first, or let it finish; "
                                "then open the other model.")
         info = None

@@ -85,6 +85,11 @@ async def _life(app):
         await run_in_threadpool(d.stop, 3.0)
 
 
+def coming() -> bool:
+    """Whether a download is on its way."""
+    return any(d["state"] in ("running", "waiting", "checking") for _, m in list(_made.values()) for d in m.list())
+
+
 router = APIRouter(lifespan=_life)
 
 

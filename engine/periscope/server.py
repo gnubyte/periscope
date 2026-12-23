@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import datetime as _dt
+import functools
 import json
 import math
 import os
@@ -103,6 +104,13 @@ def status(request: Request):
             "gpu_bytes": mem,
             "jobs": [j.as_dict() for j in E.jobs.values() if not j.done and not (foreign and _private_job(j))],
             "n_edits": len(E.project.get("edits", [])) if E.project else 0, "pid": os.getpid()}
+
+
+@app.get("/busy")
+def busy():
+    """{"busy": whether something runs that a sleeping computer would break off: a job, or a download}. The app keeps the computer
+    awake meanwhile."""
+    return {"busy": any(not j.done for j in list(E.jobs.values())) or routes_hub.coming()}
 
 
 @app.get("/models")
@@ -341,7 +349,12 @@ async def strands_capture_import(req: Request):
 
 @app.post("/strands/documents/pdf")
 async def strands_pdf(req: Request):
-    return SJ.read_pdfs(E, await req.json())
+    """{"paths", "name"?, "qa_per_page"?, "use_reader"?, "use_vision"?, "allow_hosted"?}. Without "allow_hosted": true nothing is sent to
+    a reader that isn't on this computer or in the person's own network."""
+    b = await req.json()
+    if b.get("use_reader", True) and (reader := SJ._reader(E)) and reader.get("model"):
+        await run_in_threadpool(routes_data._may_read, reader, b)
+    return SJ.read_pdfs(E, b)
 
 
 @app.post("/strands/documents/{did}/delete")
@@ -399,12 +412,18 @@ def strand_export(sid: str):
 async def strand_adapter(sid: str, req: Request):
     """Write a strand of any model as a LoRA file for llama-server --lora, in a folder with a README and a start script:
     {"name"?, "k"? (strength), "peft"?: true for transformers' format too (Qwen4 and GLM-5.3), "folder"?, "form"?: "full" for a
-    whole copy of the model with the strand built in, instead of an "adapter"}."""
+    whole copy of the model with the strand built in, instead of an "adapter"}. A whole copy takes minutes, so it is a job, whose
+    result this is; for it also "quant"? (its size: GET /export/sizes) and "register"? (true: add it to Ollama)."""
     from .big import adapter
     b = await req.json()
     k = None if b.get("k") is None else _number(b, "k", 1.0, float)
-    return await run_in_threadpool(adapter.export_strand, E, sid, b.get("folder"), b.get("name"), k, bool(b.get("peft")),
-                                   str(b.get("form") or "adapter"))
+    form, quant = str(b.get("form") or "adapter"), E._quant(b.get("quant"))
+    write = functools.partial(adapter.export_strand, E, sid, b.get("folder"), b.get("name"), k, bool(b.get("peft")), form, quant=quant)
+    if form != "full":
+        return await run_in_threadpool(write)
+    E.require()
+    SJ._stores(E)[0].get(sid)
+    return E.run_job("export", lambda job: write(register=bool(b.get("register")), job=job))
 
 
 @app.post("/strands/import")

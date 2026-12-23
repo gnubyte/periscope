@@ -1112,6 +1112,7 @@ class FormTest(Env):
     """Whether a strand or a pack is written as an adapter or as a whole new file is up to whoever asks."""
 
     def test_the_form_asked_for_reaches_the_work(self):
+        from periscope import strands
         from periscope.big import adapter
         from periscope.packs import jobs
         c = self.client()
@@ -1121,10 +1122,14 @@ class FormTest(Env):
             for body, want in (({}, None), ({"form": "full"}, "full"), ({"form": "adapter"}, "adapter")):
                 self.done(c, c.post(f"/packs/{slug}/promote", json={"name": "x", "register": False, **body}))
                 self.assertEqual((promote.call_args.kwargs["form"], promote.call_args.kwargs["register"]), (want, False))
-        with mock.patch.object(adapter, "export_strand", return_value={"path": "x"}) as export:
-            for body, want in (({}, "adapter"), ({"form": "full"}, "full")):
-                self.assertEqual(c.post("/strands/abc/adapter", json={"name": "x", **body}).status_code, 200)
-                self.assertEqual(export.call_args.args[-1], want)
+        with mock.patch.object(adapter, "export_strand", return_value={"path": "x"}) as export, \
+                mock.patch.object(type(self.E), "require", lambda E: None), mock.patch.object(strands.StrandStore, "get", lambda S, sid: {}):
+            self.assertEqual(c.post("/strands/abc/adapter", json={"name": "x"}).json(), {"path": "x"})
+            self.assertEqual(export.call_args.args[-1], "adapter")
+            for body, quant, ollama in (({}, None, False), ({"quant": "q4_k_m", "register": True}, "Q4_K_M", True)):
+                self.assertEqual(self.done(c, c.post("/strands/abc/adapter", json={"name": "x", "form": "full", **body})), {"path": "x"})
+                self.assertEqual((export.call_args.args[-1], export.call_args.kwargs["quant"], export.call_args.kwargs["register"]), ("full", quant, ollama))
+            self.assertIn("no size “tiny”", c.post("/strands/abc/adapter", json={"form": "full", "quant": "tiny"}).json()["error"])
 
 
 class ScoreTest(Env):

@@ -597,7 +597,9 @@ class OverHTTP(unittest.TestCase):
         self.assertEqual((v["examples"], v["problems"][0]["file"]), (0, "scan.pdf"))
         self.assertIn("scan or a picture", v["problems"][0]["why"])
         SJ.reader_settings(self.E, {"base_url": "https://api.example.com/v1", "model": "some-model"})
-        self.assertEqual(self.c.post("/data/pages", json={"paths": [str(pdf)]}).status_code, 403)
+        for path in ("/data/pages", "/strands/documents/pdf"):
+            r = self.c.post(path, json={"paths": [str(pdf)]})
+            self.assertEqual((r.status_code, "Nothing was sent" in r.text), (403, True), path)
         SJ.reader_settings(self.E, {"base_url": self.url + "/v1", "model": "gemma3:4b"})
         sid = self.job("/data/pages", paths=[str(pdf)], name="Scan")["id"]
         self.assertIn("25 Nm", self.ok(self.c.get(f"/data/{sid}"))["rows"][0]["document"])

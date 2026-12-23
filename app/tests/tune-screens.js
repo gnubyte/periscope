@@ -105,6 +105,16 @@ screens('Fine-tune', (open) => {
     await page.click('#tnTab-chats'); await o.has('.tn-pick', 'Movement for my platformer'); await page.check('[data-cap]'); await o.has('#tn1', '11 examples to learn from'); await o.fine('chats'); await planned(o); await page.click('[data-tn="start"]'); await page.waitForSelector('#tnAsk'); assert.equal(builds(o)[0].body.captures.length, 1); assert.deepEqual(builds(o)[0].body.sources, []);
   });
 
+  test('PDFs on the Strands page: a reader elsewhere gets them only after a yes', async (t) => {
+    const o = await open(t, { view: 'strands' }); if (!o) return; const { page } = o, sent = () => o.posts(/^\/strands\/documents\/pdf$/);
+    o.T.reader = { base_url: 'https://api.example.com/v1', model: 'big-reader', api_key: '', saved: true };
+    await page.evaluate(() => { window.periscope = { ...(window.periscope || {}), pickPdfs: async () => ['/home/me/Notes 2024.pdf'] }; return loadStrands(); });
+    await page.click('#addPdfs'); await o.has('.ws-modal', 'would be read by big-reader at api.example.com, which is not on this computer'); await o.has('.ws-modal', '“Notes 2024.pdf”');
+    await page.click('.ws-modal [data-ask="0"]'); await page.waitForTimeout(80); assert.equal(sent().length, 0, 'nothing was sent');
+    await page.click('#addPdfs'); await page.click('.ws-modal [data-ask="1"]'); await o.until(() => !document.querySelector('.ws-modal')); await page.waitForTimeout(150);
+    assert.deepEqual(sent().map((x) => (x.body || x.b || x[1]).allow_hosted), [true]);
+  });
+
   test('questions written from documents: by whom, and only with a yes when that is somewhere else', async (t) => {
     const far = { base_url: 'https://api.example.com/v1', model: 'big-reader', api_key: '', saved: true }, near = { ...far, base_url: 'http://127.0.0.1:11434/v1', model: 'qwen3-vl:8b' };
     const o = await open(t, { view: 'tune' }); if (!o) return; const { page } = o, again = async (r) => { o.T.reader = r; await page.evaluate(() => tnLoad()); };

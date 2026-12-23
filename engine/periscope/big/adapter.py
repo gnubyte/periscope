@@ -34,6 +34,7 @@ import shlex
 import struct
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -157,7 +158,11 @@ def write_merged(path, gf, deltas: dict, alpha: float, k: float = 1.0, progress=
     room_for(path, edited_gguf_size(gf, replaced), f"The new file ({path.name})")
     wrote = write_edited_gguf(gf, str(path), replaced, progress)
     return {"path": str(path), "bytes": wrote["bytes"], "tensors": list(deltas), "form": "full",
-            "command": f"llama-server -m {shlex.quote(str(path))} --port 8080 --jinja"}
+            "command": serve(path)}
+
+
+def serve(path) -> str:
+    return f"llama-server -m {shlex.quote(str(path))} --port 8080 --jinja"
 
 
 def read_gguf(path) -> dict:
@@ -476,7 +481,8 @@ def _mb(n: float) -> str:
 
 
 def slug(name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "strand"
+    plain = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c))         # "Müller": Muller
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", plain).strip("-.") or re.sub(r"[^\w.-]+", "-", name).strip("-.") or "strand"
 
 
 def write_bundle(folder, gf, deltas: dict, alpha: float, k: float = 1.0, name: str = "strand", peft: bool = False,
@@ -508,10 +514,11 @@ def write_bundle(folder, gf, deltas: dict, alpha: float, k: float = 1.0, name: s
 
 
 def export_strand(E, sid: str | None = None, folder=None, name: str | None = None, k: float | None = None,
-                  peft: bool = False, form: str = "adapter", progress=None) -> dict:
+                  peft: bool = False, form: str = "adapter", progress=None, quant: str | None = None, register: bool = False, job=None) -> dict:
     """Write a strand (by default the one that is live) of the model open in engine `E` as an adapter bundle, or with form
     "full" as a whole copy of the model's file with the strand built in (`write_merged`). `folder`: where (default: the project's
-    exports). `k`: strength (default: the one it is live with, else 1)."""
+    exports). `k`: strength (default: the one it is live with, else 1). For a full copy: `quant`, one of convert.SIZES, for all its
+    weights in that size (None or "same": as they are), and `register` to add it to Ollama. `job`: shown its progress, and stops it."""
     from .. import strand_jobs as SJ
     E.require()
     live = getattr(E, "strand_live", None) or {}
@@ -529,11 +536,36 @@ def export_strand(E, sid: str | None = None, folder=None, name: str | None = Non
     folder = folder or E.proj_dir() / "exports" / slug(name)
     base = (getattr(E, "model_info", None) or {}).get("path") or E.gf.paths[0]
     if form == "full":
-        out = write_merged(Path(folder).expanduser() / f"{slug(name)}.gguf", E.gf, store.load_delta(sid, key), float(fit["alpha"]), k, progress)
-        return {"strand": sid, "why": why, **out, "folder": str(Path(folder).expanduser()), "size": out["bytes"],
-                "text": f"Wrote {slug(name)}.gguf ({out['bytes'] / 1e9:.1f} GB): the whole model with “{s['name']}” built in."}
+        quant, deltas = E._quant(quant), store.load_delta(sid, key)
+        path = Path(folder).expanduser() / f"{slug(name)}{f'-{quant}' if quant else ''}.gguf"
+        if any(path.resolve() == Path(p).resolve() for p in E.gf.paths):
+            raise AdapterError("That is the file of the base model itself. Pick another name.")
+
+        def write(file, job):
+            def tell(done, total):
+                if job is not None:
+                    job.step(done / total, f"Writing {done / 1e9:.1f} of {total / 1e9:.1f} GB")
+                if progress is not None:
+                    progress(done, total)
+            return write_merged(file, E.gf, deltas, float(fit["alpha"]), k, tell)
+        if quant is None:
+            out = write(path, job)
+        else:
+            from .. import convert
+            whole = edited_gguf_size(E.gf, {n: None for n in deltas})
+            out = convert.write_smaller(path, quant, write, convert._dry([str(p) for p in E.gf.paths], quant)[0], whole, job)
+            out = {"path": str(path), "bytes": out["bytes"], "tensors": list(deltas), "form": "full", "command": serve(path), "quant": quant,
+                   "warning": out["warning"]}
+        if register:
+            if job is not None:
+                job.step(0.99, "Adding it to Ollama")
+            out.update(E._register(name, str(path), getattr(E, "model_info", None) or {}))
+        return {"strand": sid, "why": why, **out, "folder": str(path.parent), "size": out["bytes"],
+                "text": f"Wrote {path.name} ({out['bytes'] / 1e9:.1f} GB): the whole model with “{s['name']}” built in."}
     if form != "adapter":
         raise AdapterError(f"Unknown form “{form}”: adapter or full")
+    if E._quant(quant):
+        raise AdapterError("An adapter has no size to choose: it holds only what was learned. Save a full copy to pick one.")
     tr = fit.get("training") or {}
     facts = [f"Strand “{s['name']}” ({sid}), fitted on {fit['signature'].get('name')}, {len(fit['targets'])} matrices, "
              f"rank {fit['rank']}." + (f" Strength {k:g}." if k != 1 else "")]

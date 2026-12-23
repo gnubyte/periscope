@@ -717,6 +717,45 @@ class ServedTest(Case):
         r = self.c.post("/export", json={"name": "mine", "form": "adapter", "quant": "Q8_0"})
         self.assertIn("adapter has no size", r.text)
 
+    def test_save_what_was_taught_in_another_size(self):
+        """A strand built into a whole copy: at once in the size of the open model, or in a smaller one, and into Ollama."""
+        from periscope.big import adapter
+        self.open(str(ready("F16", self.dir)))
+        name = "blk.1.ffn_down.weight"
+        n_in, n_out = (int(n) for n in self.E.gf.tensors[name].shape)
+        r = np.random.default_rng(1)
+        d = {name: (r.standard_normal((4, n_in)).astype(np.float32) * .1, r.standard_normal((n_out, 4)).astype(np.float32) * .1)}
+        lora = adapter.write_bundle(self.dir / "in", self.E.gf, d, 4.0, name="Café")
+        sid = self.c.post("/strands/import", json={"path": lora["path"]}).json()["id"]
+        save = lambda **b: self.wait(self.c.post(f"/strands/{sid}/adapter", json={"name": "Café", "form": "full", **b}))   # noqa: E731
+        j = save()
+        self.assertIsNone(j["error"])
+        same = j["result"]
+        self.assertEqual((Path(same["path"]).name, "quant" in same), ("Cafe.gguf", False))
+        changed = lambda a, b: [n for n in a if np.asarray(a[n].data).tobytes() != np.asarray(b[n].data).tobytes()]        # noqa: E731
+        self.assertEqual(changed(tensors(str(self.E.gf.paths[0])), tensors(same["path"])), [name])
+        with mock.patch("periscope.engine.ollama_program", lambda: "ollama"), \
+                mock.patch("periscope.engine.ollama_create", return_value="success") as create:
+            j = save(quant="Q4_K_M", register=True)
+        self.assertIsNone(j["error"])
+        small = j["result"]
+        self.assertEqual((Path(small["path"]).name, small["quant"], small["warning"], small["ollama"]), ("Cafe-Q4_K_M.gguf", "Q4_K_M", None, "Café"))
+        self.assertEqual(create.call_args.args[:2], ("Café", small["path"]))
+        self.assertLess(small["bytes"], same["bytes"] / 2)
+        self.assertEqual(changed(tensors(C.quantize(same["path"], self.dir / "whole.gguf", "Q4_K_M")["path"]), tensors(small["path"])), [])
+        self.assertEqual(sorted(p.name for p in Path(small["path"]).parent.iterdir()), ["Cafe-Q4_K_M.gguf", "Cafe.gguf"])
+        r = self.c.post(f"/strands/{sid}/adapter", json={"quant": "Q8_0"})
+        self.assertIn("adapter has no size", r.text)
+
+    def test_no_model_is_closed_while_it_is_taught(self):
+        self.open(str(ready("F16", self.dir)))
+        go = threading.Event()
+        self.addCleanup(go.set)
+        self.E.run_job("strand", lambda job: go.wait(60))
+        r = self.c.post("/load", json={"name": "small", "path": str(ready("Q4_K_M", self.dir))})
+        self.assertIn("is being trained", r.text)
+        go.set()
+
     def edit(self, name):
         return {"op": "scale", "tensor": name, "k": 4.0, "axis": "y", "idx": [3, 7]}
 

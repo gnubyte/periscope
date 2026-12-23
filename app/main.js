@@ -8,7 +8,7 @@
 // PERISCOPE_ENGINE_MODE=source forces (2), which is how the first-run setup is tested on macOS.
 // The engine finds its graph helper (periscope-graph, engine/native) by itself: next to the frozen engine, or in
 // native/build of the engine's source. The downloads contain it; a source checkout has to build it once.
-const { app, BrowserWindow, dialog, shell, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, shell, ipcMain, powerSaveBlocker } = require('electron');
 const { spawn, execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -226,7 +226,18 @@ app.whenReady().then(async () => {
     return;
   }
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'), { query: { port: String(enginePort), platform: process.platform } });
+  setInterval(stayAwake, 15000);
 });
+
+// A computer that goes to sleep breaks off a download and stops a training for the night, so it is kept awake while the engine
+// is at work (the screen may turn off).
+let awake = null;
+async function stayAwake() {
+  let busy = false;
+  try { busy = !!(await (await fetch(`http://127.0.0.1:${enginePort}/busy`, { signal: AbortSignal.timeout(5000) })).json()).busy; } catch (e) { busy = e.name === 'TimeoutError'; }   // (no answer at all: it is computing)
+  if (busy && awake == null) awake = powerSaveBlocker.start('prevent-app-suspension');
+  else if (!busy && awake != null) { powerSaveBlocker.stop(awake); awake = null; }
+}
 
 function stopEngine() { if (engine && !engine.killed) { try { engine.kill(); } catch (_) {} } }
 app.on('before-quit', () => { app.isQuitting = true; stopEngine(); });

@@ -970,6 +970,7 @@ class Routes(Base):
             m = self.ok(c.get("/hub/model", params={"source": "hf", "repo": "acme/Tiny-GGUF"}))
             c1 = next(x for x in m["choices"] if x["id"] == "F32")
             self.assertEqual((c1["supported"], c1["fits"], c1["have"], c1["n_params"] > 10000), (True, "memory", False, True))
+            self.assertEqual(self.ok(c.get("/busy")), {"busy": False})
             did = self.ok(c.post("/hub/download", json={"source": "hf", "repo": "acme/Tiny-GGUF", "choice": "F32", "open": True}))["id"]
             d = until(lambda: (d := self.state(did))["state"] in ("done", "failed") and d)
             self.assertEqual(d["error"], None)
@@ -1005,6 +1006,7 @@ class Routes(Base):
         with self.client as c:
             did = self.ok(c.post("/hub/download", json={"repo": "acme/Tiny-GGUF", "choice": "Q8_0"}))["id"]
             until(lambda: self.state(did)["done"] > 1 << 18)
+            self.assertEqual(self.ok(c.get("/busy")), {"busy": True})             # the app keeps the computer awake
         file = self.data / "downloads" / f"{did}.json"
         self.assertEqual(state(file)["state"], "running")
         self.stub.speed = None

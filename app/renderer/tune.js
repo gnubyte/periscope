@@ -207,8 +207,8 @@ async function tnRowDo(what, row, value) {
   try { await api(`/data/${encodeURIComponent(v.id)}/rows`, what === 'remove' ? { remove: [row] } : what === 'add' ? { add: [value] } : { change: { [row]: value } }); await tnLoad(); tnView(v.id, what === 'add' ? Math.max(0, Math.floor(v.total / 20) * 20) : Math.min(v.at, Math.max(0, v.total - 2))); } catch (e) { toast(e.message, true); }
 }
 // Text a model has to read or write goes to the reader: on this computer without asking, anywhere else only with a yes.
-async function tnMay(what, name) {
-  const T = tnState(), rd = (((T.all || {}).settings || {}).reader) || {}, pv = wsReaderPrivacy(rd);
+async function tnMay(what, name, reader) {
+  const T = tnState(), rd = reader || (((T.all || {}).settings || {}).reader) || {}, pv = wsReaderPrivacy(rd);
   if (!rd.model) { toast(`No model is set to ${what} yet. Pick one under Workshop ▸ Helpers`, true); return null; }
   if (!pv.local && !(await tnSure('Send these pages away?', `${what === 'read pictures' ? 'The pages would be read' : 'The questions would be written'} by <b>${esc(rd.model)}</b> at <b>${esc(pv.host || pv.url)}</b>, which is not on this computer. ${what === 'read pictures' ? 'Pictures of the pages' : 'The text'} of “${esc(name)}” would be sent there.`, 'Send them'))) return null;
   return pv.local ? {} : { allow_hosted: true };

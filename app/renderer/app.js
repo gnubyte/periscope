@@ -1959,7 +1959,9 @@ const strands = {
       if (t.id === 'addPdfs') {
         const paths = window.periscope && window.periscope.pickPdfs ? await window.periscope.pickPdfs() : (prompt('PDF paths (separate with ;):') || '').split(';').map((x) => x.trim()).filter(Boolean);
         if (!paths || !paths.length) return;
-        runJob(api('/strands/documents/pdf', { paths, qa_per_page: $('#rdQa') && !$('#rdQa').checked ? 0 : 3 }), 'Reading PDFs', async (j) => { if (j.result) S.strandPick.sources.add(j.result.id); await reload(); });
+        const rd = (S.strands.settings || {}).reader || {}, qa = $('#rdQa') && !$('#rdQa').checked ? 0 : 3;
+        const may = rd.model ? await tnMay('read pictures', paths.map((p) => p.split(/[\\/]/).pop()).join(', '), rd) : {}; if (!may) return;
+        runJob(api('/strands/documents/pdf', { paths, qa_per_page: qa, ...may }), 'Reading PDFs', async (j) => { if (j.result) S.strandPick.sources.add(j.result.id); await reload(); });
         return;
       }
       const ds = t.closest('[data-del-src]'); if (ds) { e.preventDefault(); await api(`/strands/documents/${ds.dataset.delSrc}/delete`, {}); S.strandPick.sources.delete(ds.dataset.delSrc); return reload(); }
