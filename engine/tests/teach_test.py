@@ -200,6 +200,7 @@ class UntilItHasLearned(Case):
         self.assertEqual(f(falling[:20], 20, 25, 1, 0.1), 5, "never more than there may be")
         self.assertEqual(f([2.0] * 20, 20, 100, 1, 0.1), 80)
         self.assertEqual(f(falling[:20], 20, 100, 1, None), 80)
+        self.assertEqual(f(falling[:at], at, 100, 1, 0.1), 0, "it is there")
 
     def test_it_ends_by_itself_and_says_why(self):
         m, rep, job = self.open("qwen4"), {}, Job()
@@ -358,7 +359,7 @@ class Plan(Case):
         style = [chat(q, "Short: yes.") for q in st.EVERYDAY]
         self.assertEqual((st.own_questions(style), len(st.own_questions(style, always=True))), ([], st.OWN))
         self.assertEqual(st.settings(None, [9] * 24, {"batch": 8}, examples=style)["own"], 0)
-        self.assertEqual(st.settings(None, [9] * 4, {"batch": 4}, examples=about)["own"], 1)
+        self.assertEqual(st.settings(None, [9] * 4, {"batch": 4}, examples=about)["own"], 2)
         self.assertEqual(len(st.own_questions([{"kind": "doc", "text": "x"}])), st.OWN)
 
     def test_holding_out(self):

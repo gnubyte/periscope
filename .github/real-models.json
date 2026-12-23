@@ -1,4 +1,5 @@
 [
-  {"os": "ubuntu-latest", "models": "ai/qwen4:35b-a3b-q4_K_M", "minutes": 300, "steps": 0},
+  {"os": "macos-15", "models": "ai/qwen4:35b-a3b-q4_K_M", "minutes": 350, "room": true, "steps": 12, "compare": 0},
+  {"os": "macos-15", "models": "ai/glm-5.3-flash:iq1_S", "minutes": 350, "room": true, "steps": 3, "compare": 0},
   {"os": "macos-15", "models": "ai/glm-5.3-flash:iq1_S", "minutes": 350, "room": true, "steps": 0}
 ]

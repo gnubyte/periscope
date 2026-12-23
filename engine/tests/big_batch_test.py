@@ -392,6 +392,42 @@ class Both:
         self.assertEqual(m.store._lent, 0)
 
     # ---------------------------------------------------------------- the drive, the GPU
+    def test_out_of_memory_is_tried_again_with_less(self):
+        """An answer in several pieces: what memory was too small for is done again, with less kept, and says the same."""
+        full = "MPS command buffer execution failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)."
+        ids, cont = text(40, 1), text(5, 2)
+        m = self.m
+        st, rec = m.new_state(), Recorder(m.L)
+        want = [m.forward(ids, st, rec, logits_for="all")[0], m.forward(cont, st, rec, logits_for="all")[0], st, rec]
+        m = self.open(budget=2 * GB)
+        real, seen, enough = m._pass, [], 0.6 * GB
+
+        def tight(texts, grad):
+            seen.append(m.store.budget)
+            x = real(texts, grad)                                       # (the states and the recorder have been written to by now)
+            if m.store.budget > enough:
+                raise torch.OutOfMemoryError(full)
+            return x
+        with patch.object(m, "_pass", tight):
+            st, rec, looks = m.new_state(), Recorder(m.L), []
+            got = [m.forward(ids, st, rec, logits_for="all", hooks={"streams": lambda l, x: looks.append(l)})[0],
+                   m.forward(cont, st, rec, logits_for="all")[0], st, rec]
+            self.near(got, want)
+            self.assertEqual(seen, [2 * GB, 1 * GB, .5 * GB, .5 * GB], "what fits is remembered")
+            with self.assertRaises(torch.OutOfMemoryError):             # a training makes room itself
+                enough = 0
+                with torch.enable_grad():
+                    m._run([ids], None, [None], [[]], ["all"], [None])
+            before, seen[:] = flat(st), []
+            for hooks in ({"streams": lambda l, x: None}, {"ffn": lambda l, x: None}):
+                with self.assertRaisesRegex(RuntimeError, "There isn't enough free memory on this computer for this.*Insufficient Memory"):
+                    m.forward(cont, st, rec, hooks=hooks)
+                self.near(flat(st), before, 0)
+            self.assertEqual(seen, [.5 * GB] + [memory.FLOOR] * 3, "a hook that adds up what it sees isn't called twice")
+        with patch.object(m, "_pass", side_effect=RuntimeError("the drive is gone")) as p, self.assertRaisesRegex(RuntimeError, "drive is gone"):
+            m.forward(cont, st, rec)
+        self.assertEqual(p.call_count, 1)
+
     def test_reading_ahead_hides_the_shorter_of_the_two(self):
         """On a slow drive and with slow computing (both slept away, one reader of the drive at a time), a first pass takes
         about as long as the longer one, not as both together. (The best of three tries counts: a computer busy with something

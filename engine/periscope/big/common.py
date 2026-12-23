@@ -700,7 +700,33 @@ class BigModel:
                         [range(s - 1, len(ids) - 1) for ids, s in zip(batch, starts)], hooks or [None] * n, targets)
         return [lp for lp, _ in got]
 
-    def _run(self, batch, states, recs, ivs, want, hooks, targets=None):
+    def _run(self, batch, *how):
+        """`_run_once`, which leaves everything as it was when it fails. When it ran out of memory it is tried again, with
+        less at a time and less of the model kept there. Not with gradients (a training makes its own room: strands.Room),
+        and not under a hook that adds up what it sees."""
+        from ..strands import _empty, _settle, out_of_memory
+        left = 0 if any(set(h or ()) - {"streams"} for h in how[4]) else 3
+        while True:
+            try:
+                got = self._run_once(batch, *how)
+                if not torch.is_grad_enabled():
+                    _settle(self)
+                return got
+            except Exception as e:
+                if torch.is_grad_enabled() or not out_of_memory(e):
+                    raise
+                said = str(e) or "out of memory"
+            _empty(self)                                                # (here, where the failed pass's own frames are gone)
+            if not left:
+                raise RuntimeError("There isn't enough free memory on this computer for this, though Periscope keeps only "
+                                   f"{self.store.budget / 1e9:.1f} GB of the model there. Close other programs, or ask something "
+                                   f"shorter. (What the computer said: {said[:200]})")
+            left = left - 1 if self.store.budget > memory.FLOOR else 0  # (once more: another program may have had it just then)
+            known = self.__dict__.setdefault("ran_out", {})
+            known["budget"] = self.store.budget = min(self.store.budget, max(memory.FLOOR, self.store.budget / 2))
+            known[False] = max(self.span, min(known.get(False, float("inf")), sum(map(len, batch))) / 2)
+
+    def _run_once(self, batch, states, recs, ivs, want, hooks, targets=None):
         batch = [[int(i) for i in ids] for ids in batch]
         if not batch:
             return []
@@ -719,7 +745,8 @@ class BigModel:
                 raise IndexError(f"Logits were asked for position {min(w) if min(w) < 0 else max(w)} of a text of {len(ids)} tokens.")
         got = [([], [], []) for _ in batch]                                       # logits, for which of `asked`, streams' mean
         limit = float("inf") if grad or any(hooks) else \
-            max(self.span, min(PASS // (4 * self.hc * self.D), self.batch_tokens()))
+            int(max(self.span, min(PASS // (4 * self.hc * self.D), self.batch_tokens(),
+                                   self.__dict__.get("ran_out", {}).get(False, float("inf")))))
         try:
             for job in self._cut([len(ids) for ids in batch], limit):
                 texts, at = [], 0

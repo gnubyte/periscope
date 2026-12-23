@@ -894,7 +894,7 @@ def settings(model, sizes: list[int], cfg: dict | None = None, most: int | None 
         out["steps"] = math.ceil(out["rounds"] * turn if "rounds" in asked or until != "learned" else
                                  min(max(limit, turn if whole else 0), max(least, out["rounds"] * turn)))
     if out["own"] is None:
-        out["own"] = math.ceil(out["batch"] / 4) if own_questions(examples) else 0
+        out["own"] = math.ceil(out["batch"] / 2) if own_questions(examples) else 0
     if out["warmup"] is None:
         out["warmup"] = max(2, round(out["steps"] * 0.05))
     if out["eval_every"] is None:
@@ -1357,7 +1357,9 @@ def _steps_left(left: list[float], step: int, steps: int, turn: int, enough: flo
     if not enough or len(left) < 2 * w:
         return rest
     before, now = sum(left[-2 * w:-w]) / w, sum(left[-w:]) / w
-    if not enough < now < before:
+    if now <= enough:
+        return 0
+    if now >= before:
         return rest
     return min(rest, max(1, math.ceil(w * math.log(now / enough) / math.log(before / now))))
 

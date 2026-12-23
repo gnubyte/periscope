@@ -159,6 +159,7 @@ def compare(path: Path) -> bool:
             m, used = e.require(), "graph" if e.general else "own"
             got[f"periscope ({used})"] = m.forward(ids, m.new_state(), logits_for="all")[0].float().cpu().reshape(len(ids), -1)
             e.close_model()
+            del m                                      # (it holds the weights on the GPU: the next engine needs the room)
     width = got["llama.cpp"].shape[1]
     names, logs = list(got), [x[:, :width].double().log_softmax(-1) for x in got.values()]
     loss = [float(-x[:-1][range(len(ids) - 1), ids[1:]].mean()) for x in logs]
