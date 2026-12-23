@@ -1,0 +1,74 @@
+# Real models, downloaded and used as the app uses them: engine/tests/real_models.py. They take disk and time, so this runs only
+# when .github/real-models.json changes, or by hand. Each entry of the list is one computer.
+name: Real models
+
+on:
+  push:
+    paths: ['.github/real-models.json']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  list:
+    name: What to run
+    runs-on: ubuntu-latest
+    outputs:
+      runs: ${{ steps.read.outputs.runs }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        run: echo "runs=$(jq -c . .github/real-models.json)" >> "$GITHUB_OUTPUT"
+
+  model:
+    name: ${{ matrix.run.models }} on ${{ matrix.run.os }}
+    needs: list
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(needs.list.outputs.runs) }}
+    runs-on: ${{ matrix.run.os }}
+    timeout-minutes: ${{ matrix.run.minutes }}
+    env:
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Make room
+        run: |
+          df -h / | tail -1
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+              /usr/share/swift /usr/local/share/powershell /usr/share/miniconda /opt/az /opt/google /opt/microsoft
+            sudo docker image prune -af > /dev/null 2>&1 || true
+          elif [ "${{ matrix.run.room }}" = true ]; then
+            sudo rm -rf ~/Library/Android /usr/local/share/dotnet ~/.dotnet
+            for x in /Applications/Xcode_*.app; do [ "$(readlink -f /Applications/Xcode.app)" = "$x" ] || sudo rm -rf "$x"; done
+            sudo rm -rf /Library/Developer/CoreSimulator/Images /Library/Developer/CoreSimulator/Volumes 2> /dev/null || true
+          fi
+          df -h / | tail -1
+          if [ "$RUNNER_OS" = Linux ]; then free -g; nproc; else sysctl hw.memsize hw.ncpu; fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: engine/requirements.txt
+
+      - name: Install the engine's packages
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then python -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu; fi
+          python -m pip install -q -r engine/requirements.txt cmake
+
+      - name: Build the graph helper
+        run: python engine/native/build.py
+
+      - name: Run them
+        working-directory: engine
+        env:
+          STEPS: ${{ matrix.run.steps }}
+          COMPARE: ${{ matrix.run.compare }}
+        run: python tests/real_models.py ${{ matrix.run.models }}
