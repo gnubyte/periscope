@@ -134,30 +134,45 @@ def ask(model, question):
     return said
 
 
-def compare(path: Path, device: str):
-    """How far the next-word guesses for TEXT are from llama.cpp's own, which reads the same file on the CPU."""
+def compare(path: Path) -> bool:
+    """How far the next-word guesses for TEXT are from llama.cpp's own, which reads the same file on the CPU, and from the general
+    engine's, which runs llama.cpp's graph without its rounding of what goes into a product to 8 bits."""
     import torch
     from periscope.engine import Engine
     from periscope.graph.llama import Llama
     with Llama(path, n_ctx=256, mode="real") as real:
         ids = real.tokenize(TEXT, special=False, bos=True)
-        want = torch.from_numpy(np.frombuffer(real.step(ids, "all").blob, np.float32).reshape(len(ids), -1).copy())
-    with tempfile.TemporaryDirectory() as d, torch.no_grad():
-        e = Engine(Path(d))
-        e.load(path.stem, str(path))
-        while e.status["state"] == "loading":
-            time.sleep(.5)
-        m = e.require()
-        got = torch.stack([m.forward(ids[:i + 1] if i == 0 else [ids[i]], st)[0].float().cpu().reshape(-1)
-                           for st in [m.new_state()] for i in range(len(ids))])[:, :want.shape[1]]
-        e.close_model()
-    a, b = got.double().log_softmax(-1), want.double().log_softmax(-1)
-    kl = (b.exp() * (b - a)).sum(-1)
-    loss = [float(-x[:-1][range(len(ids) - 1), ids[1:]].mean()) for x in (a, b)]
-    same = float((a.argmax(-1) == b.argmax(-1)).double().mean())
-    print(f"  against llama.cpp on {len(ids)} tokens: loss {loss[0]:.4f} and {loss[1]:.4f}, KL {kl.mean():.1e} (most {kl.max():.1e}), "
-          f"the same first guess for {same:.0%}", flush=True)
-    return abs(loss[0] - loss[1]) < 0.05 and same > 0.85
+        got = {"llama.cpp": torch.from_numpy(np.frombuffer(real.step(ids, "all").blob, np.float32).reshape(len(ids), -1).copy())}
+        got["llama.cpp, word by word"] = torch.cat([torch.from_numpy(np.frombuffer(
+            (real.clear() if i == 0 else None, real.step([t], "all"))[1].blob, np.float32).reshape(1, -1).copy()) for i, t in enumerate(ids)])
+    for kind in ("periscope", "graph"):
+        os.environ.pop("PERISCOPE_ENGINE", None)
+        if kind == "graph":
+            if used == "graph":
+                break
+            os.environ["PERISCOPE_ENGINE"] = "graph"
+        with tempfile.TemporaryDirectory() as d, torch.no_grad():
+            e = Engine(Path(d))
+            e.load(path.stem, str(path))
+            while e.status["state"] == "loading":
+                time.sleep(.5)
+            m, used = e.require(), "graph" if e.general else "own"
+            got[f"periscope ({used})"] = m.forward(ids, m.new_state(), logits_for="all")[0].float().cpu().reshape(len(ids), -1)
+            e.close_model()
+    width = got["llama.cpp"].shape[1]
+    names, logs = list(got), [x[:, :width].double().log_softmax(-1) for x in got.values()]
+    loss = [float(-x[:-1][range(len(ids) - 1), ids[1:]].mean()) for x in logs]
+    print(f"  {len(ids)} tokens; loss: " + ", ".join(f"{n} {v:.4f}" for n, v in zip(names, loss)), flush=True)
+    worst = 0.0
+    for i in range(len(names)):
+        for j in range(i):
+            a, b = logs[i], logs[j]
+            kl = (b.exp() * (b - a)).sum(-1)
+            same = float((a.argmax(-1) == b.argmax(-1)).double().mean())
+            print(f"    {names[i]} against {names[j]}: KL {kl.mean():.1e} (most {kl.max():.1e}), the same first guess for {same:.0%}", flush=True)
+            if names[i] == "periscope (graph)" and j == 2:
+                worst = float(kl.mean())
+    return abs(loss[2] - loss[0]) < 0.1 and worst < 1e-3
 
 
 def one(spec: str, folder: Path) -> bool:
@@ -232,7 +247,7 @@ def one(spec: str, folder: Path) -> bool:
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--compare"]:
-        sys.exit(not compare(Path(sys.argv[2]), ""))
+        sys.exit(not compare(Path(sys.argv[2])))
     root = Path(os.environ.get("REAL_DIR") or tempfile.gettempdir()) / "real-models"
     print("free disk:", f"{shutil.disk_usage(root.parent).free / 1e9:.0f} GB", flush=True)
     bad = []

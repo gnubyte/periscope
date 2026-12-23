@@ -2320,6 +2320,14 @@ from . import openai_api  # noqa: E402
 app.include_router(openai_api.router)
 openai_api.bind(lambda: E)
 
+# Models from the outside, a person's own data, and other kinds of model files: each in a file of its own, which gets the engine
+# through bind() as openai_api does.
+from . import routes_convert, routes_data, routes_hub  # noqa: E402
+
+for _part in (routes_hub, routes_data, routes_convert):
+    app.include_router(_part.router)
+    _part.bind(lambda: E)
+
 
 # ---------------------------------------------------------------------------------------------- discovery file
 DISCOVERY_VERSION = 1
