@@ -571,6 +571,11 @@ class GGUFFile:
             self._idx = {t.name: t for t in self.reader.tensors}
         return self._idx
 
+    def close(self):
+        """Let go of the memory map: on Windows a file can't be deleted or replaced as long as it is mapped. (It is unmapped
+        once no slice taken from `raw` is still alive.)"""
+        self.tensors, self._idx, self.reader = {}, {}, None
+
     def field(self, key: str):
         return self.reader.fields[key].contents()
 
@@ -860,6 +865,14 @@ class _Writer(GGUFWriter):
         return super()._pack_val(val, vtype, add_vtype, sub_type)
 
 
+def item_type(f) -> GGUFValueType | None:
+    """The type of a metadata list's items; None for anything but a list. gguf's reader takes it from the first item, so for an
+    empty list it is looked up in the file: llama.cpp refuses a model whose empty list of texts is said to hold numbers."""
+    if f.types[0] != GGUFValueType.ARRAY:
+        return None
+    return f.types[1] if len(f.types) > 1 else GGUFValueType(int(f.parts[-2][0]))         # (before the list's length)
+
+
 STACK_8BIT = 1 << 29        # weights: a stack of experts with at least this many is stored as 8-bit numbers when edited
 
 
@@ -928,9 +941,7 @@ def write_edited_gguf(src, out_path: str, replaced: dict, progress=None) -> dict
     for f in whole.fields.values():
         if f.name == "general.architecture" or f.name.startswith(("GGUF.", "split.")):
             continue
-        vtype = f.types[0]
-        sub = (f.types[1] if len(f.types) > 1 else GGUFValueType.INT32) if vtype == GGUFValueType.ARRAY else None
-        w.add_key_value(f.name, f.contents(), vtype, sub_type=sub)
+        w.add_key_value(f.name, f.contents(), f.types[0], sub_type=item_type(f))
     todo, total = [], 0
     for name, t in src.tensors.items():
         at = src.where(name)
@@ -1016,6 +1027,23 @@ def room_for(path, need: int, what: str = "The new file") -> int:
     return free
 
 
+# Where Ollama's installers put its program. An app started from the Mac's Dock doesn't look in the first three: they are
+# only on the PATH of a terminal.
+_OLLAMA_PLACES = ("/usr/local/bin", "/opt/homebrew/bin", "/Applications/Ollama.app/Contents/Resources",
+                  "~/Applications/Ollama.app/Contents/Resources", "~/.local/bin", "%LOCALAPPDATA%/Programs/Ollama")
+NO_OLLAMA = "Ollama isn't on this computer, so the new model wasn't added to it"
+
+
+def ollama_program() -> str | None:
+    """Ollama's command line, or None where it isn't installed."""
+    found = shutil.which("ollama")
+    for d in _OLLAMA_PLACES if not found else ():
+        p = Path(os.path.expandvars(os.path.expanduser(d))) / ("ollama.exe" if os.name == "nt" else "ollama")
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return found
+
+
 def ollama_create(name: str, gguf_path: str, renderer: str | None, parser: str | None, params: str,
                   template: str | None = None, system: str | None = None) -> str:
     """Register a GGUF with Ollama as a new model via the CLI (works for local file paths).
@@ -1036,9 +1064,13 @@ def ollama_create(name: str, gguf_path: str, renderer: str | None, parser: str |
             lines.append(f"PARAMETER {k} {v.strip()}")
     mf = Path(gguf_path).with_suffix(".Modelfile")
     mf.write_text("\n".join(lines) + "\n")
-    p = subprocess.run(["ollama", "create", name, "-f", str(mf)], capture_output=True, text=True, timeout=1800)
+    program = ollama_program()
+    if program is None:
+        raise RuntimeError(f"{NO_OLLAMA}. The file is finished: {gguf_path}")
+    p = subprocess.run([program, "create", name, "-f", str(mf)], capture_output=True, text=True, timeout=1800)
     if p.returncode != 0:
-        raise RuntimeError(p.stderr.strip() or p.stdout.strip())
+        raise RuntimeError(f"The new file is finished ({gguf_path}), but Ollama didn't take it: "
+                           f"{p.stderr.strip() or p.stdout.strip() or f'it ended with code {p.returncode}'}")
     return p.stdout.strip()
 
 
@@ -1202,12 +1234,16 @@ def gguf_file_info(path: str) -> dict:
                     "silent": _silent(h["meta"]),
                     "_params": h.get("params"), "_stated": f("general.parameter_count"), "_kinds": h.get("kinds") or {},
                     "_split": f("split.count") or 1}
-            if h.get("cut"):
+            if not h["meta"]:
+                info["error"] = (f"{os.path.basename(path)} isn’t a GGUF model, whatever its name says. Download it again: a failed "
+                                 "download can leave an empty file or a web page in its place.")
+            elif h.get("cut"):
                 info["error"] = (f"{os.path.basename(path)} is cut short: it ends inside its list of weights. Download or "
                                  "copy it again.")
             elif h.get("end") and st.st_size < h["end"]:
-                info["error"] = (f"{os.path.basename(path)} is cut short: it should be {h['end'] / 1e9:.2f} GB and is "
-                                 f"{st.st_size / 1e9:.2f} GB. Download or copy it again.")
+                gone = (h["end"] - st.st_size) / h["end"]
+                info["error"] = (f"{os.path.basename(path)} is cut short: {f'{gone:.0%}' if gone >= 0.01 else 'less than 1%'} of it "
+                                 "is missing. Download or copy it again.")
         except Exception as e:
             why = "it is damaged or cut short" if isinstance(e, _CutShort) else e.__class__.__name__
             info = {"error": f"Not a readable GGUF file ({why})"}
@@ -1229,6 +1265,7 @@ def _model_facts(parts: list[str], missing: list[str] = (), named: str = "") -> 
     n_params                 how many weights it has. `n_params_from` says how that is known: "shapes" (every tensor of
                              every part counted), "metadata" (general.parameter_count), "label" (the 35B of its name)
                              or "estimate" (parts are missing: as many weights in each as in those that are there)
+    empty                    True where there are no weights in it at all (only a vocabulary)
     silent                   None, or what it does instead of writing text word by word (see `_silent`)
     mem_need                 bytes to hold all of it as 8-bit numbers, a tenth added for working room. A model that is
                              read from disk piece by piece needs far less
@@ -1260,6 +1297,8 @@ def _model_facts(parts: list[str], missing: list[str] = (), named: str = "") -> 
     else:
         n, how = (counted * count // len(parts), "estimate") if counted else (None, None)
     facts["n_params"], facts["n_params_from"] = n, how
+    if not counted and len(parts) == count and all(i.get("_params") == 0 for i in infos):
+        facts["empty"] = True
     if n and (not label or product and not 0.5 < said / n < 2):
         facts["parameter_size"] = _human(n)
     kinds: dict = {}

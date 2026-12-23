@@ -257,10 +257,16 @@ class Loading(Env):
         # a file whose weights are not all there: the error says so, nothing stays open, and the next one loads
         t = G.tiny_tensors()
         del t["blk.3.ffn_down_exps.weight"]
-        st = self.load(G.write_tiny_glm(str(self.dir / "bad.gguf"), t), ok=False)
-        self.assertIn("no weights called “blk.3" if GRAPH else "incomplete: it holds no “blk.3.ffn_down_exps.weight”", st["msg"])
+        bad = G.write_tiny_glm(str(self.dir / "bad.gguf"), t)
+        if GRAPH:                                    # llama.cpp says it before the open model has to go, which stays open
+            self.fails("/load", {"name": "x", "path": bad}, "no weights called “blk.3")
+            self.assertEqual(self.get("/status")["path"], str(self.dir / "g.gguf"))
+            self.assertTrue(self.post("/trace", {"prompt": "Hi", "max_new": 2})["text"])
+        else:
+            st = self.load(bad, ok=False)
+            self.assertIn("incomplete: it holds no “blk.3.ffn_down_exps.weight”", st["msg"])
+            self.post("/trace", {"prompt": "Hi"}, 400)
         self.assertNotIn("bad.gguf", self.files())
-        self.post("/trace", {"prompt": "Hi"}, 400)
         self.load(q)
         self.assertTrue(self.post("/trace", {"prompt": "Hi", "max_new": 2})["text"])
         until = time.time() + 5

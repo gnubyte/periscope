@@ -728,10 +728,28 @@ class Trouble(Case):
             m.tokenize("hello")
         self.assertTrue(gone(pid))
         self.assertTrue(m.tokenize("hello"))
-        os.kill(m._proc.pid, signal.SIGKILL)
+        said = m.tokenize("hello")
+
+        def end():
+            os.kill(m._proc.pid, signal.SIGKILL)
+            m._proc.wait()
+        end()                                                              # as macOS ends idle programs when memory is short
+        self.assertEqual(m.tokenize("hello"), said)
+        end()
+        self.assertEqual(m.step([1, 2]).pos, 0)                            # nothing was read: nothing is lost
+        end()
         with self.fails("memory ran out"):
-            m.tokenize("hello")
-        self.assertTrue(m.tokenize("hello"))
+            m.step([3])
+        self.assertTrue(m.lost)
+        m.clear()
+        m.step([1, 2])
+        end()
+        self.assertEqual(m.tokenize("hello"), said)                        # and the text it had read isn't taken for read
+        self.assertTrue(m.alive and m.lost)
+        with self.fails("read again from its start"):
+            m.step([3])
+        m.clear()
+        self.assertEqual((m.lost, m.step([1, 2]).pos), (False, 0))
 
     @unittest.skipUnless(POSIX, "asks ps")
     def test_nothing_stays_behind(self):

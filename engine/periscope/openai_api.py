@@ -2,11 +2,14 @@
 Periscope's own scorecards, Vision, a script — can ask it questions, with or without a strand.
 
     GET  /v1/models              -> the loaded model, and "<model>@compiled" while a strand is live
-    POST /v1/chat/completions    -> {model, messages, max_tokens, temperature, stop, stream, stream_options}
+    POST /v1/chat/completions    -> {model, messages, max_tokens, temperature, stop, stream, stream_options,
+                                     chat_template_kwargs: {"enable_thinking": true}}
 
 Asking for "<model>" answers with every live strand switched off for that request (the base model); asking for
 "<model>@compiled" answers with them on. Either way the strands are put back as they were afterwards. The chat is
-written in the model's own format (strands.render_dialog), and generation stops at the model's end-of-turn tokens.
+written in the model's own format (strands.render_dialog), and generation stops at the model's end-of-turn tokens. Models are
+asked to answer without thinking first, unless the request says so (as llama-server takes it); what one thinks all the same comes
+apart from the answer, as "reasoning_content".
 
 A model read piece by piece from its file can take seconds per token and minutes for a long prompt, and clients give up
 on a connection that says nothing for that long. So something is sent every few seconds whatever the model is doing: a
@@ -135,14 +138,60 @@ class _Text:
         return ready
 
 
+class _Thoughts:
+    """Tells what a model thinks before it answers from the answer: pieces of text in, ("thought" or "text", piece) out. The
+    marks around both are left out. They are those of the model's own template (graph/llama.py's `Chat`); the families whose
+    format is written out here are asked not to think, so all they say is the answer."""
+
+    def __init__(self, tok, prompt: str = ""):
+        chat = getattr(tok, "chat", None)
+        self.opens, self.closes, self.then = getattr(chat, "thinking", None) or ("", "", "")
+        self.before = [self.opens, self.then, st._before_answer(tok).strip()] if hasattr(chat, "dialog") else []
+        self.at = "thought" if self.opens and prompt.rstrip().endswith(self.opens) else "start"
+        self.held, self.begun = "", self.at == "start"        # `begun`: spaces count (behind a mark they belong to it)
+
+    def add(self, piece: str, last: bool = False) -> list[tuple[str, str]]:
+        self.held, out = self.held + piece, []
+        while self.held:
+            if self.at == "thought":
+                i = self.held.find(self.closes)
+                part = 0 if last else max((n for n in range(1, len(self.closes)) if self.held.endswith(self.closes[:n])), default=0)
+                said = self.held[:i if i >= 0 else len(self.held) - part].rstrip()
+                self._say("thought", said, out)
+                if i < 0:                                            # what may be the end of the thought waits for more
+                    self.held = "" if last else self.held[len(said):]
+                    break
+                self.held, self.at, self.begun, self.before = self.held[i + len(self.closes):], "start", False, [self.then]
+            elif self.at == "start":
+                text = self.held.lstrip()
+                mark = next((m for m in self.before if m and text.startswith(m)), None)
+                if mark is None and not last and any(m.startswith(text) for m in self.before if m):
+                    break                                            # it may become one: wait for more
+                self.at = "thought" if mark and mark == self.opens else "text"
+                if mark:
+                    self.held, self.begun = text[len(mark):], False
+            else:
+                self._say("text", self.held, out)
+                self.held = ""
+        return out
+
+    def _say(self, kind, piece, out):
+        piece = piece if self.begun else piece.lstrip()
+        if piece:
+            self.begun = True
+            out.append((kind, piece))
+
+
 def reply_text(arch: str, tok, ids, stops=()) -> str:
-    """The reply that these tokens spell, ending where the model's own turn ends."""
-    text = _Text(tok, [end_of_turn(arch, tok), *stops])
-    return "".join([text.add(i) for i in ids] + [text.rest()])
+    """The reply that these tokens spell, ending where the model's own turn ends, without what it thought first."""
+    text, thoughts = _Text(tok, [end_of_turn(arch, tok), *stops]), _Thoughts(tok)
+    said = [x for i in ids for x in thoughts.add(text.add(i))] + thoughts.add(text.rest(), last=True)
+    return "".join(piece for kind, piece in said if kind == "text")
 
 
 class _Job:
-    """One reply, generated in a thread of its own. `emit(kind, value)`: "text" pieces, then one "done" or "error"."""
+    """One reply, generated in a thread of its own. `emit(kind, value)`: "thought" and "text" pieces, then one "done" or
+    "error"."""
 
     def __init__(self, body: dict, emit):
         E = _get_engine() if _get_engine else None
@@ -161,12 +210,16 @@ class _Job:
             stop = body.get("stop") or []
             stops = [stop] if isinstance(stop, str) else [str(s) for s in stop]
             self.usage = bool((body.get("stream_options") or {}).get("include_usage"))
+            switch = body.get("chat_template_kwargs") or {}
+            think = bool(switch.get("enable_thinking", switch.get("thinking", False)))
         except (AttributeError, TypeError, ValueError) as e:
             raise _Refused(400, f"Periscope can't read this request ({e}).") from None
         self.max_new = max(1, min(self.max_new, 4096))
         arch = E.gf.arch()
         try:
-            self.ids = E.tok.encode(st.render_dialog(E.tok, arch, system, turns))
+            own = think and hasattr(E.tok.chat, "dialog")          # (the families written out here answer without thinking)
+            prompt = E.tok.chat.dialog(system, turns, think=True) if own else st.render_dialog(E.tok, arch, system, turns)
+            self.ids = E.tok.encode(prompt)
         except ValueError as e:                   # the file's own chat template refuses this dialog
             raise _Refused(400, str(e)) from None
         most = getattr(self.m, "n_ctx", None)
@@ -176,7 +229,7 @@ class _Job:
                                     "here, the answer included. Shorten it.")
             self.max_new = min(self.max_new, most - len(self.ids))
         self.stop_ids = stop_ids(arch, E.tok)
-        self.text = _Text(E.tok, [end_of_turn(arch, E.tok), *stops])
+        self.text, self.thoughts = _Text(E.tok, [end_of_turn(arch, E.tok), *stops]), _Thoughts(E.tok, prompt)
         self.head = {"id": "chatcmpl-periscope-" + uuid.uuid4().hex[:8], "created": int(time.time()),
                      "model": self.wanted}
 
@@ -229,15 +282,13 @@ class _Job:
                 finish = "stop"
                 break
             n, new, self.doing = n + 1, [i], "writing"
-            piece = self.text.add(i)
-            if piece:
-                self.emit("text", piece)
+            for said in self.thoughts.add(self.text.add(i)):
+                self.emit(*said)
             if self.text.stopped:
                 finish = "stop"
                 break
-        rest = self.text.rest()
-        if rest:
-            self.emit("text", rest)
+        for said in self.thoughts.add(self.text.rest(), last=True):
+            self.emit(*said)
         return {"finish_reason": "stop" if self.text.stopped else finish,
                 "usage": {"prompt_tokens": len(self.ids), "completion_tokens": n, "total_tokens": len(self.ids) + n}}
 
@@ -315,6 +366,8 @@ async def _stream(job: _Job, events):
                 yield f": {job.doing}\n\n"
             elif kind == "text":
                 yield chunk({"content": value})
+            elif kind == "thought":
+                yield chunk({"reasoning_content": value})
             elif kind == "error":
                 yield "data: " + json.dumps(_problem(value)) + "\n\n"
             else:
@@ -327,16 +380,17 @@ async def _stream(job: _Job, events):
 
 
 async def _whole(job: _Job, events):
-    text = []
+    text, thought = [], []
 
     async def answer():
         """The finished answer, or None each time the job has been quiet for long enough to send a sign of life."""
         async for kind, value in events:
-            if kind == "text":
-                text.append(value)
+            if kind in ("text", "thought"):
+                (text if kind == "text" else thought).append(value)
             elif kind == "done":
                 yield {**job.head, "object": "chat.completion", "usage": value["usage"],
-                       "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(text)},
+                       "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(text),
+                                                         **({"reasoning_content": "".join(thought)} if thought else {})},
                                     "finish_reason": value["finish_reason"]}]}
             else:
                 yield value

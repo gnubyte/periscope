@@ -421,10 +421,11 @@ def _parts_of(model, names, mixer: bool) -> list[str]:
     """`candidate_targets` for a model that isn't written out in Periscope: what its own graph says its layers write with (and
     with `mixer` the other matrices of whatever reads the text there: attention, state space, convolution…)."""
     from .graph.anatomy import MIXER, base
-    out = {}
-    for a in model.parts:                                           # (a layer that runs twice is there twice)
+    layers = model.parts if hasattr(model, "parts") else model.plan().parts.layers                  # (GraphModel, graph.model.Model)
+    out, dense = {}, not any(a["experts"] for a in layers)
+    for a in layers:                                                # (a layer that runs twice is there twice)
         last = [x["weight"] for x in a["mixers"]]
-        if a["neurons"] and not model.n_exp:
+        if a["neurons"] and dense:
             last.append(a["neurons"]["weight"])
         # DeepSeek 4's output is two matrices, one for each head and then one for all
         last = [n.replace("attn_output_a.", "attn_output_b.") for n in last if n]
@@ -463,9 +464,9 @@ def attach(model, names: list[str], r: int, alpha: float, deltas: dict | None = 
         base = model.W[n]
         if isinstance(base, LoRAWeight):
             base = base.base
-        A, B = (deltas or {}).get(n, (None, None))
-        lw = LoRAWeight(base, r, alpha, model.device,
-                        torch.from_numpy(A) if A is not None else None, torch.from_numpy(B) if B is not None else None)
+        # (copies: what is learned from here on isn't written into the caller's arrays)
+        A, B = (None if x is None else torch.from_numpy(np.array(x, np.float32)) for x in (deltas or {}).get(n, (None, None)))
+        lw = LoRAWeight(base, r, alpha, model.device, A, B)
         model.W[n] = lw
         out[n] = lw
     return out
@@ -1244,6 +1245,14 @@ def edits_digest(edits: list | None) -> str | None:
 
 def sig_key(sig: dict) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", sig["name"]).strip("_") or "model"
+
+
+def fit_key(fits: dict, sig: dict) -> str:
+    """The name a new fit on this model is kept under: the model's, unless that holds the fit of other weights that only
+    have the same name (two files can both be called unsloth.Q4_K_M.gguf)."""
+    key = sig_key(sig)
+    own = re.sub(r"[^A-Za-z0-9]", "", str(sig.get("fingerprint") or ""))[-8:] or "other"
+    return key if key not in fits or compatible(fits[key]["signature"], sig, fits[key]["targets"]) else f"{key}-{own}"
 
 
 def compatibility(delta_sig: dict, sig: dict, tensors: list[str]) -> dict:

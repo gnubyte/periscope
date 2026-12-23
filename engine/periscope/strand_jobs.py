@@ -160,12 +160,16 @@ def plan_training(E, examples: list[dict], cfg: dict | None = None) -> dict:
     sec = [round(x * (1 + more), 1) for x in est["seconds"]]
     return {**out, "seconds": sec, "measured": est["measured"],
             "text": f"{c['steps']} steps of {c['batch']} example{'s' if c['batch'] > 1 else ''} ({len(train)} to learn from"
-                    + (f", {len(held)} held out to check on" if held else "") + f"): {_time(sec[0])} to {_time(sec[1])}, "
+                    + (f", {len(held)} held out to check on" if held else "") + f"): {_between(*map(_time, sec))}, "
                     + ("from the speed measured on this computer." if est["measured"] else "an estimate.")}
 
 
 def _time(s: float) -> str:
     return f"{s:.0f} seconds" if s < 90 else f"{s / 60:.0f} minutes" if s < 5400 else f"{s / 3600:.1f} hours"
+
+
+def _between(low: str, high: str) -> str:
+    return f"about {high}" if low == high else f"{low} to {high}"
 
 
 @contextlib.contextmanager
@@ -363,7 +367,7 @@ def refit(E, sid: str, body: dict) -> dict:
 
     def work(job):
         sig = st.model_signature(E.model, E.gf, E.model_name, edits=(E.project or {}).get("edits"))
-        key = st.sig_key(sig)
+        key = st.fit_key(s.get("fits") or {}, sig)
         fit = _fit(E, job, examples, {**cfg, **fresh},
                    {"kind": "refit", "name": s["name"], "strand": sid, "body": {**body, "fresh": False}})
         analysis, steer = fit["analysis"], fit["steer"]

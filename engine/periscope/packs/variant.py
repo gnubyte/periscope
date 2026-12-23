@@ -139,6 +139,9 @@ import time
 import urllib.parse
 from pathlib import Path
 
+from ..gguf_io import ollama_program
+from ..projects import folder as project_folder
+from ..projects import slug as engine_slug
 from .pack import FORMAT as PACK_FORMAT
 from .pack import Pack, PackStore, _atomic_write, now_iso, slugify
 
@@ -549,9 +552,9 @@ def _cfg_flags(cfg: dict) -> str:
     return " ".join(parts)
 
 
-def _engine_slug(s: str) -> str:
-    """The folder name Periscope's engine gives a model or export (engine.slug)."""
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(s)).strip("_")
+def _exports(data_dir, info: dict) -> Path:
+    """Where Periscope's engine puts what it makes of the model of `info` (inspect_model), as Engine.proj_dir does."""
+    return project_folder(data_dir, info["name"], info["path"]) / "exports"
 
 
 def _where(store: PackStore, data_dir) -> dict:
@@ -598,14 +601,24 @@ def _memory_plan(path, memory: int | None) -> dict | None:
     for each token in it), "width" and "layers". All estimates. None for a file that holds no layers to run."""
     from ..big import memory as bm
     from ..gguf_io import GGUFSet, HeaderOnly
-    kind, gf = _device(), HeaderOnly(GGUFSet.shard_paths(Path(path)))
-    if not any(n.startswith("blk.") and len(t.shape) > 1 for n, t in gf.tensors.items()):
+    kind = _device()
+
+    def planned(gf):
+        if not any(n.startswith("blk.") and len(t.shape) > 1 for n, t in gf.tensors.items()):
+            return None
+        mp, arch = bm.plan(gf, memory, kind), gf.meta.get("general.architecture")
+        mp["width"] = int(gf.meta.get(f"{arch}.embedding_length") or 0)
+        mp["layers"] = int(gf.meta.get(f"{arch}.block_count") or 0) - int(gf.meta.get(f"{arch}.nextn_predict_layers") or 0)
+        table = gf.tensors.get("per_layer_token_embd.weight")
+        mp["table"] = int(table.n) if table else 0          # weights read by the row: Qwen4's n-gram table, Gemma 4's
+        return mp
+    try:
+        mp = planned(HeaderOnly(GGUFSet.shard_paths(Path(path))))
+    except (OSError, ValueError):                           # opening it takes longer, and says what is wrong with the file
+        with GGUFSet.open(path) as gf:
+            mp = planned(gf)
+    if mp is None:
         return None
-    mp, arch = bm.plan(gf, memory, kind), gf.meta.get("general.architecture")
-    mp["width"] = int(gf.meta.get(f"{arch}.embedding_length") or 0)
-    mp["layers"] = int(gf.meta.get(f"{arch}.block_count") or 0) - int(gf.meta.get(f"{arch}.nextn_predict_layers") or 0)
-    table = gf.tensors.get("per_layer_token_embd.weight")
-    mp["table"] = int(table.n) if table else 0              # weights read by the row: Qwen4's n-gram table, Gemma 4's
     mp["needed"] = mp["sizes"]["resident"] + bm.WORKING + bm.FLOOR
     mp["kept"] = min(mp["sizes"]["streamed"], mp["budget"] - bm.ahead(mp["budget"]))      # weights that stay in memory
     if mp["refused"]:
@@ -728,10 +741,11 @@ def inspect_model(path, memory: int | None = None, cache_dir=None) -> dict:
     the least it runs in), memory,
     supported: {compile: whether Periscope can train packs into it here, how: "compile" | "local-lora" | None,
     reason: the main reason it can't (None if it can), reasons: all of them},
-    retrieval: True (any model can be given a pack's facts in its prompt), serve, serve_command,
+    retrieval: True (any model that writes text can be given a pack's facts in its prompt; False for the others, such as
+    speech and embedding models), serve, serve_command,
     methods (["compile"] or ["local-lora"] when it can be trained here, "retrieval", and "external-lora" for the two
-    families LoRA recipes are written for), external_lora ({model: "qwen4" | "glm", train_where, serve_where, eval},
-    else None)}.
+    families LoRA recipes are written for; [] for a model that doesn't write text: no variant can be made of it),
+    external_lora ({model: "qwen4" | "glm", train_where, serve_where, eval}, else None)}.
 
     What can be trained here is what Engine.load would open (Engine.why_not). A model is never refused for its size
     when it runs piece by piece: only when even the least it needs in memory isn't there."""
@@ -819,7 +833,7 @@ def inspect_model(path, memory: int | None = None, cache_dir=None) -> dict:
             "memory_needed": mem_need, "memory": mem,
             "supported": {"compile": not reasons, "how": how, "reason": reasons[0] if reasons else None,
                           "reasons": reasons},
-            "retrieval": True,
+            "retrieval": not d.get("silent"),
             "serve": (BIG.get(arch) or {}).get("serve") or (SERVED if big else "llama.cpp's llama-server (or Ollama)"),
             "serve_command": SERVE.format(path=_q(p), port=SERVE_PORT)})
 
@@ -837,11 +851,11 @@ def _described(paths, missing) -> str | None:
 
 def _with_methods(info: dict) -> dict:
     """`info` with "methods" (every way a variant of it can be made, the default first: "compile" or "local-lora" when
-    Periscope can train it here, "retrieval" always, "external-lora" for the families packs/lora_recipe.py writes
-    recipes for) and "external_lora" ({model, train_where, serve_where, eval}, or None)."""
+    Periscope can train it here, "retrieval" for every model that writes text, "external-lora" for the families
+    packs/lora_recipe.py writes recipes for) and "external_lora" ({model, train_where, serve_where, eval}, or None)."""
     lm = lora_model(info)
-    methods = ([info["supported"]["how"]] if info["supported"]["compile"] else []) + ["retrieval"] + \
-        ([EXTERNAL] if lm else [])
+    methods = ([info["supported"]["how"]] if info["supported"]["compile"] else []) + \
+        (["retrieval"] if info["retrieval"] else []) + ([EXTERNAL] if lm else [])
     ext = None
     if lm:
         known = EXTERNAL_LORA[lm]
@@ -2079,6 +2093,8 @@ def plan(model_path, packs, store: PackStore | None = None, *, name: str | None 
     clean_url = _without_credentials(given_url)
     target = {"url": clean_url, "model": _opt_text(target_model, "The target model")}
     info = inspect_model(model_path, memory=memory, cache_dir=data)
+    if not info["methods"]:
+        raise VariantError(f"There is no variant to make of {info['name']}: {info['supported']['reason']}")
     pack_objs = _resolve_packs(store, packs)
     entries = [_pack_entry(p) for p in pack_objs]
     auto = info["methods"][0]
@@ -2094,7 +2110,7 @@ def plan(model_path, packs, store: PackStore | None = None, *, name: str | None 
     clash = (f"the folder {folder.name}/ already holds another variant, {held.get('name')!r}: choose another name, "
              f"or build with --replace (\"replace\": true) to take its folder over"
              if held is not None and held.get("name") != name else None)
-    ollama = shutil.which("ollama") is not None
+    ollama = ollama_program() is not None
     register_asked, full_copy = bool(register), bool(full_copy) and method == LOCAL
     register = ollama if register is None else bool(register)
     data_dir = Path(data).expanduser() if data else jobs.data_dir()
@@ -2259,7 +2275,7 @@ def plan(model_path, packs, store: PackStore | None = None, *, name: str | None 
                     + (" and the full copy of the model" if full_copy else "") + f" need about {_gb(need)}")
             missing.append({"pack": None, "what": text, "fix": None, "blocking": True})
         from ..big.adapter import slug as adapter_slug
-        adapter = data_dir / "projects" / _engine_slug(info["name"]) / "exports" / adapter_slug(name)
+        adapter = _exports(data_dir, info) / adapter_slug(name)
         gguf = str(adapter / f"{adapter.name}.gguf") if full_copy else None
         adapter = adapter / f"{adapter.name}.lora.gguf"
         serve = serve_command(gguf or path, name, info.get("context_length"), adapter=None if gguf else adapter)
@@ -2298,7 +2314,7 @@ def plan(model_path, packs, store: PackStore | None = None, *, name: str | None 
                            "decides whether it is merged and exported, not the training loss.",
                            build_cmd, {"method": "POST", "path": "/variants/build", "body": build_body},
                            {"model_loaded": True, "tests": True}, not any(blocked), blocked))
-        gguf = data_dir / "projects" / _engine_slug(info["name"]) / "exports" / f"{_engine_slug(name)}.gguf"
+        gguf = _exports(data_dir, info) / f"{engine_slug(name)}.gguf"
         serve = serve_command(gguf, name, info.get("context_length"))
         steps.append(_step("try", f"Try {name}", "Ask it the questions that went wrong before; the scorecard is in "
                            "the variant's combined pack.", f"ollama run {q_name}" if register else serve,
@@ -2415,8 +2431,8 @@ def _summary(p: dict) -> str:
                      "helped.")
     elif p["method"] == LOCAL:
         g = p["local"]["parts"]["godot"]["tasks"]
-        lines.append(f"Method: local-lora. Periscope opens the file and trains an adapter on the packs together, on this "
-                     f"computer; base and trained are tested on held-out questions" + (" and Godot tasks" if g else "")
+        lines.append("Method: local-lora. Periscope opens the file and trains an adapter on the packs together, on this "
+                     "computer; base and trained are tested on held-out questions" + (" and Godot tasks" if g else "")
                      + ", and the adapter is written for llama.cpp only if that says KEEP.")
         lines.append(p["local"]["text"])
         d = p["local"]["disk"]
@@ -2961,7 +2977,7 @@ def _retrieval_note(fresh: dict, kind: str = "retrieval") -> list[str]:
     here = [x for x in fresh["methods"] if x in TRAINED_HERE]
     again = _cmd(VARIANT_PROG, {"packs": flags.get("packs")}, "rebuild", _q(fresh["slug"]),
                  *(["--method", here[0]] if here else ["--model /path/to/model.gguf"]), flags.get("data") or "")
-    lines += (["## Train it here as well", "", f"Periscope can train the packs into this model on this computer"
+    lines += (["## Train it here as well", "", "Periscope can train the packs into this model on this computer"
                + (f" as an adapter, a small file next to the model. {fresh['local']['text']}" if fresh.get("local") else ".")
                + " Retrieval stays on next to it.", ""] if here else
               ["## On another model", "", "Rebuild the variant onto a model file Periscope can train (a GGUF of nearly any "
@@ -3140,7 +3156,6 @@ def _reuse(recipe: dict, fresh: dict, digest: str, recompile: bool) -> tuple[boo
 def _export_path(E, name: str) -> Path | None:
     """Where Engine.export writes the GGUF called `name` (None if the engine can't say)."""
     try:
-        from ..engine import slug as engine_slug
         return Path(E.proj_dir()) / "exports" / f"{engine_slug(name)}.gguf"
     except Exception:  # noqa: BLE001
         return None
@@ -3224,7 +3239,7 @@ def _build_trained(E, recipe, fresh, packs, folder, register, force, recompile, 
                            + " (or build with force / --force to compile and promote unscored).")
     if not sum(e["counts"]["examples"] for e in fresh["packs"]):
         raise VariantError("Nothing to compile: confirm some facts or add behaviours to the packs first.")
-    if register and shutil.which("ollama") is None:
+    if register and ollama_program() is None:
         raise VariantError("Ollama isn't installed (or not on PATH), so the variant can't be registered with it. "
                            "Install Ollama, or build the GGUF only (register=False / --no-register).")
     problem = ollama_name_problem(fresh["name"]) if register else None
@@ -3439,6 +3454,8 @@ def rebuild(engine, slug: str, new_model_path=None, register: bool | None = None
                 and os.path.abspath(os.path.expanduser(shown)) == os.path.abspath(new_model_path)):
             new_model_path = shown          # as it was given: "~/..." stays so in what runs on the Spark
     new = inspect_model(new_model_path, cache_dir=data)
+    if not new["methods"]:
+        raise VariantError(f"{recipe['name']} can't be rebuilt on {new['name']}: {new['supported']['reason']}")
     lin = _lineage(recipe.get("base") or {}, new)
     say(f"rebuilding {recipe['name']} on {new['name']}: {lin['lineage']} to {recipe['base'].get('name')} "
         f"({lin['reason']})")
@@ -4081,10 +4098,11 @@ def inspect_text(info: dict) -> str:
         lines.append("train it here: yes, into a new model file (--method compile)")
     else:
         lines += ["train it here: no"] + [f"  {r}" for r in s["reasons"]]
-    lines.append("retrieval: yes (the packs' facts put in front of it in every chat)")
+    lines.append("retrieval: " + ("yes (the packs' facts put in front of it in every chat)" if info["retrieval"] else
+                                  "no (it doesn't answer in a chat)"))
     if ext:
         lines.append(f"external-lora: yes, trained {ext['train_where']}; then {ext['serve_where']} (--method {EXTERNAL})")
-    if info.get("serve_command"):
+    if info.get("serve_command") and info["retrieval"]:
         lines.append(f"serve it: {info['serve_command']}")
     return "\n".join(lines)
 

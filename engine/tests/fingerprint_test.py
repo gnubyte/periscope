@@ -324,6 +324,14 @@ class GGUFSetTest(Base):
                 raw = g.field_raw(key)
                 self.assertIsInstance(raw, np.ndarray, key)
                 self.assertEqual((raw.dtype, raw.size), (np.dtype(dtype), 0), key)
+        # A copy says the same of them. (llama.cpp refuses a model whose empty list of merges is said to hold numbers.)
+        copy = str(self.tmp / "empty-copy.gguf")
+        gguf_io.write_edited_gguf(GGUFFile.open(self.empty), copy, {})
+        was, now = (vgguf.GGUFReader(p).fields for p in (self.empty, copy))
+        lists = {k: gguf_io.item_type(f) for k, f in was.items() if f.types[0] == V.ARRAY}
+        self.assertEqual((lists["tokenizer.ggml.merges"], lists["abcdefgh"], lists["ab.c"], lists["tokenizer.ggml.tokens"]),
+                         (V.STRING, V.UINT64, V.STRING, V.STRING))
+        self.assertEqual({k: gguf_io.item_type(f) for k, f in now.items() if f.types[0] == V.ARRAY}, lists)
         fp = F.fingerprint(self.empty)
         self.assertEqual(fp["engram"], {"tensors": [], "keys": {"llama.engram.empty": []}})
         self.assertEqual(fp["notes"], [n for n in fp["notes"] if "tokenizer" not in n], "the tokenizer hashed without complaint")

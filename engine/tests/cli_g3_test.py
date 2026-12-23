@@ -170,8 +170,10 @@ class HelpTest(Env):
     def test_top_level_help_is_honest_about_qwen4_and_glm(self):
         out = " ".join(self.ok("--help").split())
         self.assertNotIn("become retrieval variants", out)
-        for w in ("run from their GGUF piece by piece, split files included", "`variant build` trains a small adapter",
-                  "Retrieval works in every chat", "To train on another machine instead, a private LoRA on your Spark (Qwen4)",
+        for w in ("Nearly any model that writes text can be taught on this computer", "--full-copy",
+                  "run from their GGUF piece by piece, split files included", "`variant build` trains a small adapter",
+                  "Retrieval works in every chat",
+                  "To train on another machine instead, for two models: a private LoRA on your Spark (Qwen4 35B-A3B)",
                   "rented GPUs (GLM", "docs/private-lora.md", "docs/cloud-training.md",
                   "nothing has run on the real Qwen4 or GLM files, a MacBook Pro, a Spark",
                   "seed-godot-manual", "godot bench", "export-training", "lora"):
@@ -193,11 +195,11 @@ class HelpTest(Env):
         route, fallback, _ = LR.choose_route("qwen4", "auto", {"arch": "qwen4exp"})
         self.assertEqual((route, fallback), ("gguf", "lora16"), "the help above describes this")
         self.assertEqual(LR.choose_route("qwen4", "auto", None)[:2], ("lora16", None))
-        # variant: Qwen4 and GLM train here, with the path to another machine as the alternative
+        # variant: every model trains here, with a path to another machine as the alternative for Qwen4 and GLM
         out = " ".join(self.ok("variant", "--help").split())
         for w in ("never trainable", "is a later phase", "too big to train on this computer"):
             self.assertNotIn(w, out)
-        for w in ("local-lora (Qwen4 35B-A3B, 'qwen4exp', and GLM-5.3-Flash, 'glm5-next')", "one or split, larger than memory",
+        for w in ("local-lora (every other model Periscope opens, of nearly any architecture)", "one or split, larger than memory",
                   "an adapter for llama-server", "KEEP or DON'T KEEP", "trained on another machine instead", "`lora recipe`",
                   "`lora cloud`", "docs/private-lora.md"):
             self.assertIn(w, out)

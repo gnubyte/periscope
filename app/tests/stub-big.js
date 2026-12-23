@@ -10,7 +10,9 @@
 //
 // A test opens a model with `engine.state.open = openModel('qwen4')` (see stub-engine.js `engine.open`), and can turn
 // these: `state.wordMs` / `state.firstWordMs` (how fast a trace writes), `state.slowMs` (how long a slow job takes),
-// `state.noStream` (an engine that answers /trace only when it's finished), `state.noEstimate` (no /estimate route).
+// `state.noStream` (an engine that answers /trace only when it's finished), `state.noEstimate` (no /estimate route),
+// `state.noOllama` (a computer without Ollama), `state.answer` (the pieces of the answers, in place of ANSWER).
+// workshop.test.js compares these answers' shapes with the real engine's (engine_shapes.py).
 'use strict';
 
 const CATS = ['syntax', 'lang', 'fact', 'code', 'math', 'reason', 'format', 'safety'];
@@ -37,10 +39,10 @@ function b64f16(a) {
 // memory.plan() of each file on a 64 GB Mac (its own sentences, with the figures plan() gave for these sizes)
 const PLANS = {
   qwen4: { budget: 47e9, total_memory: 64 * GIB, usable: 51e9, refused: false, estimate: true, fits: true, read_per_token: 0, read_per_token_max: 0, tokens_per_second: [1.441, 5.53], prompt_seconds: [0, 11.8],
-    drive: [2e9, 6e9], drive_measured: false, sizes: { experts: 21.2e9, active: 0.66e9, always: 2.4e9, rows: 11.9e9, unused: 0.57e9, resident: 8192, streamed: 23.6e9, file: 36.1e9 },
+    drive: [2e9, 6e9], drive_measured: false, sizes: { experts: 21.2e9, active: 0.66e9, always: 2.4e9, rows: 11.9e9, unused: 0.57e9, resident: 8192, streamed: 23.6e9, file: 36.1e9, weights_always: 4.1e9, weights_active: 1.1e9, layers: 40 },
     text: 'The 24 GB of weights this model works with fit in this Mac’s 64 GB of memory, so after their first use nothing is read again. Its 12 GB of lookup tables stay on the drive. Estimated speed: 1.4 to 5.5 tokens per second.' },
   glm: { budget: 47e9, total_memory: 64 * GIB, usable: 51e9, refused: false, estimate: true, fits: false, read_per_token: 3.1e9, read_per_token_max: 4.2e9, tokens_per_second: [0.168, 0.953], prompt_seconds: [18, 80],
-    drive: [2.5e9, 7e9], drive_measured: false, sizes: { experts: 149.8e9, active: 4.2e9, always: 8.9e9, rows: 0.5e9, unused: 0, resident: 30e6, streamed: 158.7e9, file: 159.2e9 },
+    drive: [2.5e9, 7e9], drive_measured: false, sizes: { experts: 149.8e9, active: 4.2e9, always: 8.9e9, rows: 0.5e9, unused: 0, resident: 30e6, streamed: 158.7e9, file: 159.2e9, weights_always: 19e9, weights_active: 8.8e9, layers: 45 },
     text: 'This model works with 159 GB of weights and 48 GB fit in this Mac’s 64 GB of memory, so it reads up to 4.2 GB from the drive for every token. Estimated speed: 0.17 to 0.95 tokens per second, and about 18 to 80 seconds more for the first word after a long prompt.' },
 };
 const FAMILY = {
@@ -99,13 +101,13 @@ const MODELS = {
   qwen35: { name: 'qwen3.5-4b', path: '/m/qwen3.5-4b-Q4_K_M.gguf', arch: 'qwen35', big: false, moe: false, params: 4.2e9, L: 32, H: 16, E: 0, K: 0, clusters: 24, group: 384,
     hp: { layers: 32, d_model: 2560, ffn: 9216, heads: 16, kv_heads: 4, head_dim: 256, ssm_key_heads: 16, ssm_value_heads: 32, vocab: 248320, rope_dim: 64, rope_base: 1e7, full_attention_interval: 4, context: 262144 },
     type: (l) => (l % 4 === 3 ? 'attn' : 'deltanet'), shapes: shapesQwen35, device: 'mps' },
-  granite: { name: 'granite3.1-moe:1b', path: '/m/granite.gguf', arch: 'granitemoe', big: false, moe: true, params: 1.3e9, L: 24, H: 16, E: 32, K: 8, group: 1,
+  granite: { name: 'granite3.1-moe:1b', source: 'ollama', path: '/m/granite.gguf', arch: 'granitemoe', big: false, moe: true, params: 1.3e9, L: 24, H: 16, E: 32, K: 8, group: 1,
     hp: { layers: 24, d_model: 1024, ffn: 512, heads: 16, kv_heads: 8, head_dim: 64, vocab: 49155, context: 131072 }, type: () => 'moe', shapes: shapesGranite, device: 'mps' },
   ...GENERAL,   // the general engine's (stub-general.js)
 };
 
-function openModel(kind) {
-  const m = MODELS[kind];
+function openModel(kind, path) {
+  const m = path && path !== MODELS[kind].path ? { ...MODELS[kind], path } : MODELS[kind];
   return { kind, m, labels: null, skills: null, sweeps: {}, project: { symbols: {}, frozen: {}, breakpoints: [], edits: [], modules: {} }, traces: {}, strands: [], live: null };
 }
 const nff = (m) => (m.graph ? m.traceF || m.F : m.E || m.clusters);      // (a trace may have more rows than any layer has parts: zeros)
@@ -115,18 +117,20 @@ const blind = (m, l) => m.graph && !m.rows[l].lens;               // no next-wor
 const outOf = (m, l) => m.shapes(l).map((t) => t.name).find((n) => /\.(attn_output|ssm_out|time_mix_output|shortconv\.out_proj|ffn_down)\.weight$/.test(n));   // a weight a strand can sit on
 
 const planOf = (o) => o.m.plan || PLANS[o.kind];
+const infoOf = (m) => { const plan = m.plan || PLANS[Object.keys(MODELS).find((k) => MODELS[k].arch === m.arch)], size = m.big && plan ? plan.sizes.file : m.size || Math.round(m.params * 0.65); return { name: m.name, title: m.name, path: m.path, source: m.source || 'file', where: 'Files', arch: m.arch, layers: m.L, d_model: m.hp.d_model, experts: m.E || null,
+  parameter_size: `${+(m.params / 1e9).toPrecision(2)}B`, gguf_type: 'model', quantization: m.quant || 'Q4_K_M', silent: null, size, size_bytes_total: size, n_params: m.params, n_params_from: 'shapes', mem_need: Math.round(size * 1.1), ...(m.split ? { split: m.split } : {}) }; };
 function structure(o) {
   const m = o.m;
   const layers = Array.from({ length: m.L }, (_, l) => {
     const tensors = m.shapes(l).sort((a, b) => (a.name < b.name ? -1 : 1));
     if (m.graph) return { l, params: tensors.reduce((a, t) => a + t.shape.reduce((x, y) => x * y, 1), 0), tensors, ...m.rows[l] };
     return { l, type: m.type(l), params: tensors.reduce((a, t) => a + t.shape.reduce((x, y) => x * y, 1), 0), tensors,
-      ...(m.big ? { mixer: m.mixer(l), ffn: m.ffn(l), ...(m.engram === l ? { engram: true } : {}) } : {}) };
+      mixer: m.mixer ? m.mixer(l) : [m.H, m.hp.head_dim], ffn: ffnOf(m, l), ...(m.engram === l ? { engram: true } : {}) };
   });
   return { name: m.name, arch: m.arch, path: m.path, params: m.params, file_type: 15, hp: m.hp, n_mix: m.H, n_ffn_groups: nff(m), ffn_group_size: m.group || 1, moe: m.moe, experts: m.E, top_k: m.K, family: m.family || FAMILY[m.arch], bos: false, layers,
     global: [{ name: 'token_embd.weight', dtype: 'Q8_0', shape: [m.hp.d_model, m.hp.vocab] }, { name: 'output_norm.weight', dtype: 'F32', shape: [m.hp.d_model] }], n_tensors: layers.reduce((a, x) => a + x.tensors.length, 2), tied_embeddings: false, device: m.device,
-    labels: o.labels, project: o.project, categories: CATEGORIES, skills: o.skills, info: { name: m.name, path: m.path },
-    ...(m.big ? { big: true, plan: planOf(o), speed: m.speed } : {}), ...(m.graph ? { engine: 'graph', layer_types: m.types, ...(m.causal === false ? { causal: false } : {}), ...(m.limits ? { limits: m.limits } : {}) } : {}) };
+    labels: o.labels, project: o.project, categories: CATEGORIES, skills: o.skills, info: infoOf(m),
+    big: !!m.big, plan: m.big ? planOf(o) : null, speed: m.speed || { tokens_per_second: 45.2, pass_seconds: 0.02 }, ...(m.graph ? { engine: 'graph', layer_types: m.types, limits: m.limits, chat: m.chat, ...(m.causal === false ? { causal: false } : {}) } : {}) };
 }
 
 const kOf = (m) => m.K || Math.min(2, m.E);         // experts a word uses
@@ -140,7 +144,7 @@ function label(o) {
       examples: Array.from({ length: 8 }, (_, k) => ({ pre: 'the player moves and then the', tok: w[k % w.length], post: ' with a jump', act: +(1 - k * 0.05).toFixed(3), cat })), top_tokens: w, mu: 0.1, p99: 0.9, method: 'corpus selectivity' };
     if (kind === 'G' && ffnOf(m, l).kind === 'expert') e.expert = { usage: +Math.min(1, kOf(m) / m.E * (0.4 + 2 * r())).toFixed(3), mean_weight: 0.02 };
     else if (kind === 'G') e.neurons = { first: [1, 2, 3], n: 512, mix: { general: 200, [cat]: 120 } };
-    if (spec && r() > 0.3) { e.promotes = w.concat([' and', ' to']).slice(0, 6); e.suppresses = [' zz', ' qq']; }
+    if (spec && kind === 'G' && r() > 0.3) { e.promotes = w.concat([' and', ' to']).slice(0, 6); e.suppresses = [' zz', ' qq']; }
     if (kind === 'H' && r() > 0.97 && !(m.graph && !m.rows[l].pattern)) { e.cat = 'circuit'; e.label = 'Induction head'; e.circuit = { induction: 0.7, prev: 0.1 }; }
     if (m.graph && !e.cat) for (const k of ['examples', 'top_tokens', 'z', 'share', 'promotes']) delete e[k];   // a part without a job says no more than that
     comps[`L${l}.${kind}${i}`] = e; tot++; if (e.cat) n++;
@@ -156,7 +160,7 @@ const ANSWER = ['Give', ' the', ' `', 'Character', 'Body', '2', 'D', '`', ' a', 
 function promptPieces(b) { const w = String(b.prompt || '').match(/\s?\S+/g) || []; return b.raw ? w : [...PROMPT, ...w, ...AFTER]; }
 
 function makeTrace(o, b, nAnswer, id) {
-  const m = o.m, pre = promptPieces(b), ans = Array.from({ length: nAnswer }, (_, i) => ANSWER[i % ANSWER.length]), pieces = [...pre, ...ans], T = pieces.length, F = nff(m);
+  const m = o.m, pre = promptPieces(b), ans = (o.answer || Array.from({ length: nAnswer }, (_, i) => ANSWER[i % ANSWER.length])).slice(0, nAnswer), pieces = [...pre, ...ans], T = pieces.length, F = nff(m);
   const mix = new Float32Array(m.L * T * m.H), ffn = new Float32Array(m.L * T * F), route = m.moe ? new Float32Array(m.L * T * F) : null, act = new Float32Array(m.L * T), mo = new Float32Array(m.L * T), fo = new Float32Array(m.L * T), r = rng(11);
   for (let l = 0; l < m.L; l++) for (let t = 0; t < T; t++) {
     let sum = 0;
@@ -166,7 +170,8 @@ function makeTrace(o, b, nAnswer, id) {
       const base = Math.floor(r() * 6);          // some experts come back often, as they do in a real model
       for (let k = 0; k < kOf(m); k++) { const e = (r() < 0.45 ? (l * 37 + k * 53 + base) : Math.floor(r() * u.n)) % u.n, v = 0.35 * (1 - k / kOf(m)) * (0.6 + 0.4 * r()); ffn[at + e] = Math.min(1, v * 2.4); route[at + e] = v; }
     } else for (let g = 0; g < u.n; g++) { const v = Math.min(1, r() ** 2 * 1.1); ffn[at + g] = v; if (route) route[at + g] = 4 * v; }     // the engine's raw numbers, on a dense layer too
-    act[l * T + t] = sum / (m.graph ? mixOf(m, l) + u.n || 1 : m.H + F);      // (a layer's own parts: another may have many more) mo[l * T + t] = mixOf(m, l) ? 1 + 3 * r() : 0; fo[l * T + t] = u.n ? 1 + 5 * r() : 0;
+    act[l * T + t] = sum / (m.graph ? mixOf(m, l) + u.n || 1 : m.H + F);      // (a layer's own parts: another may have many more)
+    mo[l * T + t] = mixOf(m, l) ? 1 + 3 * r() : 0; fo[l * T + t] = u.n ? 1 + 5 * r() : 0;
   }
   const s = o.m.big ? 1 / m.speed.tokens_per_second : 0.02;
   return { id, prompt: b.prompt, n_prompt: pre.length, pieces, special: pieces.map((x) => /^<\|/.test(x)), text: ans.join(''), seconds: +(s * nAnswer + 1).toFixed(2), tps: +(nAnswer / (s * nAnswer + 1)).toFixed(2), frozen: b.frozen || { ...o.project.frozen }, steer: b.steer || [], T, L: m.L,
@@ -184,7 +189,7 @@ function lens(o, tr, t, k) {
   return { t, next: next == null ? null : { id: 1, piece: next }, rows: Array.from({ length: L }, (_, l) => { if (blind(o.m, l)) return { layer: l, top: [] }; const p = Math.max(0.01, (l / L - 0.55) * 2); return { layer: l, top: Array.from({ length: k }, (_, i) => ({ id: i, piece: i === 0 && l > L * 0.6 ? next || ' .' : [' the', ' sync', '网', ' of', 'ing', ' a'][Math.floor(r() * 6)], p: +(i ? p * 0.2 / i : p).toFixed(4) })) }; }) };
 }
 function story(o, tr, j) {
-  const m = o.m, L = m.L, n0 = tr.n_prompt, F = nff(m), jj = j == null ? Math.min(tr.T - 1, n0 + 3) : +j, t = jj - 1, tok = tr.pieces[jj], decided = L === 1 ? 0 : Math.floor(L * 0.7), lab = (id) => { const e = ((o.labels || {}).components || {})[id] || {}; return { label: e.label, cat: e.cat, conf: e.conf || 0 }; };
+  const m = o.m, L = m.L, n0 = tr.n_prompt, F = nff(m), jj = j == null ? Math.min(tr.T - 1, n0 + 3) : +j, t = jj - 1, tok = tr.pieces[jj], decided = L === 1 ? 0 : Math.floor(L * 0.7), lab = (id) => { const e = ((o.labels || {}).components || {})[id] || {}; return { label: e.label ?? null, cat: e.cat ?? null, conf: e.conf || 0 }; };
   const layers = Array.from({ length: L }, (_, l) => { const p = l < decided ? 0.02 + 0.3 * (l / L) ** 3 : 0.35 + 0.6 * (l - decided) / (L - decided); return { l, p: +p.toFixed(4), rank: l < decided ? 9 : 1, top: l < decided ? ' the' : tok, top_p: +Math.max(0.1, p).toFixed(4) }; });
   if (m.graph) layers.forEach((x, l) => { if (blind(m, l)) Object.assign(x, { p: null, rank: null, top: null, top_p: null }); });
   const out = { j: jj, t, token: tok, word: tok.trim(), word_pieces: [tok], piece_index: 0, final_p: layers[L - 1].p, decided_at: decided, layers, components: fired(o, tr, t, 8).map((c) => ({ ...c, ...lab(c.id) })), layer_work: layers.map((_, l) => +(0.3 + 0.7 * (l / L)).toFixed(4)),
@@ -277,6 +282,18 @@ function estimate(o, q) {
 }
 
 /* ------------------------------------------------------------------ the routes of an open model */
+// two answers to one question, the second with a word more in it (ops as difflib's)
+function compared(b) {
+  const a = ANSWER.slice(0, Math.min(b.max_new || 120, ANSWER.length)), at = Math.min(9, a.length), c = [...a.slice(0, at), ' high', ...a.slice(at)];
+  return { baseline: a, patched: c, ops: [{ op: 'equal', a: [0, at], b: [0, at] }, { op: 'insert', a: [at, at], b: [at, at + 1] }, ...(at < a.length ? [{ op: 'equal', a: [at, a.length], b: [at + 1, c.length] }] : [])], kl: 0.021, top1_agree: 0.97, changed: 1, n: a.length };
+}
+// Engine._register: a finished file is an Ollama model too, where Ollama is installed
+const registered = (st, name) => (st.noOllama ? { note: "Ollama isn't on this computer, so the new model wasn't added to it. llama.cpp and other programs can run the file as it is." } : { ollama: name, log: '' });
+// Engine.transplant_targets: the open model, and the files of its family (two of them can have the same name)
+function targetsOf(st, o) {
+  const m = o.m, row = (x, own) => ({ name: x.name, arch: x.arch, layers: m.L, d_model: m.hp.d_model, experts: m.big ? m.E || 0 : m.E || null, path: x.path, source: x.source || 'file', methods: { patch: 'ok', amplify: own ? 'ok' : 'no', steer: 'ok', distill: 'planned' } });
+  return [row(m, true), ...st.models.filter((x) => x.arch === m.arch && x.path !== m.path && x.supported !== false).map((x) => row(x, false))];
+}
 // `slow(kind, ms, result, steps)`: a job that takes `ms`, reports time left and can be stopped (stub-engine.js).
 function modelRoutes(st, method, p, u, b, slow) {
   const o = st.open; let m;
@@ -288,10 +305,10 @@ function modelRoutes(st, method, p, u, b, slow) {
   if (p === '/labels/run') return [200, slow('labels', st.slowMs, () => label(o), ['Reading 20 of 54 sample texts', 'Reading 40 of 54 sample texts', 'Scoring selectivity', 'Computing output effects'])];
   if (p === '/labels/name') { const e = comps()[b.id]; return e ? [200, e] : [400, { error: 'Run labeling first' }]; }
   if (p === '/trace') {
-    const id = `t${st.nextId++}`, n = Math.max(1, Math.min(b.max_new || 160, st.answerWords || 9999, ANSWER.length));
+    const id = `t${st.nextId++}`, said = st.answer || ANSWER, n = Math.max(1, Math.min(b.max_new || 160, st.answerWords || 9999, said.length)); o.answer = st.answer;
     const keep = (k) => { const tr = makeTrace(o, b, k, id); o.traces[id] = tr; return clean(tr); };
     if (!b.stream || st.noStream) return [200, keep(n)];
-    return [200, slow('trace', st.firstWordMs + st.wordMs * n, (done) => keep(done == null ? n : done), null, { words: ANSWER.slice(0, n), first: st.firstWordMs, each: st.wordMs, real: 1 / ((mo.speed || {}).tokens_per_second || 40), n_prompt: promptPieces(b).length })];
+    return [200, slow('trace', st.firstWordMs + st.wordMs * n, (done) => keep(done == null ? n : done), null, { words: said.slice(0, n), first: st.firstWordMs, each: st.wordMs, real: 1 / ((mo.speed || {}).tokens_per_second || 40), n_prompt: promptPieces(b).length })];
   }
   if ((m = /^\/trace\/([^/]+)\/(lens|fired|story|stack|breakpoints)$/.exec(p))) {
     const tr = o.traces[m[1]]; if (!tr) return [400, { error: 'Trace not found (traces are kept in memory for this session)' }];
@@ -303,7 +320,13 @@ function modelRoutes(st, method, p, u, b, slow) {
     const ln = lens(o, tr, t, 1), r = rng(t);
     return [200, { t, mix_out: ln.rows.map((_, l) => (mixOf(mo, l) || !mo.graph ? 1 + 3 * r() : null)), ffn_out: ln.rows.map((_, l) => (ffnOf(mo, l).n || !mo.graph ? 1 + 5 * r() : null)), resid_norm: Array.from({ length: mo.L + 1 }, (_, l) => 20 + 6 * l), lens: ln.rows.map((x) => (x.top.length ? { piece: x.top[0].piece, p: x.top[0].p } : null)), next: ln.next }];
   }
-  if (p === '/compare') { const a = ANSWER.slice(0, Math.min(b.max_new || 120, ANSWER.length)), c = [...a.slice(0, 9), ' high', ...a.slice(9)]; return [200, { baseline: a, patched: c, ops: [{ op: 'equal', a: [0, 9], b: [0, 9] }, { op: 'insert', a: [9, 9], b: [9, 10] }, { op: 'equal', a: [9, a.length], b: [10, c.length] }], kl: 0.021, top1_agree: 0.97, changed: 1, n: c.length }]; }
+  if (p === '/compare') return [200, b.stream ? slow('compare', 2 * st.wordMs * (b.max_new || 120), () => compared(b)) : compared(b)];
+  if (p === '/transplant/build') {
+    const name = b.out_name, to = targetsOf(st, o).find((t) => [t.name, t.path].includes(b.target)), dir = `/data/projects/${mo.name.replace(/[:/]/g, '-')}/exports`, done = () => ({ path: `${dir}/${name.replace(/[:/]/g, '-')}.gguf`, tensors: 2, bytes: mo.size || 2.7e9, serve: `llama-server -m ${dir}/${name.replace(/[:/]/g, '-')}.gguf --jinja`, ...(to && to.source === 'ollama' && !mo.big ? registered(st, name) : {}) });
+    if (!o.project.modules[b.module]) return [500, { error: `There is no module “${b.module}”` }];
+    if (!to) return [500, { error: 'Target model not found' }];
+    return [200, mo.big ? slow('export', st.slowMs, done, ['Writing 1 of 2 GB']) : done()];
+  }
   if (p === '/skills/run') {
     const kind = b.mode || 'profile';
     return [200, slow(`skills:${kind}`, st.slowMs, () => {
@@ -314,7 +337,7 @@ function modelRoutes(st, method, p, u, b, slow) {
   }
   if (G && p === '/skills') return [200, skillsGet(o)];
   if (p === '/modules') { o.project.modules[b.name] = { components: b.components, source: b.source || '', created: Date.now() / 1000 }; return [200, o.project.modules[b.name]]; }
-  if (G && p === '/transplant/targets') return [200, { module: o.project.modules[u.searchParams.get('module')], targets: [{ name: mo.name, arch: mo.arch, layers: mo.L, d_model: mo.hp.d_model, experts: mo.E, methods: { patch: 'ok', amplify: 'ok', steer: 'ok', distill: 'planned' } }] }];
+  if (G && p === '/transplant/targets') return [200, { module: o.project.modules[u.searchParams.get('module')], targets: targetsOf(st, o) }];
   if (G && p === '/group') return [200, { neurons: [] }];
   if (G && p === '/tensor') {
     const name = u.searchParams.get('name'), t = structure(o).layers.flatMap((x) => x.tensors).concat(structure(o).global).find((x) => x.name === name); if (!t) return [500, { error: `No tensor ${name}` }];
@@ -340,14 +363,14 @@ function modelRoutes(st, method, p, u, b, slow) {
   }
   if (p === '/edits/remove') { o.project.edits = o.project.edits.filter((e) => e.id !== b.id && (b.tensor == null || e.tensor !== b.tensor)); return [200, o.project.edits]; }
   if (p === '/export') {
-    if (!mo.big) return [200, { path: `/data/exports/${b.name}.gguf`, tensors: o.project.edits.map((e) => e.tensor), ollama: b.name, log: '' }];
+    if (!mo.big) { const path = `/data/projects/${mo.name}/exports/${b.name.replace(/[:/]/g, '-')}.gguf`; return [200, { path, tensors: o.project.edits.map((e) => e.tensor), form: 'full', bytes: 2.7e9, serve: `llama-server -m ${path} --jinja`, ...registered(st, b.name) }]; }
     const full = b.form === 'full', dir = `/data/projects/${mo.name}/exports`, serve = full ? `llama-server -m ${dir}/${b.name}.gguf --jinja --host 127.0.0.1 --port 8080` : `llama-server -m ${mo.path} --lora ${dir}/${b.name}/${b.name}.lora.gguf --jinja --host 127.0.0.1 --port 8080`;
     if (b.form === 'adapter' && o.project.edits.some((e) => e.op !== 'strand')) return [500, { error: 'An adapter can only hold a strand (a learned change), and there are edits made by hand here. Save a full copy instead, or undo them.' }];
     if (b.form === 'adapter' && !o.project.edits.length && !o.live) return [500, { error: 'There is no strand to save as an adapter: build or apply one first.' }];
-    return [200, slow('export', st.slowMs, () => (full ? { form: 'full', path: `${dir}/${b.name}.gguf`, tensors: [...new Set(o.project.edits.map((e) => e.tensor))], bytes: planOf(o).sizes.file, serve }
-      : { form: 'adapter', path: `${dir}/${b.name}/${b.name}.lora.gguf`, folder: `${dir}/${b.name}`, base: mo.path, size: adapterBytes(o), bytes: adapterBytes(o), tensors: 24, command: serve, serve, script: 'llama-server.sh', text: '' }), [full ? 'Writing 12 of 36 GB' : 'Writing the adapter'])];
+    return [200, Object.assign(slow('export', st.slowMs, () => (full ? { form: 'full', path: `${dir}/${b.name}.gguf`, tensors: [...new Set(o.project.edits.map((e) => e.tensor))], bytes: planOf(o).sizes.file, serve }
+      : { form: 'adapter', path: `${dir}/${b.name}/${b.name}.lora.gguf`, folder: `${dir}/${b.name}`, base: mo.path, size: adapterBytes(o), bytes: adapterBytes(o), tensors: 24, command: serve, serve, script: 'llama-server.sh', text: '' }), [full ? 'Writing 12 of 36 GB' : 'Writing the adapter']), { form: b.form || 'full', bytes: full ? planOf(o).sizes.file : adapterBytes(o) })];
   }
-  if (G && p === '/strands') return [200, { strands: o.strands, documents: [], captures: [{ path: '/v/captures/chat.jsonl', folder: '/v/captures', title: 'Movement for my platformer', model: mo.name, route: 'local', episodes: 12, verdicts: { accepted: 9, corrected: 2, unrated: 1 }, modified: Date.now() / 1000, pairs: 2 }], status: { live: o.live, merged: [...new Map(o.project.edits.filter((e) => e.op === 'strand').map((e) => [e.strand, { id: e.strand, name: e.name }])).values()] }, unfinished: st.unfinished || [], settings: { reader: { base_url: 'http://127.0.0.1:11434/v1', model: '', saved: false } } }];
+  if (G && p === '/strands') return [200, { strands: o.strands, documents: [], captures: [{ path: '/v/captures/chat.jsonl', folder: '/v/captures', title: 'Movement for my platformer', model: mo.name, route: 'local', episodes: 12, verdicts: { accepted: 9, corrected: 2, unrated: 1 }, modified: Date.now() / 1000, pairs: 2 }], status: { live: o.live, merged: [...new Map(o.project.edits.filter((e) => e.op === 'strand').map((e) => [e.strand, { id: e.strand, name: e.name }])).values()] }, unfinished: st.unfinished || [], settings: { reader: { base_url: 'http://127.0.0.1:11434/v1', model: '', api_key: '', api_key_env: '', saved: false }, capture_folders: [], scanned: ['/v/captures'] } }];
   if (p === '/strands/build' || p === '/strands/resume') return [200, slow('strand', st.slowMs, () => {
     st.unfinished = (st.unfinished || []).filter((x) => x.id !== b.id);
     const id = `s${st.nextId++}`, n = b.steps || 40, report = { steps: n, planned: n, batch: 8, examples: 10, held_out: 1, kept_step: n, stopped: false, learned: true, text: `${n} steps of 8 examples: loss 2.10 → 0.62. On 1 examples it wasn't trained on: 2.05 → 1.31, so what it learned carries over.` }, targets = mo.graph ? [...new Set([mo.L >> 1, mo.L - 1].map((l) => outOf(mo, l)).filter(Boolean))] : ['blk.7.attn_output.weight', 'blk.11.attn_output.weight'];

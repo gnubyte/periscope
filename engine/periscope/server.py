@@ -90,7 +90,8 @@ def ok(x):
 def status(request: Request):
     """The engine's state and its running jobs. A web page from another site (see origin_allowed and host_allowed)
     gets the jobs of the private routes left out (packs, books, Godot, variants, benchmarks, training exports, LoRA
-    recipes and evaluations, cloud fetches: _private_job): their results hold private material."""
+    recipes and evaluations, cloud fetches: _private_job): their results hold private material. "opened" counts the models
+    opened since the engine started: when it changes, everything known about the open model is out of date."""
     import torch
     mem = None
     if E.model is not None and torch.backends.mps.is_available():
@@ -98,7 +99,8 @@ def status(request: Request):
     elif E.model is not None and torch.cuda.is_available():
         mem = torch.cuda.memory_allocated()
     foreign = _foreign_origin(request)
-    return {**E.status, "model": E.model_name, "gpu_bytes": mem,
+    return {**E.status, "model": E.model_name, "path": None if foreign else (E.model_info or {}).get("path"), "opened": E.opened,
+            "gpu_bytes": mem,
             "jobs": [j.as_dict() for j in E.jobs.values() if not j.done and not (foreign and _private_job(j))],
             "n_edits": len(E.project.get("edits", [])) if E.project else 0, "pid": os.getpid()}
 
@@ -386,12 +388,14 @@ def strand_export(sid: str):
 
 @app.post("/strands/{sid}/adapter")
 async def strand_adapter(sid: str, req: Request):
-    """Write a strand of a big model as a LoRA file for llama-server --lora, in a folder with a README and a start script:
-    {"name"?, "k"? (strength), "peft"?: true for transformers' format too, "folder"?}."""
+    """Write a strand of any model as a LoRA file for llama-server --lora, in a folder with a README and a start script:
+    {"name"?, "k"? (strength), "peft"?: true for transformers' format too (Qwen4 and GLM-5.3), "folder"?, "form"?: "full" for a
+    whole copy of the model with the strand built in, instead of an "adapter"}."""
     from .big import adapter
     b = await req.json()
     k = None if b.get("k") is None else _number(b, "k", 1.0, float)
-    return await run_in_threadpool(adapter.export_strand, E, sid, b.get("folder"), b.get("name"), k, bool(b.get("peft")))
+    return await run_in_threadpool(adapter.export_strand, E, sid, b.get("folder"), b.get("name"), k, bool(b.get("peft")),
+                                   str(b.get("form") or "adapter"))
 
 
 @app.post("/strands/import")
@@ -877,13 +881,15 @@ async def pack_compile(key: str, req: Request):
 
 @app.post("/packs/{key}/promote")
 async def pack_promote(key: str, req: Request):
-    """Job, on the loaded model. {"name": the new model's name, "register": true (Ollama), "force": false}."""
+    """Job, on the loaded model. {"name": the new model's name, "register": true (Ollama), "force": false, "form": "adapter" or
+    "full" (default: a full copy of a model held in memory whole, an adapter for every other)}."""
     b = await _body(req)
     pack = _pack(key)
     E.require()
     register, force = _flag(b, "register", True), _flag(b, "force", False)
     return PJ.start(E, "pack-promote", lambda job: PJ.promote(
-        E, pack, str(b.get("name") or ""), register=register, force=force, log=job.line), pack)
+        E, pack, str(b.get("name") or ""), register=register, force=force, log=job.line,
+        form=b.get("form") or None), pack)
 
 
 @app.get("/packs/{key}/scorecards")
@@ -1455,8 +1461,8 @@ async def variants_inspect(req: Request):
 @app.post("/variants/plan")
 async def variants_plan(req: Request):
     """{"model_path", "packs": [...] or "a,b", "name", "cfg", "teacher": {base_url, model}, "target_url",
-    "target_model", "register"}: the plan (variant.plan): method, steps with commands, what is missing, warnings.
-    Changes nothing."""
+    "target_model", "register", "full_copy": false}: the plan (variant.plan): method, steps with commands, what is missing,
+    warnings. "full_copy": besides an adapter, write the whole model with the adapter built in. Changes nothing."""
     b = _variant_body(await _body(req), 'Name the model file: "model_path": "/path/to/model.gguf"')
     with _NotFoundAs404():
         return await run_in_threadpool(PV.http_plan, b, _pack_store(), data=E.data_dir, engine=E)
@@ -1465,7 +1471,7 @@ async def variants_plan(req: Request):
 @app.post("/variants/build")
 async def variants_build(req: Request):
     """Job. {"name", "model_path", "packs", "register" (default: if Ollama is installed), "force": false, "cfg",
-    "recompile", "replace", "target_url", "target_model"}. A compile build trains on the loaded model, so it waits
+    "recompile", "replace", "target_url", "target_model", "full_copy"}. A compile build trains on the loaded model, so it waits
     for any compile or promote (one at a time); a retrieval build records the recipe at once."""
     b = _variant_body(await _body(req), 'Name the model file: "model_path": "/path/to/model.gguf"')
     with _NotFoundAs404():
@@ -1475,7 +1481,7 @@ async def variants_build(req: Request):
 @app.post("/variants/{slug}/rebuild")
 async def variants_rebuild(slug: str, req: Request):
     """Job. {"model_path": the newer base file, "register", "force", "recompile", "cfg", "target_url",
-    "target_model"}: the variant made again on a new base, with its packs at their current versions."""
+    "target_model", "full_copy"}: the variant made again on a new base, with its packs at their current versions."""
     b = _variant_body(await _body(req), 'Name the new base model file: "model_path": "/path/to/model.gguf"')
     with _NotFoundAs404():
         return await run_in_threadpool(PV.start_rebuild, E, slug, b, _pack_store())

@@ -777,7 +777,7 @@ class ConvertScriptTest(_Recipes):
     def run_script(self, d: Path, *args, **env):
         e = {**os.environ, "DRY_RUN": "1", **env}
         for k in ("SERVED_GGUF", "BASE_HF_DIR", "FUSE", "SERVER_ARGS", "ADAPTER_DIR", "LORA_SCALE", "EXL3_HQ",
-                  "EXL3_EXTRA", "MERGED_DIR", "LLAMA_CPP_DIR", "PERISCOPE"):
+                  "EXL3_EXTRA", "MERGED_DIR", "LLAMA_CPP_DIR", "PERISCOPE", "LLAMA_SERVER"):
             if k not in env:
                 e.pop(k, None)
         return subprocess.run(["bash", str(d / "convert_and_serve.sh"), *args], capture_output=True, text=True,

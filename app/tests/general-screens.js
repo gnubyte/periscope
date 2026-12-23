@@ -86,7 +86,7 @@ describe('Any other model on every screen', { skip: pw ? false : 'Playwright is 
     await page.addInitScript(([p, vs]) => { localStorage.setItem('periscope.plain', p); for (const v of vs) localStorage.setItem(`periscope.guide.${v}`, 'hidden'); }, [plain ? '1' : '0', guides ? [] : VIEWS]);
     await page.goto(`${engine.url}/__app/index.html?port=${engine.port}`);
     if (kind) await page.waitForFunction(() => S.struct, null, { timeout: 20000 });
-    const o = { engine, page,
+    const o = { engine, page, errors,
       text: (sel) => page.$eval(sel, (e) => e.innerText.replace(/\s+/g, ' ').trim()),
       until: (f, a) => page.waitForFunction(f, a),
       go: async (v) => { await page.evaluate((x) => go(x), v); await page.waitForTimeout(60); },
@@ -169,7 +169,7 @@ describe('Any other model on every screen', { skip: pw ? false : 'Playwright is 
     const g = await o.page.evaluate(() => ({ ffn: bigMap().geo.eH, mix: bigMap().geo.rH })); assert.equal(g.ffn, 0); assert.ok(g.mix > 100);
     await o.pick({ type: 'cell', id: 'L3.H5' });
     const s = await o.text('#inspector'); assert.match(s, /group of 8 channels/); assert.match(s, /no picture of which word looked at which/); assert.doesNotMatch(s, /\bhead 5\b/);
-    await o.pick({ type: 'cell', id: 'L3.G0' }); assert.match(await o.text('#inspector'), /no such part.*no network of its own/);
+    await o.pick({ type: 'cell', id: 'L3.G0' }); assert.match(await o.text('#inspector'), /no such part\. This layer has no feed-forward network of its own/);
     await o.ask(); assert.equal(await o.page.$('#route'), null, 'nothing about experts');
     await o.go('weights'); assert.match(await o.page.evaluate(() => S.tensor), /ssm_out\.weight$/, 'the weight it opens with is one it has');
   });
@@ -186,7 +186,7 @@ describe('Any other model on every screen', { skip: pw ? false : 'Playwright is 
     const o = await open(t, 'hybrid', { view: 'atlas' }); if (!o) return;
     await o.pick({ type: 'layer', l: 1 }); let s = await o.text('#blockDetail'); assert.match(s, /word-by-word layer.*24 knowledge groups/); assert.doesNotMatch(s, /look back/);
     await o.pick({ type: 'layer', l: 0 }); s = await o.text('#blockDetail'); assert.match(s, /memory-style layer/); assert.match(s, /no network of its own/);
-    assert.match(await o.text('#inspector'), /no network of its own/);
+    assert.match(await o.text('#inspector'), /This layer has no feed-forward network of its own/);      // (the engine's reason)
     const fits = await o.page.evaluate(() => { const g = bigMap().geo; return [g.W <= g.view, g.cw]; }); assert.ok(fits[0] && fits[1] >= 3, `118 columns of ${fits[1]} px fit without scrolling`);
   });
   test('hundreds of experts: quick, every one reachable, and what a word used stays readable', async (t) => {
@@ -225,5 +225,122 @@ describe('Any other model on every screen', { skip: pw ? false : 'Playwright is 
     const o = await open(t, 'llama', { view: 'atlas' }); if (!o) return;
     await o.pick({ type: 'cell', id: 'L4.H3' }); await o.page.click('#aW'); await o.until(() => S.view === 'weights' && S.tview);
     assert.deepEqual(await o.page.evaluate(() => [S.tensor, S.wsel.x0, S.wsel.x1]), ['blk.4.attn_output.weight', 384, 511]);
+  });
+  test('heads beside heads: some look back, some keep a memory, and they have different names', async (t) => {
+    const o = await open(t, 'pair', { view: 'atlas' }); if (!o) return;
+    const intro = await o.text('#main'); assert.match(intro, /Top rows: 8 context readers that look back; 24 context readers that keep a memory\./);
+    await o.pick({ type: 'cell', id: 'L2.H7' }); let s = await o.text('#inspector'); assert.match(s, /Full attention · head 7 of 8/); assert.match(s, /context reader in layer 2 of 36: it looks back/);
+    await o.pick({ type: 'cell', id: 'L2.H8' }); s = await o.text('#inspector'); assert.match(s, /Running memory · head 0 of 24/); assert.match(s, /in layer 2 of 36/); assert.doesNotMatch(s, /it looks back at earlier words/); await o.fine('a memory head');
+    await o.pick({ type: 'layer', l: 2 }); s = await o.text('#blockDetail'); assert.match(s, /Attention 8 heads · 128 numbers each/); assert.match(s, /Running memory 24 heads · 64 numbers each/); await o.fine('the layer');
+    s = await o.text('#inspector'); assert.match(s, /attention\) 8 × 128/i); assert.match(s, /memory\) 24 × 64/i);
+  });
+
+  /* ---------------------------------------------------------------- one model after the other */
+  // Opens another model the way a person does: the model button, then Open beside it.
+  const swap = async (o, path, name) => {
+    const n = await o.page.evaluate(() => S.gen); await o.page.click('#modelPill'); await o.page.click(`[data-path="${path}"]`);
+    await o.until(([k, p]) => S.gen !== k && S.struct && S.struct.path === p, [n, path]); await o.page.waitForTimeout(80); assert.equal(await o.text('#pillName'), name || await o.text('#pillName'));
+  };
+  test('another model starts clean: no steering, answers, comparisons or measurements of the one before', async (t) => {
+    const o = await open(t, 'deep'); if (!o) return; const { page } = o;
+    await o.ask(); await page.evaluate(() => { S.steerCfg = { cat: 'math', layer: 119, k: 9 }; S.steer = { ...S.steerCfg }; });
+    await o.go('debug'); await o.start('#runDiff', /^\/compare$/); await o.until(() => S.diff); assert.equal(o.engine.posts(/^\/compare$/).at(-1).body.steer[0].layer, 119, 'this one is steered');
+    await o.go('skills'); await o.start('#runProfile', /^\/skills\/run$/); await o.until(() => S.skills.results && S.skills.results.profile);
+    await swap(o, GENERAL.llama.path, GENERAL.llama.name);
+    assert.deepEqual(await page.evaluate(() => [S.steer, S.trace, S.diff, S.verify, S.module, S.targets, S.home && S.home.tr, S.skills.results || null, S.strands, S.buildRes].map((x) => x || null)), Array(10).fill(null));
+    assert.ok(await page.evaluate(() => S.steerCfg.layer < 32), 'the layer to steer at is one this model has');
+    for (const v of VIEWS) { await o.go(v); await o.fine(`${v}, after another model`); assert.doesNotMatch(await o.text('#main'), /steering: /); }
+    await o.ask('Hello'); assert.deepEqual(o.engine.posts(/^\/trace$/).at(-1).body.steer, [], 'and its first answer is not steered');
+  });
+  test('two files with one name: the folder tells them apart, and the second is a model of its own', async (t) => {
+    const m = GENERAL.llama, there = `/other/disk/${m.path.split('/').pop()}`;
+    const o = await open(t, 'llama', { setup: (e) => e.state.models.push({ ...e.state.models.find((x) => x.path === m.path), path: there }) }); if (!o) return; const { page } = o;
+    await o.ask(); await page.click('#modelPill'); await page.waitForSelector(`[data-path="${there}"]`);
+    assert.deepEqual(await page.$$eval('.mrow .twin', (xs) => xs.map((x) => x.textContent)), ['in m', 'in other/disk'].map((x, i) => (i ? 'in …/disk' : x)));
+    await o.fine('the list with two of a name'); await page.click(`[data-path="${there}"]`);
+    await o.until((p) => S.struct && S.struct.path === p && !document.querySelector('#overlay .overlay'), there);
+    assert.equal(await page.evaluate(() => S.trace), null, 'the first one’s answer is gone, though the name is the same');
+    await o.go('workshop'); assert.ok((await page.$$eval('#main option', (xs) => xs.map((x) => x.textContent))).filter((x) => x.includes(m.name)).every((x) => /in (m|…\/disk)/.test(x)));
+    await page.evaluate(() => api('/modules', { name: 'jump', components: ['L4.H3'], source: 'skills:code' }).then(() => { S.struct.project.modules.jump = { components: ['L4.H3'], source: 'skills:code' }; S.module = 'jump'; S.method = 'patch'; }));
+    await o.go('transplant'); await page.waitForSelector('.tgt[data-t]'); const rows = await page.$$eval('.tgt[data-t]', (xs) => xs.map((x) => [x.dataset.t, x.innerText])); assert.deepEqual(rows.filter((r) => r[1].includes(m.name)).map((r) => r[0]).sort(), [m.path, there].sort());
+    await page.click(`.tgt[data-t="${m.path}"]`); assert.equal(await page.$$eval('.tgt.on[data-t]', (xs) => xs.length), 1, 'one of the two is chosen'); await o.fine('two targets of a name');
+    await o.start('#build', /^\/transplant\/build$/); await o.until(() => S.buildRes); assert.equal(o.engine.posts(/build$/).at(-1).body.target, m.path, 'and the file it writes to is the chosen one');
+  });
+  test('the same file opened once more is a new start, and an answer that comes too late is not shown', async (t) => {
+    const o = await open(t, 'llama', { setup: (e) => { e.state.slowMs = 700; e.state.wordMs = 40; } }); if (!o) return; const { page } = o;
+    await o.go('skills'); await o.start('#runProfile', /^\/skills\/run$/);
+    // (another window opens another model meanwhile, and the first one's measurement is answered after that)
+    await page.evaluate((p) => { window.__late = follow({ id: Object.keys(S.jobs)[0] || 'x', kind: 'skills', done: false }, 'x').catch(() => null); return api('/load', { name: '', path: p }); }, GENERAL.mamba.path);
+    await o.until((p) => S.struct && S.struct.path === p, GENERAL.mamba.path); await page.waitForTimeout(900);
+    assert.equal(await page.evaluate(() => (S.skills.results || {}).profile || null), null, 'nothing of the first model is on the second one’s screens'); await o.fine('skills of the second model');
+  });
+  test('the button of the model is green only while one is open', async (t) => {
+    const o = await open(t, null); if (!o) return; const { page } = o, colour = () => page.$eval('#modelPill .dot', (e) => getComputedStyle(e).backgroundColor);
+    await o.until(() => document.querySelector('.mrow')); assert.equal(await o.text('#pillName'), 'No model'); const none = await colour();
+    await page.click(`[data-path="${GENERAL.llama.path}"]`); await o.until(() => S.struct); assert.notEqual(await colour(), none);
+    o.engine.state.open = null; o.engine.state.failed = 'This file is damaged: 98% of the weights are zeros. Download it again.'; await o.until(() => !S.struct);
+    assert.equal(await colour(), none, 'grey again when the engine has none'); await o.until(() => /This file is damaged/.test(document.body.innerText));
+  });
+
+  /* ---------------------------------------------------------------- what a person typed or is looking at stays */
+  for (const kind of ['llama', 'qwen35']) test(`${kind}: a job that ends doesn’t take the screen away, nor what is being typed`, async (t) => {
+    const o = await open(t, kind, { setup: (e) => { e.state.slowMs = 500; } }); if (!o) return; const { page } = o;
+    await o.go('skills'); await o.start('#runProfile', /^\/skills\/run$/);
+    await o.go('trace'); await page.fill('#prompt', 'a question I am still wri'); await page.focus('#prompt');
+    await o.until(() => S.skills.results && S.skills.results.profile); await page.waitForTimeout(250);
+    assert.deepEqual(await page.evaluate(() => [S.view, document.querySelector('#prompt').value, document.activeElement.id]), ['trace', 'a question I am still wri', 'prompt']);
+    await o.go('start'); await page.fill('#hPrompt', 'another one'); await o.go('atlas'); await o.go('start'); assert.equal(await page.inputValue('#hPrompt'), 'another one', 'kept while another screen was open');
+    await o.go('trace'); assert.equal(await page.inputValue('#prompt'), 'a question I am still wri');
+  });
+
+  /* ---------------------------------------------------------------- words */
+  test('a model of experts tells the story of a word', async (t) => {
+    const o = await open(t, 'k3', { view: 'start' }); if (!o) return;
+    await o.page.fill('#hPrompt', 'What is the capital of France?'); await o.start('#hRun', /^\/trace$/); await o.until(() => S.home && S.home.story); await o.page.waitForTimeout(120);
+    const s = await o.text('#hResult'); assert.match(s, /Here is what it said/i); assert.match(s, /Block expert \d+ in layer \d+/); assert.match(s, /\bexpert/); await o.fine('the story');
+  });
+  test('an answer without a word says so, in place of an empty box', async (t) => {
+    const o = await open(t, 'llama', { view: 'start', setup: (e) => { e.state.answer = ['']; } }); if (!o) return;
+    await o.page.fill('#hPrompt', 'Hello'); await o.start('#hRun', /^\/trace$/); await o.until(() => S.home && S.home.tr); await o.page.waitForTimeout(150);
+    assert.match(await o.text('#hResult'), /It ended its answer at once, without writing a word\. Try another question/); assert.equal(o.engine.state.log.filter((x) => /\/story/.test(x.path)).length, 0, 'there is no word to tell the story of'); await o.fine('no answer');
+  });
+  test('a chat template that can’t be used is told, and so is a speed, in round numbers', async (t) => {
+    const o = await open(t, 'pair', { view: 'atlas', setup: () => {} }); if (!o) return;
+    const words = async () => { await o.go('start'); return `${await o.text('body')} `; };
+    assert.match(await words(), /Measured when it opened: 155 words a second/); assert.doesNotMatch(await words(), /155\.391/); assert.doesNotMatch(await words(), /Its answers can be odd/);
+    o.engine.state.open.m = { ...o.engine.state.open.m, chat: { own: false, problem: 'This model’s own chat template can’t be used here (it asks for a function that isn’t there), so a plain one is used.', thinks: false } };
+    await o.page.reload(); await o.until(() => S.struct); assert.match(await words(), /own chat template can’t be used here .* Its answers can be odd because of that\./); await o.fine('start, with a plain template');
+    await o.go('trace'); await o.page.fill('#maxNew', '8'); await o.page.dispatchEvent('#maxNew', 'change'); await o.until(() => /under a second/i.test(document.querySelector('#trEst').innerText));
+    assert.match(await o.text('#trEst'), /^Under a second/);      // (not "About under a second")
+  });
+  test('one very long word wraps, wherever it is written', async (t) => {
+    const long = 'Donaudampfschifffahrtsgesellschaftskapitänsmütze'.repeat(8), o = await open(t, 'llama', { setup: (e) => { e.state.answer = [' ', long, long, ' .']; } }); if (!o) return;
+    await o.ask(long); await o.fine('trace'); await o.go('debug'); await o.start('#runDiff', /^\/compare$/); await o.until(() => S.diff); await o.fine('the comparison');
+    await o.go('start'); await o.page.fill('#hPrompt', long); await o.start('#hRun', /^\/trace$/); await o.until(() => S.home && S.home.tr); await o.page.waitForTimeout(150); await o.fine('start');
+  });
+
+  /* ---------------------------------------------------------------- where Ollama isn't installed */
+  test('without Ollama a small model’s copy is a file, with the command that runs it', async (t) => {
+    const o = await open(t, 'qwen35', { view: 'weights', setup: (e) => { e.state.noOllama = true; } }); if (!o) return; const { page } = o;
+    await page.evaluate(() => api('/edits', { tensor: S.struct.layers[0].tensors[0].name, op: 'zero', x0: 0, x1: 1, y0: 0, y1: 1, k: 0, note: 'zero' }).then(refreshStruct)); await o.until(() => S.struct.project.edits.length === 1); await o.go('weights');
+    await page.click('#export'); await o.until(() => /isn't on this computer/.test((document.querySelector('#expRes') || {}).innerText || '')); const s = await o.text('#expRes');
+    assert.match(s, /^Saved \/data\/projects\/.*\.gguf/); assert.match(s, /llama-server -m \/data\/projects\/.*\.gguf --jinja/); assert.doesNotMatch(s, /ollama run|undefined/); await o.fine('the copy');
+  });
+  test('a module goes into a file as a file, and into an Ollama model as one, if Ollama is there', async (t) => {
+    const ready = async (o) => { await o.page.evaluate(() => api('/modules', { name: 'jump', components: ['L1.H0'], source: 'skills:code' }).then(() => { S.struct.project.modules.jump = { components: ['L1.H0'], source: 'skills:code' }; S.module = 'jump'; S.method = 'amplify'; })); await o.go('transplant'); await o.page.waitForSelector('.tgt[data-t]'); };
+    let o = await open(t, 'qwen35'); if (!o) return;
+    await ready(o); assert.equal(await o.text('#build'), 'Build a copy'); assert.doesNotMatch(await o.page.inputValue('#outName'), /:latest/); await o.page.click('#build'); await o.until(() => S.buildRes);
+    let s = await o.text('#main'); assert.match(s, /Built \(2 tensors patched\) → \/data\/projects\//); assert.doesNotMatch(s, /ollama run|undefined/); assert.match(s, /llama-server -m/); await o.fine('built from a file');
+    o = await open(t, 'granite', { setup: (e) => { e.state.noOllama = true; } }); await ready(o); assert.equal(await o.text('#build'), 'Build & register with Ollama'); await o.page.click('#build'); await o.until(() => S.buildRes);
+    s = await o.text('#main'); assert.match(s, /Ollama isn't on this computer, so the new model wasn't added to it/); assert.match(s, /llama-server -m/); assert.doesNotMatch(s, /undefined|ollama run/); await o.fine('built without Ollama');
+    o = await open(t, 'granite'); await ready(o); await o.page.click('#build'); await o.until(() => S.buildRes); assert.match(await o.text('#main'), /ollama run /);
+  });
+
+  /* ---------------------------------------------------------------- the Workshop */
+  test('a file no variant can be made of: step 1 says why, and there is nothing to plan or to build', async (t) => {
+    const o = await open(t, null, { setup: (e) => { e.state.packs = [{ id: 'p', slug: 'p', name: 'A pack', facts: { confirmed: 3 }, sources: 1, probes: 2, meta: {} }]; } }); if (!o) return; const { page } = o;
+    await page.click('#goWorkshop'); await page.fill('#wsPath', '/m/nomic-embed-text-v2-Q8_0.gguf'); await page.click('[data-ws="usePath"]'); await page.click('[data-wspack]'); await o.until(() => /No variant of this one/.test(document.querySelector('#main').innerText));
+    const s = await o.text('#main'); assert.match(s, /doesn't write text: it turns a text into numbers/); assert.match(s, /There is nothing to plan/); assert.equal(await page.$eval('#wsBuildBtn', (b) => b.disabled), true); await o.fine('workshop, a file without a way');
+    assert.ok(o.errors.length && o.errors.every((x) => /status of 400/.test(x)), `${o.errors}`); o.errors.length = 0;      // (the browser notes the engine's refusal)
   });
 });

@@ -23,6 +23,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -136,7 +137,7 @@ class Env(big.Env):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        for p in (mock.patch.dict(os.environ, {"HF_TOKEN": ""}),
+        for p in (mock.patch.dict(os.environ, {"HF_TOKEN": "", "PERISCOPE_ENGINE": ""}),
                   *(mock.patch.object(m, "pick_device", lambda: torch.device(DEVICE)) for m in (engine_module, server_side()))):
             p.start()
             cls.addClassCleanup(p.stop)
@@ -445,6 +446,36 @@ class Picker(Env):
         E.set_model_folder(add=str(self.room))
         return {Path(m["path"]).stem: m for m in E.models()}
 
+    def test_files_that_go_with_a_model_or_are_none(self):
+        """They aren't in the list, or say what is wrong with them; opening one by hand says the same."""
+        room = self.dir / "others"
+        room.mkdir()
+
+        def typed(name, kind, **tensors):
+            w = gguf.GGUFWriter(str(room / name), "llama")
+            w.add_type(kind)
+            for k, shape in tensors.items():
+                w.add_tensor(k, np.zeros(shape, np.float32))
+            w.write_header_to_file(), w.write_kv_data_to_file(), w.write_tensors_to_file(), w.close()
+        typed("lora.gguf", "adapter", a=(4, 8)), typed("important.gguf", "imatrix", a=(4, 8)), typed("words.gguf", "model")
+        typed("eyes.gguf", "mmproj", a=(4, 8))
+        whole = Path(header(room / "whole.gguf", "llama")).read_bytes()
+        (room / "half.gguf").write_bytes(whole[:-200]), (room / "page.gguf").write_bytes(b"<html>404</html>" * 20)
+        (room / "nothing.gguf").write_bytes(b"")
+        E = Engine(str(self.dir / "data"))
+        E.set_model_folder(add=str(room))
+        rows = {Path(m["path"]).stem: m for m in E.models()}
+        for name, said, listed in (("lora", "adapter", False), ("important", "imatrix", False), ("words", "none of its weights", None),
+                                   ("eyes", "sees pictures", False), ("half", "is missing. Download or copy it again", True),
+                                   ("page", "isn’t a GGUF model", True), ("nothing", "isn’t a GGUF model", True)):
+            with self.subTest(name):
+                self.fails("/load", {"name": "x", "path": str(room / f"{name}.gguf")}, said)
+                if listed is not None:
+                    self.assertEqual(name in rows, listed)
+                if name in rows:
+                    self.assertFalse(rows[name]["supported"])
+                    self.assertIn(said, rows[name]["why"])
+
     def test_every_kind_of_file(self):
         rows = self.rows()
         for arch, (_, word) in self.ODD.items():
@@ -528,23 +559,55 @@ class Picker(Env):
 
 
 class Opening(Env):
+    def test_a_family_of_its_own_that_does_something_else(self):
+        """Files of the families written out here that their code would compute wrongly, or not at all, go to the general engine:
+        no family's own code gives another answer than llama.cpp without a word."""
+        for name in ("gemma3-dense", "qwen35-dense", "granitemoe-dense", "granitemoe-moe", "glm5-next-moe", "qwen4exp-moe"):
+            with self.subTest(name):
+                self.load(self.model(name))
+                E, ids = server.E, [3, 17, 50, 81, 22, 9]
+                self.assertEqual(self.get("/structure").get("engine") == "graph", name != "glm5-next-moe")
+                got, _ = E.model.forward(ids, E.model.new_state())
+                with contextlib.closing(GraphModel(GGUFFile.open(str(E.gf.path)), log=lambda s: None)) as m:
+                    want, _ = m.forward(ids, m.new_state())
+                self.assertLess(float(((got.float().cpu() - want.float().cpu()) ** 2).mean() / want.float().var()), 1e-4)
+
     def test_one_after_another(self):
         """Switching, closing and failing leave no program behind, no file open and no memory in use."""
         a, b = self.model("llama-dense"), self.model("mamba-dense")
         self.load(a)
         self.assertEqual(helpers() if sys.platform.startswith("linux") else 1, 1)
-        first = server.E.model
-        job = self.post("/labels/run")
-        self.load(b)
-        self.assertTrue(self.wait(job)["stopped"])
+        first, step, opened = server.E.model, engine_module.Job.step, self.get("/status")["opened"]
+
+        def slow(job, *args):                                       # (as on a model of real size: still at it when the other one comes)
+            until = time.time() + 30
+            while not job.stopping and time.time() < until:
+                time.sleep(0.01)
+            step(job, *args)
+        with mock.patch.object(engine_module.Job, "step", slow):
+            job = self.post("/labels/run")
+            self.load(b)
+            self.assertTrue(self.wait(job)["stopped"])
         self.assertEqual(self.get("/structure")["arch"], "mamba")
+        self.assertEqual(self.get("/status")["opened"], opened + 1)                          # what the app tells another model by
         self.assertEqual(helpers() if sys.platform.startswith("linux") else 1, 1)
         with self.assertRaises(Exception):
             first.forward([5], first.new_state())
         del first
         lost = self.model("llama-dense", "lost", without=("blk.1.ffn_down.weight",))
-        st = self.load(lost, ok=False)
+        said = self.post("/trace", {"prompt": "Hi", "max_new": 2})["text"]
+        self.fails("/load", {"name": "x", "path": str(lost)}, "blk.1.ffn_down.weight")      # found out before the open model has to go
+        if sys.platform.startswith("linux"):
+            self.assertNotIn("lost.gguf", big.Loading.files(self))                                           # (it can be deleted at once)
+        st = self.get("/status")
+        self.assertEqual((st["model"], st["path"], st["opened"]), (Path(b).stem, str(b), opened + 1))
+        web = self.http.get("/status", headers={"Origin": "https://a.page.example"}).json()              # a page in a browser
+        self.assertEqual((web["model"], web["path"]), (Path(b).stem, None))                                  # sees no folders of yours
+        self.assertEqual(self.post("/trace", {"prompt": "Hi", "max_new": 2})["text"], said)
+        with mock.patch.object(engine_module, "llama_says_no", lambda path: None):          # and where only opening it shows it
+            st = self.load(lost, ok=False)
         self.assertIn("blk.1.ffn_down.weight", st["msg"])
+        self.assertIn(f"{Path(b).stem} was closed to make room for it", st["msg"])
         self.assertIsNone(st["model"])
         self.assertEqual(helpers(), 0)
         self.fails("/trace", {"prompt": "Hi"})
@@ -607,9 +670,92 @@ class Opening(Env):
     def test_a_file_without_a_vocabulary(self):
         path = self.model("llama-dense", words=False)
         self.fails("/load", {"name": "x", "path": path}, "without a vocabulary")
+        server.E.close_model()
         with mock.patch.object(Engine, "why_not", staticmethod(lambda *a: None)):          # and if it is opened all the same
-            self.assertIn("no vocabulary", self.load(path, ok=False)["msg"])
+            st = self.load(path, ok=False)
+            self.assertIn("no vocabulary", st["msg"])
+            self.assertNotIn("closed to make room", st["msg"])                              # (none was open)
         self.assertEqual(helpers(), 0)
+
+    def test_two_asked_for_at_once(self):
+        """Two clicks at the same moment: one model is opened, and the other request is told so."""
+        a, b = self.model("llama-dense"), self.model("mamba-dense")
+        E, told, ready, one = server.E, [], threading.Barrier(2), engine_module.Engine._load
+
+        def slow(E, *args):
+            time.sleep(0.1)
+            one(E, *args)
+
+        def ask(path):
+            ready.wait()
+            try:
+                E.load("x", str(path))
+            except RuntimeError as e:
+                told.append(str(e))
+        with mock.patch.object(engine_module.Engine, "_load", slow):
+            both = [threading.Thread(target=ask, args=(p,)) for p in (a, b)]
+            [t.start() for t in both], [t.join() for t in both]
+        self.assertEqual(told, ["A model is already loading"])
+        until = time.time() + 60
+        while E.status["state"] == "loading" and time.time() < until:
+            time.sleep(0.01)
+        self.assertEqual(E.status["state"], "ready", E.status)
+        self.load(b)                                                                        # and the next one can be opened
+        self.nothing_left()
+
+    def test_damaged_files(self):
+        """Files of the right size with the wrong things in them: said, instead of opening a model that answers nonsense."""
+        good = self.model("llama-dense")
+        self.load(good)
+        for holes, says in ((0.6, None), (0.1, "only zeros")):
+            path = self.model("llama-dense", f"holes-{holes}")
+            f = GGUFFile.open(str(path))
+            places = [f.where(n) for n, t in f.tensors.items() if len(t.shape) > 1 and int(t.shape[1]) > 1]
+            left = holes * sum(p.n_bytes for p in places)
+            with open(path, "r+b") as f:
+                for p in sorted(places, key=lambda p: -p.offset):                          # from the end, as a download breaks off
+                    if left > 0 and (says is None or p.n_bytes <= left):
+                        f.seek(p.offset), f.write(bytes(p.n_bytes))
+                        left -= p.n_bytes
+            if says is None:
+                self.fails("/load", {"name": "x", "path": str(path)}, "only zeros where its weights should be", "Download it again")
+                self.assertEqual(self.get("/status")["path"], str(good))
+            else:
+                self.assertIn(says, self.load(path)["msg"])
+        for value, says in ((float("nan"), "no number at all"), (0.0, "every word equally likely")):
+            path = self.model("llama-dense", f"broken-{value}")
+            at = GGUFFile.open(str(path)).where("output_norm.weight")
+            self.assertEqual(int(at.ggml_type), 0)
+            with open(path, "r+b") as out:
+                out.seek(at.offset), out.write(np.full(at.n_bytes // 4, value, np.float32).tobytes())
+            self.load(good)
+            msg = self.load(path, ok=False)["msg"]
+            self.assertIn(says, msg)
+            self.assertRegex(msg, r"Download it again\. \S+ was closed to make room for it: open it again to go on\.$")
+        self.nothing_left()
+
+    def test_files_of_the_same_name(self):
+        """Two files called the same are two models: what is made of one never lands on the other."""
+        one, two = self.dir / "one" / "same.gguf", self.dir / "two" / "same.gguf"
+        for d, source in ((one, "llama-dense"), (two, "mamba-dense")):
+            d.parent.mkdir()
+            Path(self.model(source, f"{d.parent.name}-source")).rename(d)
+        self.load(one)
+        E = server.E
+        self.post("/edits", {"tensor": "blk.0.attn_output.weight", "op": "zero", "x0": 0, "x1": 3, "y0": 0, "y1": 3})
+        folder = E.proj_dir()
+        self.load(two)
+        self.assertNotEqual(E.proj_dir(), folder)
+        self.assertEqual((E.project["edits"], self.get("/status")["n_edits"]), ([], 0))
+        self.load(one)
+        self.assertEqual((E.proj_dir(), len(E.project["edits"])), (folder, 1))
+        moved = self.dir / "three" / "same.gguf"                                            # a file that is moved keeps what is its own
+        moved.parent.mkdir()
+        E.close_model()
+        one.rename(moved)
+        self.load(moved)
+        self.assertEqual((E.proj_dir(), len(E.project["edits"])), (folder, 1))
+        self.nothing_left()
 
 
 # ------------------------------------------------------------------------------------------------ texts
@@ -703,6 +849,68 @@ class Words(Env):
                 got = theirs("/v1/chat/completions", {**ask, "temperature": 0})
             self.assertEqual(got["choices"][0]["message"]["content"].strip(), said)
 
+    CHANNELS = ("{% for m in messages %}{% if m.role == 'assistant' %}{% if m.thinking %}<|start|>assistant<|channel|>analysis<|message|>"
+                "{{ m.thinking }}<|end|>{% endif %}<|start|>assistant<|channel|>final<|message|>{{ m.content }}<|return|>{% else %}"
+                "<|start|>{{ m.role }}<|message|>{{ m.content }}<|end|>{% endif %}{% endfor %}{% if add_generation_prompt %}<|start|>assistant{% endif %}")
+    THINK = ("{% for m in messages %}<|im_start|>{{ m.role }}\n{% if m.reasoning_content %}<think>\n{{ m.reasoning_content }}\n</think>\n\n"
+             "{% endif %}{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% if enable_thinking %}"
+             "<think>\n{% else %}<think>\n\n</think>\n\n{% endif %}{% endif %}")
+
+    def saying(self, text):
+        """The open model writes this, whatever it is asked, and then ends its answer."""
+        E = server.E
+        ids, at = [*E.tok.encode(text), E.tok.eos], []
+
+        def forward(m, new, state, **_):
+            at.append(None)
+            said = torch.zeros(m.vocab)
+            said[ids[len(at) - 1]] = 1
+            return said, None
+        return mock.patch.object(GraphModel, "forward", forward)
+
+    def test_what_it_thinks_first_comes_apart_from_the_answer(self):
+        """As the model's own template marks it; a thought that isn't finished is no answer."""
+        gpt = "<|channel|>analysis<|message|>Hm, so.<|end|><|start|>assistant<|channel|>final<|message|>Yes! 1 < 2."
+        for name, template, marks, cases in (
+                ("channels", self.CHANNELS, ("<|channel|>analysis<|message|>", "<|end|>", "<|start|>assistant<|channel|>final<|message|>"),
+                 ((gpt, False, "Hm, so.", "Yes! 1 < 2."), ("<|channel|>final<|message|>Yes!", False, None, "Yes!"), ("Yes!", False, None, "Yes!"),
+                  ("<|channel|>analysis<|message|>Hm", False, "Hm", ""))),
+                ("think", self.THINK, ("<think>", "</think>", ""),
+                 (("Hm.\n\nSo </b>.\n</think>\n\nYes!", True, "Hm.\n\nSo </b>.", "Yes!"), ("Yes! </think>", False, None, "Yes! </think>"),
+                  ("<think>Hm</think>Yes!", False, "Hm", "Yes!"))),
+                ("plain", CHATML, None, (("<think>Hm</think>Yes!", False, None, "<think>Hm</think>Yes!"),))):
+            self.load(self.model("llama-dense", name, template=template))
+            E = server.E
+            self.assertEqual(E.tok.chat.thinking, marks)
+            for text, think, thought, said in cases:
+                with self.subTest(name, text=text):
+                    ask = {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": think}}
+                    with self.saying(text):
+                        r = self.post("/v1/chat/completions", ask)["choices"][0]
+                    self.assertEqual((r["message"].get("reasoning_content"), r["message"]["content"], r["finish_reason"]), (thought, said, "stop"))
+                    with self.saying(text):
+                        lines = self.http.post("/v1/chat/completions", json={**ask, "stream": True}).text.split("\n\n")
+                    got = [json.loads(x[6:])["choices"][0]["delta"] for x in lines if x.startswith("data: {")]
+                    self.assertEqual(["".join(x.get(k, "") for x in got) for k in ("reasoning_content", "content")], [thought or "", said])
+                    if not think:
+                        self.assertEqual(openai_api.reply_text("llama", E.tok, E.tok.encode(text)), said)
+
+    def test_the_templates_people_have(self):
+        """llama.cpp keeps a copy of many models' chat templates: how each marks a thought is found in it."""
+        folder = Path(os.environ.get("LLAMA_CPP") or (Path(LLAMA).resolve().parents[2] if LLAMA else "none")) / "models" / "templates"
+        if not folder.is_dir():
+            self.skipTest("llama.cpp's source isn't here (LLAMA_CPP)")
+        from graph_native_test import ENDS, Marks
+        for name, want in {"openai-gpt-oss-120b": ("<|channel|>analysis<|message|>", "<|end|>", "<|start|>assistant<|channel|>final<|message|>"),
+                           "Qwen-Qwen3-0.6B": ("<think>", "</think>", ""), "mistralai-NemoChonk": ("[THINK]", "[/THINK]", ""),
+                           "ByteDance-Seed-OSS": ("<seed:think>", "</seed:think>", ""), "GLM-4.6": ("<think>", "</think>", ""),
+                           "deepseek-ai-DeepSeek-R1-Distill-Llama-8B": ("<think>", "</think>", ""),
+                           "google-gemma-4-31B-it": ("<|channel>thought", "<channel|>", ""),
+                           "CohereForAI-c4ai-command-r7b-12-2024-tool_use": ("<|START_THINKING|>", "<|END_THINKING|>", "<|START_RESPONSE|>"),
+                           "meta-llama-Llama-3.1-8B-Instruct": None, "Qwen-Qwen2.5-7B-Instruct": None, "google-gemma-2-2b-it": None}.items():
+            text = (folder / f"{name}.jinja").read_text(encoding="utf-8")
+            self.assertEqual(llama.Chat("x", Marks(text + "<|channel><channel|>" * ("gemma-4" in name), ENDS), text).thinking, want, name)
+
     def test_long_texts(self):
         """The limit is said in plain words, before anything is computed; an answer stops at it."""
         self.load(self.model("llama-dense", "short", more={"llama.context_length": 256}))
@@ -729,6 +937,26 @@ class Words(Env):
 
 # ------------------------------------------------------------------------------------------- parts that can't be had
 class Parts(Env):
+    def test_two_ways_in_one_layer(self):
+        """Falcon-H1's layers have heads that look back beside heads that keep a memory: each says which it is."""
+        self.load(self.model("falcon-h1-dense"))
+        for x in self.get("/structure")["layers"]:
+            parts = x["mixer"]["parts"]
+            self.assertEqual([(p["unit"], p["back"]) for p in parts], [("head", True), ("head", False)])
+            self.assertEqual(sum(p["n"] for p in parts), x["mixer"]["n"])
+        self.load(self.model("llama-dense"))
+        self.assertNotIn("parts", self.get("/structure")["layers"][0]["mixer"])
+
+    def test_rows_that_are_no_words(self):
+        """An output matrix can have more rows than the model has words. What a part promotes is one of its words all the same."""
+        self.load(self.model("inkling2-moe"))
+        E = server.E
+        rows = E.model.out_w.full(torch.arange(E.model.out_w.shape[0]))
+        self.assertGreater(len(rows), E.model.vocab)
+        for found in E._top_tokens(rows.cpu(), 6, 4):
+            self.assertTrue(all(E.tok.piece(i) is not None for row in found for i in row))
+            self.assertLess(max(map(max, found)), E.model.vocab)
+
     def test_what_can_not_be_cut_out(self):
         """A module of parts whose weights lie mixed with others' is refused; one of a head works as a frozen head does."""
         self.load(self.model("llama-dense"))

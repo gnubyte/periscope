@@ -654,8 +654,9 @@ class EngramSpec:
             log.warning("engram spec: %s", msg)
 
         if arch != ARCH:
-            soft(f"architecture is {arch!r}, not {ARCH!r}; only qwen4exp's PLE hash is ported "
-                 "(deepseek41's Engram uses a token map and per-layer hash sets)")
+            soft(f"This is a {arch} model. The rows of an n-gram table can be worked out for Qwen4 35B-A3B; nearly every other "
+                 f"model has no such table. (By its code: only {ARCH}'s PLE hash is ported; deepseek41's Engram uses a token map "
+                 "and per-layer hash sets.)")
         pre = f"{arch}."
 
         def kv(name: str, required: bool = True) -> KV | None:

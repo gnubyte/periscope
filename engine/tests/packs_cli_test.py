@@ -820,6 +820,13 @@ class JobsUnitTest(Env):
         (d / "config.json").write_text(json.dumps({**cfg, "scorecard_id": "sc-2"}))
         self.assertIsNone(jobs.compiled_verdict(pack, "tiny"))
         self.assertIsNone(jobs.compiled_verdict(pack, "another-model"))
+        # Another file that only has the same name wasn't scored by it; one that was moved was.
+        mine, other = self.data.parent / "mine.gguf", self.data.parent / "other.gguf"
+        (d / "config.json").write_text(json.dumps({**cfg, "pack_version": 9, "scorecard_id": "sc-1", "model_path": str(mine)}))
+        self.assertTrue(jobs.compiled_verdict(pack, "tiny", str(other))["promote"])
+        mine.write_text("")
+        self.assertIsNone(jobs.compiled_verdict(pack, "tiny", str(other)))
+        self.assertTrue(jobs.compiled_verdict(pack, "tiny", str(mine))["promote"])
 
     def test_pointing_the_teacher_elsewhere_forgets_the_old_key(self):
         from periscope.engine import Engine

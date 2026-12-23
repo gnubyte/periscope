@@ -711,7 +711,8 @@ def make_recipe(packs, out_dir=None, *, model: str = "auto", base_gguf=None, bas
         warnings.append(f"model={model!r}, but the GGUF's architecture is {garch!r}, not "
                         f"{' or '.join(MODEL_ARCHS[model])}: the recipe's {model} settings (target modules, the "
                         f"fuse step, the server and EXL3 steps) are {model}'s and may not fit it. Check that "
-                        f"base_gguf is the GGUF you serve")
+                        f"base_gguf is the GGUF you serve. There are recipes for Qwen4 and GLM-5.3-Flash only; any other "
+                        f"model is trained on this computer (`python -m periscope.packs variant build`, method local-lora)")
     elif not gguf_info and hf_type and hf_model != model:
         warnings.append(f"model={model!r}, but base_hf's config.json says model_type {hf_type!r}, not "
                         f"{model}'s: the recipe's {model} settings may not fit it. Check that base_hf is the model "

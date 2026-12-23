@@ -574,6 +574,10 @@ class Use(Case):
             self.near(y, m.text().read(ids, "all").logits[-4:], 1e-4)
             m.llama._proc.kill()
             m.llama._proc.wait()
+            m.llama.tokenize("Hi")             # which starts it again: the new one has read nothing yet
+            self.near(t.read([3]).logits, m.text().read([*ids, 3]).logits, 1e-4)
+            m.llama._proc.kill()
+            m.llama._proc.wait()
             self.assertIn(t.rewind(10), (0, 10))
             m.close()
             with self.assertRaises(LlamaError):

@@ -1526,11 +1526,12 @@ def latest_compile(pack: Pack) -> dict | None:
     return best
 
 
-def compiled_verdict(pack: Pack, model_name: str) -> dict | None:
+def compiled_verdict(pack: Pack, model_name: str, path: str | None = None) -> dict | None:
     """The verdict of the pack's newest compile on the model named `model_name` (the one its strand now holds for
     that model), from that compile's compiled/<fingerprint>/lora/scorecard.json; None if that compile wasn't
     scored. A scorecard an earlier compile left behind doesn't count (see `scorecard_matches`): a recompile with
-    scoring off is unscored, whatever the compile before it scored."""
+    scoring off is unscored, whatever the compile before it scored. `path`: the model's file, to tell it from another that
+    has the same name."""
     best = None
     for c in pack.compiled():
         if c.get("compiler") != "lora":
@@ -1540,6 +1541,9 @@ def compiled_verdict(pack: Pack, model_name: str) -> dict | None:
         except (OSError, ValueError):
             continue
         if not isinstance(cfg, dict) or cfg.get("model") != model_name or cfg.get("legacy"):
+            continue
+        its = cfg.get("model_path")
+        if path and its and os.path.exists(its) and os.path.realpath(its) != os.path.realpath(path):
             continue
         if best is None or str(cfg.get("created", "")) > str(best[0].get("created", "")):
             best = (cfg, c.get("scorecard"))
@@ -1558,7 +1562,7 @@ def promote(E, pack: Pack, out_name: str, register: bool = True, force: bool = F
     If the last scorecard of the pack's compile on this model said it isn't worth keeping, this refuses unless
     `force` (the scorecard, not the training loss, decides). A compile that was never scored is promoted, and the
     result notes it."""
-    import shutil as _shutil
+    from ..gguf_io import ollama_program
     from . import compile_lora as cl
     out_name = (out_name or "").strip()
     if out_name.startswith("ollama:"):
@@ -1569,13 +1573,13 @@ def promote(E, pack: Pack, out_name: str, register: bool = True, force: bool = F
         raise ValueError(f'"form" must be "adapter" or "full" (got {form!r}).')
     form = form or ("adapter" if getattr(getattr(E, "model", None), "big", False) else "full")
     register = register and form == "full"                                             # an adapter isn't Ollama's
-    if register and _shutil.which("ollama") is None:
+    if register and ollama_program() is None:
         raise RuntimeError("Ollama isn't installed (or not on PATH), so the new model can't be registered with it. "
                            "Install Ollama, or write just the GGUF (--no-register / \"register\": false).")
     if getattr(E, "model", None) is None:
         raise RuntimeError("No model is loaded: open the model the pack was compiled on first.")
     with model_lock(E):         # no compile may swap the strand between the verdict check and the merge
-        verdict = compiled_verdict(pack, E.model_name)
+        verdict = compiled_verdict(pack, E.model_name, (getattr(E, "model_info", None) or {}).get("path"))
         if verdict is not None and not verdict.get("promote") and not force:
             raise RuntimeError(f"The last scorecard of {pack.slug} compiled on {E.model_name} says it isn't worth "
                                f"keeping (" + "; ".join(verdict.get("reasons") or []) + "). Promote it anyway with "

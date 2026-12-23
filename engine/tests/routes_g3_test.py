@@ -1108,6 +1108,25 @@ class LoraTest(Env):
 # ====================================================================================================== scoring
 
 
+class FormTest(Env):
+    """Whether a strand or a pack is written as an adapter or as a whole new file is up to whoever asks."""
+
+    def test_the_form_asked_for_reaches_the_work(self):
+        from periscope.big import adapter
+        from periscope.packs import jobs
+        c = self.client()
+        slug = self.make_pack(c, "Taste")
+        with mock.patch.object(type(self.E), "require", lambda E: None), \
+                mock.patch.object(jobs, "promote", return_value={"path": "x"}) as promote:
+            for body, want in (({}, None), ({"form": "full"}, "full"), ({"form": "adapter"}, "adapter")):
+                self.done(c, c.post(f"/packs/{slug}/promote", json={"name": "x", "register": False, **body}))
+                self.assertEqual((promote.call_args.kwargs["form"], promote.call_args.kwargs["register"]), (want, False))
+        with mock.patch.object(adapter, "export_strand", return_value={"path": "x"}) as export:
+            for body, want in (({}, "adapter"), ({"form": "full"}, "full")):
+                self.assertEqual(c.post("/strands/abc/adapter", json={"name": "x", **body}).status_code, 200)
+                self.assertEqual(export.call_args.args[-1], want)
+
+
 class ScoreTest(Env):
     def test_book_questions_never_go_to_a_hosted_model_or_judge_unless_allowed(self):
         c = self.client()

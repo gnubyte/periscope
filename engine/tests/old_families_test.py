@@ -383,6 +383,26 @@ class AsInt8(Case):
         m.ffn_perm = [torch.arange(FF).flip(0)] * m.L
         m.forward(self.ids, m.new_state(), rec, [qwen35.Intervention(0, "ffn", 23)])
 
+    def test_numbers_too_large_for_16_bits(self):
+        """Gemma 3 multiplies its words' vectors by the root of their length, and the largest pass 65,504 in real files: what is
+        recorded of a text is then kept in 32 bits, where 16 would make it infinite and everything read from it no number."""
+        t = tensors("gemma3")
+        t["token_embd.weight"] = t["token_embd.weight"] * 30000          # (each layer's norms take the size out again)
+        m = self.model(self.file("gemma3", t), exact=False)
+        rec = qwen35.Recorder(m.L)
+        lg = m.forward(self.ids, m.new_state(), rec, logits_for="all")[0]
+        resid = rec.cat()["resid"]
+        self.assertGreater(float(resid.abs().max()), 65504)
+        self.assertTrue(torch.isfinite(resid).all())
+        self.near(m.unembed(resid[-1].float()), lg, 1e-3 * float(lg.abs().max()))
+        ids, ps = m.lens(resid[:, -1], 3)
+        self.assertTrue(np.isfinite(np.asarray(ps)).all())
+        self.assertEqual(int(np.asarray(ids)[-1][0]), int(lg[-1].argmax()))
+        small = qwen35.Recorder(m.L)                                      # and others stay as small as they were
+        m = self.model(self.file("gemma3"), exact=False)
+        m.forward(self.ids, m.new_state(), small)
+        self.assertEqual(small.cat()["resid"].dtype, torch.float16)
+
     def test_a_strands_gradients_flow_through_merged_projections(self):
         w = merge(tensors("qwen35"), {**MERGED, "attn_qkv": QKV})
         grads = []

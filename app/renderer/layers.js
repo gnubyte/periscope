@@ -177,11 +177,23 @@
     return out;
   }
   /* A layer that reads the text in two ways side by side (heads, and a running memory) lists both in mixer.parts:
-     [{n, dim, unit}, …], in the order of their components; mixer.n counts all of them. unitAt says what component i is:
-     {n, dim, unit, at: its place among its own kind, way: which of the two}. */
+     [{n, dim, unit, back}, …], in the order of their components, the one that looks back first; mixer.n counts all of them.
+     unitAt says what component i is: {n, dim, unit, at: its place among its own kind, way: which of the two, and where there
+     are two, back: whether its way looks back at the words (else it keeps a memory)}. */
   function ways(m) { const ps = (m && Array.isArray(m.parts) ? m.parts : []).filter((p) => p && p.n > 0); return ps.length ? ps : m && m.n ? [m] : []; }
+  const looksBack = (p, way) => (p.back != null ? !!p.back : way === 0);
+  /* The ways of a layer with a name for each: `one` and `many`, and where both are made of the same thing (heads beside heads),
+     what tells them apart: "2 heads that look back and 2 heads that keep a memory". names: {head: [one, many], ...} */
+  function named(m, names) {
+    const ws = ways(m);
+    return ws.map((p, way) => {
+      const [one, more] = names[p.unit] || names.head, twin = ws.some((x, i) => i !== way && x.unit === p.unit), back = looksBack(p, way);
+      return { ...p, back, twin, one: one + (twin ? (back ? ' that looks back' : ' that keeps a memory') : ''), many: more + (twin ? (back ? ' that look back' : ' that keep a memory') : '') };
+    });
+  }
   function unitAt(m, i) {
-    let a = 0; for (const [way, p] of ways(m).entries()) { if (i < a + p.n) return { n: p.n, dim: p.dim || 0, unit: p.unit || 'head', at: i - a, way }; a += p.n; }
+    const ws = ways(m); let a = 0;
+    for (const [way, p] of ws.entries()) { if (i < a + p.n) return { n: p.n, dim: p.dim || 0, unit: p.unit || 'head', at: i - a, way, ...(ws.length > 1 ? { back: looksBack(p, way) } : {}) }; a += p.n; }
     return { n: (m && m.n) || 0, dim: (m && m.dim) || 0, unit: (m && m.unit) || 'head', at: i, way: 0 };
   }
 
@@ -199,6 +211,6 @@
     return by(...(part === 'mixer' ? [...M, ...F] : [...F, ...M])) || wide();
   }
 
-  const api = { KINDS, kind, which, and, base, stem, place, has, rows, ways, unitAt, mainTensor };
+  const api = { KINDS, kind, which, and, base, stem, place, has, rows, ways, named, unitAt, mainTensor };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.LAYERS = api;
 })(typeof window !== 'undefined' ? window : globalThis);

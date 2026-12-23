@@ -264,7 +264,7 @@ class Model:
                 return question()
             except LlamaError:
                 self._now = None
-                if self.llama.alive:
+                if self.llama.alive and not self.llama.lost:
                     raise
                 return question()              # its program was gone, but not the text: a new one can follow it
 

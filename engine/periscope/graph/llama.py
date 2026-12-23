@@ -34,6 +34,7 @@ from ..gguf_io import split_parts
 OPEN_SECONDS = 600        # how long the program may take to open a model, and to answer anything else, before it is
 ANSWER_SECONDS = 300      # taken for stuck (a damaged file can send llama.cpp round in circles)
 KEEP_TENSORS = 400_000    # graphs kept for steps of the same shape, counted in tensors (a big model's graph has 5,000)
+ANY_TIME = ("tokenize", "pieces", "vocab", "clear", "lora")      # questions that don't depend on the text read so far
 EXE = "periscope-graph" + (".exe" if os.name == "nt" else "")
 
 
@@ -218,6 +219,11 @@ class Llama:
         """Whether the program is running. When it isn't, the next question (or `clear()`) starts it again."""
         return self._proc is not None and self._proc.poll() is None
 
+    @property
+    def lost(self) -> bool:
+        """Whether the program went, and with it the text it had read: `clear()`, and read it again from its start."""
+        return self._lost is not None
+
     def close(self):
         with self._lock:
             self._closed = True
@@ -265,6 +271,13 @@ class Llama:
         with self._lock:
             if self._closed:
                 raise LlamaError("This model was closed.")
+            if self._proc is not None and self._proc.poll() is not None and (command in ANY_TIME or not self.pos and command != "open"):
+                # It was ended while nobody asked it anything, as computers do when memory is short. This question needs
+                # nothing of what it had read.
+                if self.pos:
+                    self._lost = f"llama.cpp's program is gone: {_ended(self._proc)}. The text read so far has to be read again from its start."
+                self.pos = 0
+                self._let_go()
             if self._proc is None:         # it crashed at an earlier question: start again
                 self._open()
             proc, late = self._proc, threading.Event()
@@ -496,12 +509,17 @@ def _environment():
 _NO_EFFORT = ("none", "no_think", "off", "disabled", "minimal", "low")
 # A thinking block that is open at the end of a prompt, and what closes it.
 _OPEN_THINKING = re.compile(r"(?:<(?P<tag>[\w:|]*think[\w:]*)>|(?P<start><\|?START_THINKING\|?>)|(?P<mark>\[THINK\]))\s*$", re.I)
+# The marks of thoughts in vocabularies whose templates don't show them (`Chat.thinking`).
+_THOUGHTS = (("<think>", "</think>", ""), ("[THINK]", "[/THINK]", ""), ("<|channel>thought", "<channel|>", ""),
+             ("<|START_THINKING|>", "<|END_THINKING|>", "<|START_RESPONSE|>"), ("<|inner_prefix|>", "<|inner_suffix|>", ""))
 
 
 class Chat:
     """How a model wants a conversation written: its file's own chat template. The same interface as tokenizer.ChatFormat,
     and `dialog` for several turns. `problem` says why the file's template isn't used, when it can't be.
-    `end_of_turn`: what the template writes after an answer, up to the mark that ends it (usually only that mark)."""
+    `end_of_turn`: what the template writes after an answer, up to the mark that ends it (usually only that mark).
+    `thinking`: (what the template writes before a thought, what after it, and what follows until the answer begins), as
+    ("<think>", "</think>", ""); None when it writes no thoughts."""
 
     def __init__(self, arch: str, tok: "Tokenizer", template: str | None):
         self.arch, self.tok = arch, tok
@@ -517,6 +535,7 @@ class Chat:
         self.template = source
         self.own = source == template
         self.end_of_turn = self._end_of_turn()
+        self.thinking = self._thinking()
 
     def _try(self, source: str) -> str | None:
         """What is wrong with this template, if it can't write a question. (Some want a list of tools, even an empty one.)"""
@@ -601,6 +620,29 @@ class Chat:
             if marks and not first and not after[:marks[0][0]].strip():
                 first = marks[0][2]
         return first or (self.tok.eos_token if self.tok.eos in self.tok.special else "")
+
+    def _thinking(self) -> tuple[str, str, str] | None:
+        said, thought, ask = "qzxAnswerqzx", "qzxThoughtqzx", {"role": "user", "content": "Hi"}
+        try:
+            asked = self._write([ask], True, True)
+            text = self._write([ask, {"role": "assistant", "content": said, **dict.fromkeys(("reasoning_content", "reasoning", "thinking"),
+                                                                                            thought)}], False, True)
+        except Exception:  # noqa: BLE001
+            asked = text = ""
+        before, _, rest = text.partition(thought)
+        after, found, _ = rest.partition(said)
+        if not found:                       # (a template may leave out what was thought, and open the next thought all the same)
+            m = _OPEN_THINKING.search(asked)
+            if m and not (m["tag"] or "").startswith("/"):
+                return m[0].strip(), self._close_thinking(asked).strip(), ""
+            return next((x for x in _THOUGHTS if all(mark in self.tok.vocab for mark in (x[0].removesuffix("thought"), x[1]))), None)
+        same = next((i for i, (a, b) in enumerate(zip(before, asked)) if a != b), min(len(before), len(asked)))
+        m = _OPEN_THINKING.search(before)
+        opens = m[0].strip() if m else before[same:].strip()
+        some = [(i, i + len(x)) for x in self.tok.marks if (i := after.find(x)) >= 0] or \
+            [m.span() for m in re.finditer(r"<[^<>\s]+>|\[[^\[\]\s]+\]", after)]
+        end = min(some, key=lambda x: (x[0], -x[1]), default=(0, len(after)))[1]
+        return (opens, after[:end].strip(), after[end:].strip()) if opens and after[:end].strip() else None
 
 
 class Tokenizer:

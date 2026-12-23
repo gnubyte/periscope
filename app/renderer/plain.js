@@ -123,9 +123,9 @@
 
   /* ---------- any model: said from /structure, with no list of families ---------- */
   const num = (n) => Number(n || 0).toLocaleString('en-US'), many = (n, one, more) => `${num(n)} ${n === 1 ? one : more || one + 's'}`;
-  // One head, channel or group of channels. x: {unit, dim, kind (LAYERS.kind), n} of its layer
+  // One head, channel or group of channels. x: {unit, dim, kind (LAYERS.kind), n} of its layer, and back where it has two ways
   function mixerPart(c, x) {
-    const at = `in layer ${c.l} of ${x.layers}`, k = x.kind;
+    const at = `in layer ${c.l} of ${x.layers}`, k = x.back == null ? x.kind : { ...x.kind, back: x.back };   // (of two ways of reading, its own)
     if (x.unit === 'channel') return `one <b>channel</b> ${at}: ${x.two ? 'beside its heads this layer' : `this layer ${k.back ? 'has no separate heads' : 'has no heads'}, it`} works on ${num(x.n)} lines of numbers side by side, and this is one of them`;
     if (x.unit === 'group') return `a <b>group of ${num(x.dim)} channels</b> ${at}: ${x.two ? 'beside its heads this layer' : 'this layer has no heads, it'} works on many lines of numbers side by side, and Periscope shows neighbouring ones as one part`;
     return `a <b>context reader</b> ${at}: ${k.back ? 'it looks back at earlier words to pull in context' : 'it keeps a running memory of the text and reads from that, instead of looking back at the words'}`;
@@ -144,7 +144,7 @@
   function layerText(l, st) {
     const x = st.layers[l], L = st.layers.length, k = LY.kind(x.type, st.layer_types), m = x.mixer || { n: 0 }, ws = LY.ways(m), f = x.ffn || { n: 0, kind: 'none' }, h = LY.has(x.tensors || [], x.type), two = [h.looks, h.linear || h.ssm || h.rwkv, h.blends].filter(Boolean).length > 1;
     const plain = String(k.plain || '').replace(/\s*\.?\s*$/, '.'), win = x.window > 0 && !/\d/.test(plain) ? ` It sees the last ${num(x.window)} tokens.` : '';
-    const parts = m.n ? ` It does that with ${LY.and(ws.map((p) => many(p.n, p.unit === 'head' ? 'context reader' : p.unit === 'group' ? 'group of channels' : 'channel', p.unit === 'group' ? 'groups of channels' : null)))}${ws.length === 1 && m.unit !== 'channel' && m.dim > 1 ? `, each holding ${num(m.dim)} numbers` : ''} (the blue boxes).` : k.code === 'none' ? '' : `${x.why && x.why.mixer ? ` ${x.why.mixer}` : ''}${h.looks || h.linear || h.ssm || h.rwkv || h.blends ? ' That part is the blue boxes.' : ''}`;
+    const parts = m.n ? ` It does that with ${LY.and(LY.named(m, { head: ['context reader', 'context readers'], group: ['group of channels', 'groups of channels'], channel: ['channel', 'channels'] }).map((p) => many(p.n, p.one, p.many)))}${ws.length === 1 && m.unit !== 'channel' && m.dim > 1 ? `, each holding ${num(m.dim)} numbers` : ''} (the blue boxes).` : k.code === 'none' ? '' : `${x.why && x.why.mixer ? ` ${x.why.mixer}` : ''}${h.looks || h.linear || h.ssm || h.rwkv || h.blends ? ' That part is the blue boxes.' : ''}`;
     const each = f.k || st.top_k, then = f.kind === 'expert' ? `${f.n > 1 ? `a router sends the word to ${each && each < f.n ? num(each) : 'some'} of its ${num(f.n)} experts` : 'the word goes to its one expert'} (the green boxes)${h.shared ? ', and one shared network works on every word' : ''}${h.neurons ? ', next to an ordinary network that every word goes through' : ''}`
       : f.n ? `the word goes through all of its neurons (the green boxes), which Periscope shows as ${many(f.n, 'knowledge group')}` : '';
     return `Layer ${l} is a <b>${k.word.replace(/ layer$/, '')}</b> layer (${k.name}). ${/^(This layer|It) /.test(plain) ? plain.replace(/^This layer/, 'It') : plain}${win}${two ? ' It has a second way of reading the text beside that one, drawn on its own line.' : ''}${parts} ${then ? `${m.n || k.code !== 'none' ? (x.parallel ? 'At the same time' : 'Then') : 'What it does have:'} ${then}.` : missing('ffn', x, k)} What it finds is added to the ${st.hp && st.hp.streams > 1 ? `${st.hp.streams} scratchpads` : 'shared scratchpad'}. It sits ${depth(l, L)}. Click a box to see or edit that weight grid.`;

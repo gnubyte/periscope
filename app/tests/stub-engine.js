@@ -92,7 +92,8 @@ function initialState() {
     reader: null, teacherSaved: true, visionUp: true, listed: [], helpersRoute: true, visionExtra: [], helperDelayMs: 0, helpersFail: 0,
     // an open model (stub-big.js) and how fast it works: a trace's first word and each word, slow jobs, loading; a
     // variant build that takes time; noStream / noEstimate: an engine without those; methods: what the plan offers
-    open: null, load: null, planDelayMs: 0, wordMs: 25, firstWordMs: 60, answerWords: 0, slowMs: 400, loadMs: 400, buildMs: 0, noStream: false, noEstimate: false, noStop: false, localLora: true,
+    // opened: how many models were opened so far (/status "opened"); noOllama, answer: see stub-big.js
+    open: null, load: null, planDelayMs: 0, wordMs: 25, firstWordMs: 60, answerWords: 0, slowMs: 400, loadMs: 400, buildMs: 0, noStream: false, noEstimate: false, noStop: false, localLora: true, opened: 0, noOllama: false, answer: null,
     jobs: {}, nextId: 1, log: [],
   };
 }
@@ -110,6 +111,7 @@ const EXTERNAL_LORA = {
 const PARAMS = { qwen4exp: 56e9, 'glm5-next': 320e9 };
 function plan(st, b) {
   const m = st.models.find((x) => x.path === b.model_path) || { name: path.basename(String(b.model_path || '')), arch: 'qwen35' };
+  if (/^nomic-bert/.test(m.arch)) throw Object.assign(new Error(`There is no variant to make of ${m.name}: ${m.why}`), { status: 400 });      // (it doesn't write text)
   const can = ['qwen35', 'gemma3', 'granitemoe'].includes(m.arch);
   const lm = m.arch === 'qwen4exp' ? 'qwen4' : m.arch === 'glm5-next' ? 'glm' : null, params = m.params || PARAMS[m.arch] || null;
   if (lm && st.localLora && m.supported !== false) return bigPlan(st, b, m, lm, params);
@@ -547,7 +549,7 @@ function start(st) {
   // a job that takes `ms`: progress and "eta" from the clock, `result()` at the end; a trace also has "partial"
   const slow = (kind, ms, result, msgs, words) => {
     const id = `j${st.nextId++}`;
-    st.jobs[id] = { id, kind, progress: 0, msg: 'starting', done: false, error: null, result: null, eta: null, stoppable: true, _t0: Date.now(), _ms: ms, _result: result, _msgs: msgs || ['Working'], _words: words };
+    st.jobs[id] = { id, kind, progress: 0, msg: 'starting', done: false, error: null, result: null, eta: +(ms / 1000).toFixed(2), stopped: false, stoppable: true, _t0: Date.now(), _ms: ms, _result: result, _msgs: msgs || ['Working'], _words: words };
     return pub(st.jobs[id]);
   };
   const pub = (j) => Object.fromEntries(Object.entries(j).filter(([k]) => !k.startsWith('_')));
@@ -597,16 +599,18 @@ function start(st) {
     if (req.method === 'POST' && p === '/helpers/models') { const sv = SERVERS[String(b.base_url || '').trim().replace(/\/+$/, '')]; if (sv && sv.delayMs) await wait(sv.delayMs); }
     if (req.method === 'GET') {
       if (p === '/status') {
+        const about = (o) => ({ model: o ? o.m.name : null, path: o ? o.m.path : null, opened: st.opened, gpu_bytes: o ? (o.m.big ? 21.3e9 : 4.6e9) : null, jobs: [], n_edits: o ? o.project.edits.length : 0, pid: 1 });
         if (st.load) {
           const f = (Date.now() - st.load.t0) / Math.max(1, st.loadMs);
-          if (f >= 1) { st.open = BIG.openModel(st.load.kind); st.load = null; } else return send(200, { state: 'loading', msg: f < 0.5 ? `loading weights ${Math.round(80 * f)}/40` : 'Warming up: measuring how fast it runs here', progress: +f.toFixed(3), model: null, plan_text: (BIG.PLANS[st.load.kind] || {}).text || null });
+          if (f >= 1) { st.open = BIG.openModel(st.load.kind, st.load.path); st.opened++; st.load = null; } else return send(200, { state: 'loading', msg: f < 0.5 ? `loading weights ${Math.round(80 * f)}/40` : 'Warming up: measuring how fast it runs here', progress: +f.toFixed(3), ...about(null), ...((BIG.MODELS[st.load.kind].plan || BIG.PLANS[st.load.kind]) ? { plan_text: (BIG.MODELS[st.load.kind].plan || BIG.PLANS[st.load.kind]).text } : {}) });
         }
-        if (st.open) return send(200, { state: 'ready', msg: `${st.open.m.name} loaded on mps`, progress: 1, model: st.open.m.name, gpu_bytes: st.open.m.big ? 21.3e9 : 4.6e9, jobs: [], n_edits: 0, pid: 1 });
-        return send(200, { state: 'idle', msg: 'No model loaded', progress: 0, model: null });
+        if (st.open) return send(200, { state: 'ready', msg: `${st.open.m.name} loaded on mps`, progress: 1, ...about(st.open), ...((st.open.m.plan || BIG.PLANS[st.open.kind]) ? { plan_text: (st.open.m.plan || BIG.PLANS[st.open.kind]).text } : {}) });
+        return send(200, { state: st.failed ? 'error' : 'idle', msg: st.failed || 'No model loaded', progress: 0, ...about(null) });
       }
       const mr = BIG.modelRoutes(st, 'GET', p, u, null, slow); if (mr) return send(...mr);
       if (p === '/structure') return send(400, { error: 'No model loaded' });
-      if (p === '/models') return send(200, st.models.map((m) => (st.open && st.open.m.path === m.path ? { ...m, loaded: true } : m)));
+      if (p === '/models') return send(200, st.models.map((m) => ({ title: m.name, gguf_type: 'model', d_model: null, n_params: null, n_params_from: 'shapes', layers: null, experts: null, quantization: null, size: null, size_bytes_total: null, big: false,
+        mem_need: m.size ? Math.round(1.1 * m.size) : null, why: null, fits: null, tokens_per_second: null, plan_text: null, missing_parts: [], family: BIG.FAMILY[m.arch] || null, ...m, loaded: !!st.open && st.open.m.path === m.path })));
       if (p === '/models/folders') return send(200, { known: [], custom: [] });
       if (p === '/packs') return send(200, { packs: st.packs.map(summary), roots: ['/home/me/KnowledgePacks'], home: '/home/me/KnowledgePacks' });
       if (p === '/variants') return send(200, { variants: st.variants });
@@ -632,9 +636,12 @@ function start(st) {
       return send(404, { detail: 'Not Found' });
     }
     if (p === '/load') {
-      const kind = Object.keys(BIG.MODELS).find((k) => BIG.MODELS[k].path === b.path || BIG.MODELS[k].name === b.name);
+      // (a second file of a model's name, in another folder, is opened as that model from there)
+      const file = st.models.find((x) => x.path === b.path), kind = Object.keys(BIG.MODELS).find((k) => BIG.MODELS[k].path === b.path) || Object.keys(BIG.MODELS).find((k) => BIG.MODELS[k].name === (b.name || (file && file.name)));
       if (!kind) return send(400, { error: `File not found: ${b.path || b.name}` });
-      st.open = null; st.load = { kind, t0: Date.now() }; return send(200, { state: 'loading', msg: 'Reading GGUF', progress: 0.02 });
+      for (const j of Object.values(st.jobs)) if (!j.done && j._ms != null && /^(labels|skills|trace|compare|export)/.test(j.kind)) stop(j);      // they worked on the model that goes
+      st.open = null; st.load = { kind, path: b.path, t0: Date.now() }; const plan = BIG.MODELS[kind].plan || BIG.PLANS[kind];
+      return send(200, { state: 'loading', msg: 'Reading GGUF', progress: 0.02, ...(plan ? { plan_text: plan.text } : {}) });
     }
     if ((m = /^\/jobs\/([^/]+)\/stop$/.exec(p))) {
       const j = st.jobs[decodeURIComponent(m[1])];
@@ -644,7 +651,7 @@ function start(st) {
     const r3 = newerRoutes(st, 'POST', p, u, b, job, pack); if (r3) return send(...r3);
     const rh = helperRoutes(st, 'POST', p, u, b, pack); if (rh) return send(...rh);
     if (p === '/variants/plan') await wait(st.planDelayMs);
-    if (p === '/variants/plan') return b.model_path ? send(200, plan(st, b)) : send(400, { error: 'model_path is required' });
+    if (p === '/variants/plan') { if (!b.model_path) return send(400, { error: 'model_path is required' }); try { return send(200, plan(st, b)); } catch (e) { return send(e.status || 500, { error: e.message }); } }
     if (p === '/variants/build' && plan(st, b).method === 'local-lora') {
       if (st.buildError) return send(200, job('variant', null, st.buildError));
       return send(200, slow('variant-build', st.buildMs || 400, () => bigBuild(st, b), ['combined 1 pack: 1874 facts, 96 behaviours, 120 tests', 'Finding where to train', 'Training: step 214 of 600', 'Asking 24 held-out questions', 'Writing the adapter']));
@@ -702,7 +709,7 @@ async function startEngine() {
     state, port, url: `http://127.0.0.1:${port}`,
     reset() { const fresh = initialState(); for (const k of Object.keys(state)) delete state[k]; Object.assign(state, fresh); },
     general() { state.models.push(...BIG.pickerRows()); },
-    open(kind, labeled) { state.open = kind ? BIG.openModel(kind) : null; if (labeled) BIG.label(state.open); return state.open; },
+    open(kind, labeled) { state.open = kind ? BIG.openModel(kind) : null; if (kind) state.opened++; if (labeled) BIG.label(state.open); return state.open; },
     posts(re) { return state.log.filter((x) => re.test(x.path)); },
     close() { return new Promise((r) => server.close(() => r())); },
   };

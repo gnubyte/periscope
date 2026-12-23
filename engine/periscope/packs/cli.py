@@ -68,8 +68,8 @@ it next to the file you have (--full-copy writes the whole model with it built i
 meanwhile (the packs' facts put in front of the model). To train on another machine instead, for two models: a private
 LoRA on your Spark (Qwen4 35B-A3B) or on rented GPUs (GLM-5.3-Flash): export-training, lora recipe / fuse / merge /
 exl3-command / eval / list and lora cloud; see docs/private-lora.md and docs/cloud-training.md. All of this is tested on
-tiny models of about 150 architectures and stand-in services: nothing has run on the real Qwen4 or GLM files, a Spark or a
-real cloud service yet.
+tiny models of about 150 architectures and stand-in services: nothing has run on the real Qwen4 or GLM files, a MacBook
+Pro, a Spark or a real cloud service yet.
 
 The teacher is a big model that reads documents, writes tests and judges answers: any OpenAI-compatible server.
 By default it is Vision's local API server ({VISION_URL}; turn it on in Vision > Settings > General >

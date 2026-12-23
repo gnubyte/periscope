@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import json
 import math
 import os
@@ -25,12 +26,15 @@ from .big.common import DENSE_GROUPS
 from .big.glm5next import Glm5Next
 from .big.qwen4exp import Qwen4Exp
 from .big.store import Experts, Matrix
+from . import projects
 from .data import CATEGORIES, CORPUS, PROBES, NEUTRAL
 from .gguf_io import (GGUFFile, GGUFSet, HeaderOnly, _open_reader, list_ollama_models, write_edited_gguf, edited_gguf_size, room_for,
-                      ollama_create, local_models, describe_file, known_model_folders, total_memory, _params_from_label)
+                      ollama_create, ollama_program, NO_OLLAMA, local_models, describe_file, known_model_folders, total_memory, _params_from_label)
 from .graph.anatomy import describe
 from .graph.general import GraphModel
 from .graph.llama import Llama, LlamaError, program
+from .graph.llama import why_not as llama_says_no
+from .projects import slug
 from .qwen35 import Qwen35, Recorder, Intervention, pick_device
 from .transformer import Transformer
 from .tokenizer import make_tokenizer
@@ -81,10 +85,6 @@ SENT_ROOM = 256 << 20      # bytes of a trace that are sent to the screens, at m
 MANY_PARTS = 30_000        # with more labeled parts than this, /structure sends only the short form of each label
 
 
-def slug(s: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", s).strip("_")
-
-
 def comp_id(l, kind, idx):
     return f"L{l}.{'H' if kind == 'mixer' else 'G'}{idx}"
 
@@ -118,6 +118,12 @@ def runs_on(arch: str | None, need: float = 0, mem: float = 0) -> str:
     return "memory" if arch in IN_MEMORY and not (mem and need > 0.8 * mem) else "graph"
 
 
+# GGUF files (their "general.type") that go with a model and aren't one.
+NO_MODEL = {"mmproj": "This is the part of a model that sees pictures (an “mmproj” file), not the language model itself. Open the other file.",
+            "adapter": "This is an adapter (a LoRA): a set of changes to a model, not a model itself. Open the model it was made for.",
+            "imatrix": "This file says which weights of a model matter most (an “imatrix”, used to make smaller copies). It isn’t a model itself."}
+
+
 def unknown_to_llama(arch: str) -> str | None:
     """Why llama.cpp opens no model of this architecture, or None if it does. LlamaError without the program that asks it."""
     return _unknown(arch, program())
@@ -138,8 +144,7 @@ def _unknown(arch: str, helper: str) -> str | None:
                 return (f"Its architecture is “{arch}”, which the llama.cpp in this version of Periscope doesn’t know. A newer Periscope "
                         "may.")
             if "CLIP cannot be used" in str(e):
-                return ("This is the part of a model that sees pictures (an “mmproj” file), not the language model itself. Open the "
-                        "other file.")
+                return NO_MODEL["mmproj"]
     return None
 
 
@@ -185,7 +190,45 @@ def shut(model):
         store.close()
 
 
+def put_away(gf):
+    """Close a model's files. (Not left to Python: an error that is being told can hold on to them for minutes.)"""
+    if gf is not None:
+        gf.close()
+
+
+def give_back():
+    """Hand freed memory back to Linux. (glibc keeps it for later, separately for every thread: gigabytes after a while.)"""
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (AttributeError, OSError, TypeError):       # macOS and Windows do it themselves
+        pass
+
+
 TRAINING = ("strand", "strand-refit", "pack-compile", "variant-build", "variant-rebuild")      # jobs that train the open model
+
+
+class Damaged(RuntimeError):
+    """What is in a model's file doesn't make a model."""
+
+
+def empty_share(gf, most: int = 400) -> float:
+    """How much of a model's matrices is nothing but zeros in its file, by size, from a look into the middle of each (of `most`
+    of them, evenly spread). Downloads often take all their room on the drive first: one that was broken off has the right
+    size, and zeros where the rest should be."""
+    names = [n for n, t in gf.tensors.items() if sum(int(x) > 1 for x in t.shape) > 1]
+    names, files, empty, total = names[::max(1, math.ceil(len(names) / most))], {}, 0, 0
+    try:
+        for n in names:
+            at = gf.where(n)
+            f = files.get(at.path) or files.setdefault(at.path, open(at.path, "rb", buffering=0))
+            take = min(at.n_bytes, 4096)
+            f.seek(at.offset + (at.n_bytes - take) // 2)
+            total += at.n_bytes
+            empty += 0 if any(f.read(take)) else at.n_bytes
+    finally:
+        for f in files.values():
+            f.close()
+    return empty / max(1, total)
 
 
 class Stopped(Exception):
@@ -281,6 +324,7 @@ class Engine:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.status = {"state": "idle", "msg": "No model loaded", "progress": 0.0}
+        self.opened = 0                              # how many times a model was opened: two files can have the same name
         self.gpu = ModelLock()
         self.model = None         # Qwen35, Transformer, one of the big families (big/common.py) or a GraphModel
         self.gf: GGUFFile | GGUFSet | None = None
@@ -300,6 +344,7 @@ class Engine:
         self.speed = None         # measured: {"tokens_per_second", "pass_seconds"}
         self._passes: list[tuple[int, float]] = []      # (tokens, seconds) of the first passes made with this model
         self._plans: dict = {}    # what the picker worked out about each file (`_about`)
+        self._opening = threading.Lock()                # held from the moment a model is asked for until it is being opened
 
     # ================================================================ jobs
     def run_job(self, kind: str, fn, expect: float | None = None) -> dict:
@@ -317,11 +362,15 @@ class Engine:
             except Stopped:
                 job.stopped, job.msg = True, "Stopped"
             except Exception as e:  # noqa: BLE001
+                if job.stopping:                # its model may have been closed under it: nothing went wrong
+                    job.stopped, job.msg = True, "Stopped"
+                    return
                 import traceback
                 traceback.print_exc()
                 job.error = str(e) or e.__class__.__name__
             finally:
                 job.done = True
+                give_back()
         threading.Thread(target=run, daemon=True).start()
         return job.as_dict()
 
@@ -391,6 +440,10 @@ class Engine:
         arch, how = m.get("arch"), runs_on(m.get("arch"), m.get("mem_need") or 0, mem)
         if how == "memory":
             return None
+        if m.get("gguf_type") in NO_MODEL:
+            return NO_MODEL[m["gguf_type"]]
+        if m.get("empty"):
+            return "This file holds a model’s words and settings, but none of its weights."
         if m.get("silent"):
             return f"This model (“{arch}”) {SILENT[m['silent']]}. Periscope works with models that read a text and write the next word."
         p = m.get("plan") or {}
@@ -480,6 +533,14 @@ class Engine:
     def load(self, name: str, path: str | None = None, turn: bool = False):
         """Open a model, in place of the one that is open. `turn`: it is a variant build that asks, for its base model. The
         jobs that train take turns (packs.jobs.model_lock) and this one has it, so none of the others is at work."""
+        if not self._opening.acquire(blocking=False):    # two asked at the same moment
+            raise RuntimeError("A model is already loading")
+        try:
+            self._load(name, path, turn)
+        finally:
+            self._opening.release()
+
+    def _load(self, name: str, path: str | None, turn: bool):
         if self.status["state"] == "loading":
             raise RuntimeError("A model is already loading")
         busy = None if turn else self.training()
@@ -515,8 +576,19 @@ class Engine:
             name, path = info["name"], info["path"]
             st["recent_files"] = [path] + [f for f in st["recent_files"] if f != path][:11]
             self._save_settings(st)
+        # What can be known before the open model has to go is found out here: then a file that is no good doesn't cost it.
+        gf = open_parts(info.get("parts") or [path])
+        try:
+            if (empty := empty_share(gf)) > 0.25:
+                raise Damaged(f"About {empty:.0%} of this model's file is empty: there are only zeros where its weights should be. The "
+                              "download was probably broken off. Download it again.")
+            how = runs_on(gf.arch(), info.get("mem_need") or 0, total_memory())
+            if how == "graph" and self.model is not None and (why := llama_says_no(info.get("parts") or path)):
+                raise RuntimeError(why)
+        except BaseException:
+            put_away(gf)
+            raise
         self.status = {"state": "loading", "msg": "Reading GGUF", "progress": 0.02}
-        parts = (info or {}).get("parts") or [path]
 
         def log(msg):
             m = re.match(r"loading weights (\d+)/(\d+)", msg)
@@ -524,20 +596,19 @@ class Engine:
                 self.status["progress"] = 0.05 + 0.9 * int(m.group(1)) / int(m.group(2))
             self.status["msg"] = msg
 
+        before = self.model_name
+
         def run():
-            gf = None
             try:
-                gf = open_parts(parts)
-                how = runs_on(gf.arch(), (info or {}).get("mem_need") or 0, total_memory())
                 try:
-                    note = self._open(gf, how, name, info or {"name": name, "path": path}, log)
+                    note = self._open(gf, how, name, info, log)
                 except Exception as e:  # noqa: BLE001
                     if how == "graph":
                         raise
                     # A variant that the code written for this family doesn't have, or more than fits in memory. (What it has
                     # read so far is let go of: the traceback would hold it.)
                     e.__traceback__ = None
-                    print(f"{name}: {e}. Trying the general engine instead.", flush=True)
+                    print(f"{name}: {str(e).rstrip('.')}. Trying the general engine instead.", flush=True)
                     try:
                         program()
                     except LlamaError as missing:
@@ -546,19 +617,25 @@ class Engine:
                         raise RuntimeError(f"{str(e).rstrip('.')}. {missing}") from e
                     self.status = {"state": "loading", "msg": "Opening it another way", "progress": 0.02}
                     try:
-                        note = self._open(gf, "graph", name, info or {"name": name, "path": path}, log)
+                        note = self._open(gf, "graph", name, info, log)
                     except Exception as again:  # noqa: BLE001 - what the family's own code said is about this file
                         print(f"{name}: {again}", flush=True)
-                        raise e from None
+                        raise (again if isinstance(again, Damaged) else e) from None
+                if empty > 0.02:
+                    rest = f"but about {empty:.0%} of its weights are only zeros: if nobody made them so, the file is damaged"
+                    note = f"{note}; {rest}" if note else rest
                 self.status = {"state": "ready", "msg": f"{name} loaded on {self.model.device}" + (f", {note}" if note else ""),
                                "progress": 1.0, **({"plan_text": self.plan["text"]} if self.plan else {})}
             except Exception as e:  # noqa
                 import traceback
                 traceback.print_exc()
-                if gf is not None and hasattr(gf, "close") and gf is not self.gf:
-                    gf.close()
-                why = f"This file is incomplete: it holds no “{e.args[0]}”" if isinstance(e, KeyError) and e.args else str(e)
-                self.status = {"state": "error", "msg": why or e.__class__.__name__, "progress": 0.0}
+                if gf is not self.gf:
+                    put_away(gf)
+                why = (f"This file is incomplete: it holds no “{e.args[0]}”" if isinstance(e, KeyError) and e.args else str(e)) or \
+                    e.__class__.__name__
+                if before and self.model is None:
+                    why = f"{why}{'' if why.endswith(('.', '!', '?', ')')) else '.'} {before} was closed to make room for it: open it again to go on."
+                self.status = {"state": "error", "msg": why, "progress": 0.0}
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -584,6 +661,7 @@ class Engine:
                 tok.chat.default_system = info.get("system")
                 speed, passes = self._warm_up(model, tok)
             self.gf, self.tok, self.model, self.model_name, self.model_info = gf, tok, model, name, info
+            self.opened += 1
             self.plan, self.speed, self._passes = plan, speed, passes
             return self.load_project()
         except BaseException:
@@ -613,10 +691,10 @@ class Engine:
         self.traces.clear()
         self.edit_cache.clear()
         shut(model)
-        if hasattr(gf, "close"):
-            gf.close()
+        put_away(gf)
         if torch.backends.mps.is_available():
             torch.mps.empty_cache()
+        give_back()
 
     def _plan_big(self, gf) -> dict:
         """What to expect of a big model here. When it doesn't fit in memory, the speed of its drive decides, so that is
@@ -634,9 +712,9 @@ class Engine:
         """The first pass through a model, timed, and a few single tokens: ({"tokens_per_second", "pass_seconds"},
         [(tokens, seconds)]).
 
-        A big model also gets the first text 16 times side by side. That uses the same experts again, so it tells apart
-        what a weight costs (read, expanded) and what a token costs (multiplied). Without it, how long labeling or
-        training takes could only be told to within a factor of ten."""
+        A big model also gets the first text 16 times side by side (fewer times where that would take long). That uses the
+        same experts again, so it tells apart what a weight costs (read, expanded) and what a token costs (multiplied).
+        Without it, how long labeling or training takes could only be told to within a factor of ten."""
         big = getattr(model, "big", False)
         ids, st = tok.doc("Hello world, warming up. The quick brown fox jumps over the lazy dog.") or [0], model.new_state()
         ids = ids[:max(1, getattr(model, "n_ctx", 1 << 30) - 8)]
@@ -648,11 +726,19 @@ class Engine:
             model.forward(ids, model.new_state(), logits_for="none")
         t0 = time.monotonic()
         lg, _ = model.forward(ids, st, hooks=hooks)
+        broken = bool(torch.isnan(lg).any() or (lg == math.inf).any())
+        if broken and not isinstance(model, GraphModel):         # (the general engine may do better)
+            raise RuntimeError("This file's numbers don't work out with the way Periscope computes this family of models.")
+        if broken or float(lg.max()) == float(lg.min()):
+            raise Damaged("The numbers in this model's file don't work out: " + (
+                "its answer to the first words is no number at all" if broken else "it finds every word equally likely") +
+                ". The file is probably damaged. Download it again.")
         nxt = int(lg.argmax())
         passes = [(len(ids), time.monotonic() - t0)]
         self.status.update(msg="Warming up: measuring the speed", progress=0.6)
         if big:
-            many = 16
+            busy = passes[0][1] - model.timing[-1]["read_seconds"]       # (a slow computer isn't kept busy for minutes with it)
+            many = 16 if busy < 5 else 6 if busy < 12 else 3
             model.forward_many([ids] * many, logits_for="none", hooks=[
                 {"streams": lambda l, x: self.status.update(progress=0.6 + 0.3 * (l + 1) / model.L)}] + [None] * (many - 1))
         t1, n = time.monotonic(), 0
@@ -732,14 +818,21 @@ class Engine:
         return self.model
 
     # ================================================================ project persistence
+    def _file(self) -> tuple:
+        """The loaded model as periscope.projects knows it: (name, path, whether it is one of Ollama's)."""
+        info = self.model_info or {}
+        return self.model_name, info.get("path"), bool(info.get("path")) and info.get("source") not in ("file", None)
+
     def proj_dir(self) -> Path:
-        d = self.data_dir / "projects" / slug(self.model_name or "none")
+        d = projects.folder(self.data_dir, *self._file())
         d.mkdir(parents=True, exist_ok=True)
         return d
 
     def load_project(self) -> str | None:
         """What was saved for this model: its names, freezes, labels and weight edits. Returns what the user should know."""
         d = self.proj_dir()
+        if self._file()[1]:
+            projects.claim(d, *self._file())
         p = d / "project.json"
         self.project = json.loads(p.read_text()) if p.exists() else {}
         self.project.setdefault("symbols", {})
@@ -842,7 +935,7 @@ class Engine:
         u, comps, n = m.mixer_units(l), m.comp_heads(l), self.n_mixers(l)
         mixer = {"n": n, "dim": u["dim"], "unit": u["unit"]}
         if "parts" in u:                             # (they always have one head each)
-            mixer["parts"] = [{k: x[k] for k in ("n", "dim", "unit")} for x in u["parts"] if x["n"]]
+            mixer["parts"] = [{**{k: x[k] for k in ("n", "dim", "unit")}, "back": x["kind"] == "attention"} for x in u["parts"] if x["n"]]
         elif comps is not None and n:                # several heads in each part: it is as wide as they are together
             mixer["dim"] = u["dim"] * max(1, u["n"] // n)
         units, kind = m.ffn_units(l)
@@ -1425,9 +1518,11 @@ class Engine:
         import difflib
         sm = difflib.SequenceMatcher(a=bp, b=pp, autojunk=False)
         ops = [{"op": o, "a": [a1, a2], "b": [b1, b2]} for o, a1, a2, b1, b2 in sm.get_opcodes()]
-        changed = sum(max(a2 - a1, b2 - b1) for o, a1, a2, b1, b2 in sm.get_opcodes() if o != "equal")
+        # What was put in at one place and left out at another is counted twice: never more than there are.
+        n = max(len(bp), len(pp))
+        changed = min(n, sum(max(a2 - a1, b2 - b1) for o, a1, a2, b1, b2 in sm.get_opcodes() if o != "equal"))
         return {"baseline": bp, "patched": pp, "ops": ops, "kl": round(kl, 4), "top1_agree": round(agree, 4),
-                "changed": changed, "n": max(len(bp), len(pp))}
+                "changed": changed, "n": n}
 
     # ================================================================ labeling
     def start_labeling(self):
@@ -1650,7 +1745,7 @@ class Engine:
         """The tokens each vector [n, D] raises and lowers most, with one pass over the output matrix, a block of its rows at
         a time: 20,000 experts times 250,000 tokens would be 20 GB at once."""
         m = self.model
-        V, block = int(m.out_w.shape[0]), max(1024, min(1 << 15, (1 << 25) // m.D))
+        V, block = min(int(m.out_w.shape[0]), m.vocab), max(1024, min(1 << 15, (1 << 25) // m.D))     # (some tables are padded)
         best = [torch.zeros(len(vecs), 0), torch.zeros(len(vecs), 0, dtype=torch.int32)]
         worst = [b.clone() for b in best]
         for a in range(0, V, block):
@@ -2170,6 +2265,7 @@ class Engine:
             raise RuntimeError(f"There is no module “{module}”")
         mod = self.project["modules"][module]
         found = [t for t in self.models() if t.get("path") and target in (t["name"], t["path"])]
+        found.sort(key=lambda t: (t["path"] != target, not t["loaded"]))             # (two files can have the same name)
         if not found:
             raise RuntimeError("Target model not found")
         tinfo = found[0]
@@ -2211,10 +2307,18 @@ class Engine:
         wrote = self._write_copy(dst, path, replaced, job)
         res = {"path": path, "tensors": len(replaced), "bytes": wrote["bytes"], "serve": serve_command(path)}
         if register if register is not None else (tinfo.get("source") == "ollama" and not tinfo.get("big")):
-            res["ollama"] = out_name
-            res["log"] = ollama_create(out_name, path, tinfo.get("renderer"), tinfo.get("parser"), tinfo.get("parameters") or "",
-                                       tinfo.get("template"), tinfo.get("system"))
+            res.update(self._register(out_name, path, tinfo))
         return res
+
+    @staticmethod
+    def _register(name: str, path: str, info: dict) -> dict:
+        """Add a finished file to Ollama, to chat as the model of `info` does: {"ollama", "log"}, or {"note"} where Ollama isn't
+        installed: the file works without it."""
+        if ollama_program() is None:
+            return {"note": f"{NO_OLLAMA}. llama.cpp and other programs can run the file as it is."}
+        log = ollama_create(name, path, info.get("renderer"), info.get("parser"), info.get("parameters") or "", info.get("template"),
+                            info.get("system"))
+        return {"ollama": name, "log": log}
 
     # ================================================================ weights
     # A big model's weights stay in their file. An edit is kept as float32 next to it, per matrix, and in a stack of
@@ -2668,8 +2772,6 @@ class Engine:
         form = form or self.export_form()
         self._exportable(form)
         if form == "adapter":
-            if not self.big:
-                raise RuntimeError("An adapter is for the big models; this one is saved as a whole new file.")
             res = self._export_adapter(out_name)
             return {**res, "form": "adapter", "bytes": res.get("size"), "serve": res["command"]}
         path = self._export_path(out_name)
@@ -2677,8 +2779,5 @@ class Engine:
         wrote = self._write_copy(self.gf, path, replaced, job)
         res = {"path": path, "tensors": list(replaced), "form": "full", "bytes": wrote["bytes"], "serve": serve_command(path)}
         if register:
-            info = self.model_info or {}
-            res["ollama"] = out_name
-            res["log"] = ollama_create(out_name, path, info.get("renderer"), info.get("parser"), info.get("parameters") or "",
-                                       info.get("template"), info.get("system"))
+            res.update(self._register(out_name, path, self.model_info or {}))
         return res

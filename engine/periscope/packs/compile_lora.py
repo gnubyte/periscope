@@ -163,7 +163,6 @@ def compile_pack(E, pack: Pack, cfg: dict | None = None, job=None, log=None) -> 
     job = _job_like(job)
     store = _strands(E)
     sig = st.model_signature(E.model, E.gf, E.model_name, edits=(E.project or {}).get("edits"))
-    key = st.sig_key(sig)
     log(f"compiling {pack.name} v{pack.version} ({len(examples)} examples) into {E.model_name}")
     if getattr(E.model, "big", False):
         log(plan_compile(E, pack, cfg)["text"])
@@ -180,7 +179,7 @@ def compile_pack(E, pack: Pack, cfg: dict | None = None, job=None, log=None) -> 
         sid = uuid.uuid4().hex[:10]
         s = {"id": sid, "name": f"pack: {pack.name}", "created": time.time(), "fits": {}, "config": {},
              "sources": {"pack": pack.id, "pack_path": str(pack.path)}, "note": f"Compiled from the knowledge pack {pack.name}."}
-    one = lws[next(iter(lws))]
+    one, key = lws[next(iter(lws))], st.fit_key(s.get("fits") or {}, sig)
     s["evidence"] = {"examples": len(examples), **counts, "pack_version": pack.version}
     s["config"] = cfg
     s["analysis"] = {"model": key, **analysis}

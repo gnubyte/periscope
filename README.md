@@ -298,9 +298,10 @@ the chat's model proposing what to keep. Periscope turns packs into tested, perm
    OpenAI-style endpoint (`/v1/chat/completions`, `<model>` vs `<model>@compiled`), and a verdict says whether it
    helped without breaking what must not change. That works on every model Periscope opens. It takes minutes on a small
    one, and hours on one that is read from the drive ([for Qwen4 and GLM-5.3-Flash](#qwen4-and-glm-53-flash-on-a-macbook-pro)); you
-   are told how long first.
+   are told how long first. (On that endpoint a model that can think first does so when the request has
+   `"chat_template_kwargs": {"enable_thinking": true}`; its thoughts come apart from the answer, as `reasoning_content`.)
 5. **Promote.** For small Qwen 3.5, Gemma 3 and Granite MoE models the strand is merged into the weights and exported as a
-   new GGUF registered with Ollama. The exported file alone carries the change (`engine/tests/compile_lora_test.py`
+   new GGUF, registered with Ollama where that is installed. The exported file alone carries the change (`engine/tests/compile_lora_test.py`
    reloads it fresh and checks). For every other model it becomes an adapter file, which llama-server loads next to the
    model you have.
 
@@ -395,6 +396,7 @@ Switch to **Technical** for the original terminology.
 - **Strands learn from little data.** A few dozen accepted answers move a model's style and habits; they don't teach it new skills reliably. Check the result with *Compare with and without* and the Skills profile before merging it.
 - **Labels are evidence, not ground truth.** They come from a small built-in corpus. Re-run labeling, or name components with the model, and confirm with ablation in Skills.
 - **Godot, LoRA and cloud training:** the Godot judge needs a Godot 4.3+ binary (`python -m periscope.packs godot install` fetches 4.8). A check of model-written code refuses risky calls by pattern, which is not a sandbox. The LoRA path to a Spark or rented GPUs and the cloud providers are tested on tiny models and stand-in services only (see above).
+- **Mac:** the download needs macOS 14 or later on Apple Silicon (PyTorch's Mac builds do).
 - **Windows:** the code paths are cross-platform (CUDA or CPU instead of MPS), but only macOS (Apple M4) has been tested. The Windows zip has **not been run on Windows**. It ships the engine as Python source, and on first launch it creates a virtualenv and installs PyTorch, which needs Python 3.10+ on PATH and a few minutes.
 
 ## Run it (development)
@@ -405,11 +407,13 @@ Requirements: a text model as a `.gguf` file from anywhere or pulled with [Ollam
 cd engine
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt      # Windows: .venv\Scripts\pip install -r requirements.txt
-.venv/bin/python native/build.py               # a few minutes, once; without it only the five families with their own code open
+.venv/bin/python native/build.py               # the graph helper, once: a few minutes; needs git, CMake (pip install cmake) and a C++ compiler
 cd ../app
 npm install
 npm start
 ```
+
+Without the graph helper only the five families that Periscope has its own code for open. The downloads contain it.
 
 The app starts the engine from `engine/.venv` automatically. The engine also runs on its own:
 
@@ -433,10 +437,14 @@ PyInstaller does not cross-compile, so build on each OS:
 
 ```bash
 cd app
-npm run dist:mac       # → app/dist/Periscope-<version>-arm64.dmg (engine frozen with PyInstaller)
-npm run dist:win:zip   # → app/dist/Periscope-<version>-win.zip (builds on macOS; engine as source, venv on first run)
-npm run dist:win       # NSIS installer + zip; build it on Windows (on a Mac it needs Rosetta/wine)
+npm run dist:mac       # → app/dist/Periscope-<version>-arm64.dmg (compiles the graph helper, freezes the engine with
+                       #   PyInstaller; needs Xcode's command line tools)
+npm run dist:win:zip   # → app/dist/Periscope-<version>-win.zip (build it on Windows, after python engine/native/build.py; the
+                       #   engine as source, with a virtualenv on first run)
+npm run dist:win       # NSIS installer + zip; on Windows too, after python engine/native/build.py
 ```
+
+A build without the graph helper stops with an error. `python app/scripts/check-engine.py <the .dmg or .zip>` tries a finished download.
 
 `npm run build:engine` freezes the Python engine into `engine/dist/periscope-engine/`. electron-builder ships that folder inside the app, and the packaged app runs it instead of the virtualenv. The macOS build is ad-hoc signed but not notarized, so macOS asks before opening a downloaded copy the first time (the release notes say how to open it).
 
@@ -449,7 +457,7 @@ cd engine
 .venv/bin/python tests/api_smoke.py        # needs a running engine on :8977
 ```
 
-This runs labeling, trace, breakpoints, compare, skills, and weight edit and undo. The knowledge-pack, Godot, LoRA and cloud modules have unit tests in `engine/tests/` (`*_test.py`); the Godot ones need a Godot 4 binary (`GODOT_BIN`), and the heavier LoRA tests skip, with the reason, unless their tools are there. CI (`.github/workflows/ci.yml`) runs them on pull requests and pushes to main: the engine tests with `engine/requirements-dev.txt` and Godot 4.8, the LoRA tests with `engine/requirements-lora-dev.txt`, and the screens' tests (`node --test app/tests/workshop.test.js`, which includes `big-screens.js` for the two big models and `general-screens.js` for all others: every screen with nine invented models at real sizes, from one layer to 126 and from one head to 896 experts). It also checks that the engine compiles and starts on Python 3.10, the oldest version the app accepts. The tests of the engine for all other models (`graph_*_test.py`) compare it with llama.cpp on llama.cpp's own tiny models (`python native/build.py tests FOLDER` makes them; `$PERISCOPE_TINY` names the folder). The tests of Qwen4 and GLM-5.3-Flash (`big_*_test.py`) build tiny random models of both themselves; CI runs some of them on a Mac's GPU too, and those that compare with transformers and peft also where these are installed (the LoRA job). `docs_test.py` checks that every command in this README and the guides is one the command line accepts, and that the speeds above are what the engine works out today (`python tests/docs_test.py --write` updates them). Strands have their own test, which builds tiny random models itself and needs no running engine:
+This runs labeling, trace, breakpoints, compare, skills, and weight edit and undo. The knowledge-pack, Godot, LoRA and cloud modules have unit tests in `engine/tests/` (`*_test.py`); the Godot ones need a Godot 4 binary (`GODOT_BIN`), and the heavier LoRA tests skip, with the reason, unless their tools are there. CI (`.github/workflows/ci.yml`) runs them on pull requests and pushes to main: the engine tests with `engine/requirements-dev.txt` and Godot 4.8, the LoRA tests with `engine/requirements-lora-dev.txt`, and the screens' tests (`node --test app/tests/workshop.test.js`, which includes `big-screens.js` for the two big models and `general-screens.js` for all others: every screen with eleven invented models at real sizes, from one layer to 126 and from one head to 896 experts, and `engine-shapes.js`, which asks the real engine and the stand-in those screens talk to the same questions and compares what comes back). It also checks that the engine compiles and starts on Python 3.10, the oldest version the app accepts. The tests of the engine for all other models (`graph_*_test.py`) compare it with llama.cpp on llama.cpp's own tiny models (`python native/build.py tests FOLDER` makes them; `$PERISCOPE_TINY` names the folder). The tests of Qwen4 and GLM-5.3-Flash (`big_*_test.py`) build tiny random models of both themselves; CI runs some of them on a Mac's GPU too, and those that compare with transformers and peft also where these are installed (the LoRA job). `docs_test.py` checks that every command in this README and the guides is one the command line accepts, and that the speeds above are what the engine works out today (`python tests/docs_test.py --write` updates them). Strands have their own test, which builds tiny random models itself and needs no running engine:
 
 ```bash
 .venv/bin/python -m unittest tests/strands_test.py -v

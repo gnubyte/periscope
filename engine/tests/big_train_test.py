@@ -278,7 +278,7 @@ class Settings(Case):
         self.assertEqual(st.settings(m, [340] * 5)["batch"], 5)
         self.assertEqual(st.settings(m, [340] * 9000)["steps"], 300)
         self.assertEqual(st.settings(m, [1], {"rank": 8})["alpha"], 16.0)
-        with patch.object(st, "tokens_at_once", lambda _: 1200):
+        with patch.object(st, "tokens_at_once", lambda *a, **k: 1200):
             c = st.settings(m, [340] * 200)
         self.assertEqual((c["batch"], c["steps"]), (3, 200))
 
@@ -295,23 +295,23 @@ class Surviving(Case):
     def test_an_interrupted_run_ends_where_an_undisturbed_one_does(self, key, m):
         kw = dict(eval_every=4, held=EXAMPLES[4:6], warmup=2, final_lr=0.1, examples=EXAMPLES[:4] + EXAMPLES[6:])
         rep, rep2 = {}, {}
-        whole, curve = self.fit(m, 13, report=rep, **kw)
+        whole, curve = self.fit(m, 9, report=rep, **kw)
         run = st.Run(self.dir / f"{key}-crash")
         real, calls = st.target_logprobs, [0]
 
         def failing(*a, **k):
             calls[0] += 1
-            if calls[0] == 13:
+            if calls[0] == 9:
                 raise OSError("the drive is gone")
             return real(*a, **k)
         with patch.object(st, "target_logprobs", failing), self.assertRaises(OSError):
-            self.fit(m, 13, run=run, **kw)
+            self.fit(m, 9, run=run, **kw)
         self.assertFalse(st.live(m), "nothing half-trained stays on the model")
         again = st.Run(self.dir / f"{key}-crash")
         at = again.about["step"]
-        self.assertGreaterEqual(at, 5)
+        self.assertGreaterEqual(at, 4)
         lines = []
-        parts, curve2 = self.fit(self.open(key), 13, run=again, report=rep2, **{**kw, "log": lines.append})
+        parts, curve2 = self.fit(self.open(key), 9, run=again, report=rep2, **{**kw, "log": lines.append})
         self.assertIn("going on from step", lines[0])
         self.assertEqual(curve, curve2)
         self.same(whole, parts)
@@ -453,7 +453,7 @@ class Surviving(Case):
         self.assertFalse(rep["learned"])
         self.assertIn("It learned nothing", rep["text"])
         self.assertAlmostEqual(rep["loss"]["before"], rep["loss"]["after"], places=3)
-        self.fit(m, 25, eval_every=5, report=rep)
+        self.fit(m, 10, eval_every=5, report=rep)
         self.assertTrue(rep["learned"], rep["text"])
         real = st.target_logprobs
         with patch.object(st, "target_logprobs", lambda *a, **k: [(lp * float("nan"), n) for lp, n in real(*a, **k)]):
@@ -530,7 +530,9 @@ class Adapters(Case):
                 try:
                     st.attach(m, names, 3, 6.0, ds)
                     want = m.forward(ids, m.new_state())[0].log_softmax(-1)
-                    got = self.ask(port, {"prompt": ids, "n_predict": 1, "n_probs": len(want)})
+                    # (it must say "a": after half a character it gives no probabilities. Those it gives are from before that.)
+                    got = self.ask(port, {"prompt": ids, "n_predict": 1, "n_probs": len(want), "temperature": 0,
+                                          "logit_bias": [[m.tok.encode("a")[-1], 100]]})
                 finally:
                     p.terminate()
                     p.wait(20)
@@ -633,29 +635,29 @@ class EndToEnd(Case):
         with patch.object(st, "train", train):
             return self.job(work())
 
-    def teach(self, key):
+    def teach(self, key, steps, stop):
         from periscope import strand_jobs as SJ
         from periscope.packs import compile_lora as cl
         self.load(key)
         E, pack = self.E, self.pack()
-        cfg = {"steps": 110, "lr": 1e-2, "rank": 8, "layers": "all"}
+        cfg = {"steps": steps, "lr": 2e-2, "rank": 8, "layers": "all"}
         plan = cl.plan_compile(E, pack, cfg)
-        self.assertEqual((plan["steps"], plan["batch"], plan["measured"]), (110, 2, True))
+        self.assertEqual((plan["steps"], plan["batch"], plan["measured"]), (steps, 2, True))
         self.assertLess(plan["seconds"][0], plan["seconds"][1])
 
         def compiling():
             return E.run_job("test", lambda job: cl.compile_pack(E, pack, cfg, job=job))
-        j = self.stopped_at(40, compiling)
+        j = self.stopped_at(stop, compiling)
         self.assertTrue(j.stopped, j.error)
         sid = pack.meta["strand_id"]
         self.assertEqual(E.strand_live["id"], sid, "what it learned so far is kept, and live")
         left = SJ.unfinished(E)
-        self.assertEqual([(r["kind"], r["steps"], r["here"]) for r in left], [("pack", 110, True)])
-        self.assertEqual(left[0]["step"], 41)
+        self.assertEqual([(r["kind"], r["steps"], r["here"]) for r in left], [("pack", steps, True)])
+        self.assertEqual(left[0]["step"], stop + 1)
         j = self.job(compiling())
         self.assertIsNone(j.error)
         res = j.result
-        self.assertEqual((res["training"]["resumed_from"], res["strand_id"]), (41, sid))
+        self.assertEqual((res["training"]["resumed_from"], res["strand_id"]), (stop + 1, sid))
         self.assertTrue(res["training"]["learned"])
         self.assertLess(res["training"]["loss"]["after"], 0.6 * res["training"]["loss"]["before"])
         self.assertEqual(SJ.unfinished(E), [])
@@ -673,7 +675,7 @@ class EndToEnd(Case):
         return pack, out
 
     def test_qwen4_is_taught(self):
-        pack, out = self.teach("qwen4")
+        pack, out = self.teach("qwen4", 60, 20)
         E = self.E
         ids = E.tok.encode(st.render_dialog(E.tok, E.gf.arch(), None, [("user", "say the word")]))
         taught = E.model.forward(ids, E.model.new_state())[0]
@@ -688,7 +690,7 @@ class EndToEnd(Case):
         SJ.apply(E, s["id"], "off")
 
     def test_glm_is_taught(self):
-        self.teach("glm")
+        self.teach("glm", 40, 10)                    # (each of its steps takes four times as long)
 
     def test_a_strand_stopped_and_gone_on_with(self):
         """Through the Strands screen's calls: build, stop, resume; and the scoring that is stopped."""

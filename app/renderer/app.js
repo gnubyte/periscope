@@ -47,6 +47,7 @@ const S = {
   steer: null, steerCfg: { cat: 'code', layer: 14, k: 4 },
   tensor: null, tview: null, wmode: 'edited', wsel: null, wgroup: null, models: null, jobs: {},
   strands: null, strandSel: null, strandPick: { captures: new Set(), sources: new Set() }, strandTry: null, strandK: 1,
+  gen: 0, open: null, draft: {},   // which opened model the screens are about (see forgetModel), and prompts typed but not sent yet
   live: null, opening: null, est: {}, wexp: 0,   // an answer arriving, the model being opened, engine estimates by question, the expert shown in Weights
 };
 const PL = window.PLAIN;
@@ -90,6 +91,7 @@ const paramsText = (d) => { const n = S.struct.params || 0; return n >= 1e12 ? `
 const missing = (what, l) => esc(PL.missing(what, LX(l), KD(l)));   // why a layer has nothing to show there
 const range = (xs) => { const a = Math.min(...xs), b = Math.max(...xs); return !xs.length ? '0' : a === b ? fmt(a) : `${fmt(a)} to ${fmt(b)}`; };
 const UNIT = { head: ['context reader', 'context readers'], channel: ['channel', 'channels'], group: ['group of channels', 'groups of channels'] };
+const unitWords = () => (S.plain ? UNIT : { ...UNIT, head: ['head', 'heads'] });
 const engramL = () => S.struct.layers.findIndex((x) => x.engram);
 const tyL = (l) => KD(l).short;
 const tyN = (l) => KD(l).name;
@@ -110,7 +112,7 @@ function examples() {
 function frozenSpec(id) { const f = P().frozen[id]; return f == null ? null : typeof f === 'string' ? { mode: f, k: 1 } : f; }
 
 async function saveProject(patch) {
-  const p = await api('/project', patch);
+  const here = still(), p = await api('/project', patch); if (!here()) return;
   S.struct.project = p;
   renderSidebar(); renderStatus();
   const nf = $('#nFz'); if (nf) nf.textContent = Object.keys(p.frozen).length;
@@ -129,23 +131,42 @@ async function boot() {
   }
   await pollStatus();
 }
+// Which opening of which file the engine is at. Its name isn't enough: two files can have the same one, and a file can be
+// opened again, by another window or a program, which clears what the engine had recorded of it.
+const openedKey = (st) => [st.model, st.path, st.opened, st.pid].join('|');
+// Another model is opened: what was found out about the one before goes, all of it. An answer, a comparison or a test that was
+// still on its way then belongs to no screen: whoever waits for one asks `still()` first, and drops what comes too late.
+function forgetModel() {
+  S.gen++;
+  Object.assign(S, { sel: null, trace: null, traces: [], tok: 0, home: null, live: null, busy: null, lensCache: {}, firedCache: {}, cursor: { t: 0, l: 0 }, bpHits: [], diff: null, routeOpen: null,
+    skills: null, verify: null, module: null, targets: null, target: null, buildRes: null, steer: null,
+    strands: null, strandSel: null, strandTry: null, tensor: null, tview: null, wgroup: null, wsel: null, wexp: 0,
+    maxNew: null, exportRes: null, exportForm: null, exporting: false, est: {} });
+}
+const still = () => { const g = S.gen; return () => g === S.gen; };
 async function pollStatus() {
   try { S.status = await api('/status'); } catch (e) { S.status = { state: 'error', msg: 'Engine unreachable' }; }
   const st = S.status.state;
-  if (st === 'ready' && (!S.struct || S.struct.name !== S.status.model)) {
-    S.struct = await api('/structure'); PL.setModel(S.struct);
-    S.layer = Math.min(S.layer, S.struct.hp.layers - 1);
-    S.sel = null; S.trace = null; S.traces = []; S.tensor = ffnDown(Math.floor(S.struct.hp.layers / 2)); S.wgroup = null; S.wsel = null; S.wexp = 0; S.routeOpen = null;
-    S.home = null; S.live = null; S.maxNew = null; S.exportRes = null; S.exportForm = null; S.exporting = false; S.opening = null; S.est = {};
-    if (BIG() || S._wasBig) { S.strands = null; S.steerCfg.layer = Math.min(S.struct.hp.layers - 1, BIG() ? Math.round(0.45 * S.struct.hp.layers) : 14); }
+  if (st === 'ready' && (!S.struct || S.open !== openedKey(S.status))) {
+    const key = openedKey(S.status);
+    let struct = null; try { struct = await api('/structure'); } catch (_) { /* closed again meanwhile: the next look says how it is */ }
+    if (!struct) { clearTimeout(S._poll); S._poll = setTimeout(pollStatus, 700); return; }
+    forgetModel(); S.struct = struct; S.open = key; S.opening = null; PL.setModel(S.struct);
+    S.layer = Math.min(S.layer, S.struct.hp.layers - 1); S.tensor = ffnDown(Math.floor(S.struct.hp.layers / 2));
+    S.steerCfg.layer = Math.min(S.struct.hp.layers - 1, BIG() ? Math.round(0.45 * S.struct.hp.layers) : 14);
     // what was watched belongs to the model before: parts this one doesn't have go, and an example takes their place
     const ex = examples(), ids = (w) => w.match(/L\d+\.[HG]\d+/g) || [];
     S.watch = S.watch.filter((w) => ids(w).every(realPart) && w !== S._watchEg);
     if (!S.watch.length) { S._watchEg = `act(${ex.mix || ex.ffn})`; if (ex.mix || ex.ffn) S.watch = [S._watchEg]; }
-    S._wasBig = BIG();
     $('#overlay').innerHTML = ''; S._pickerHtml = null;
     renderAll();
   } else if (st !== 'ready') {
+    // The engine has no model any more (the next one couldn't be opened, say): what the screens showed was about the one before.
+    if (S.struct && (st === 'idle' || st === 'error') && S.status.pid && !S.status.model) {
+      forgetModel(); S.struct = null; S.open = null; S.opening = null;
+      if (!NO_MODEL_VIEWS.has(S.view)) $('#main').innerHTML = '';
+      renderSidebar(); renderInspector();
+    }
     // The Workshop works without a model: don't cover it with the picker unless the person opened the picker.
     if (!(S.view === 'workshop' && !$('#overlay .picker'))) renderPicker();
   }
@@ -162,6 +183,12 @@ function runsHow(m) {
   const each = slow ? ` · a word every ${spanText([1 / tps[1], 1 / tps[0]]).replace(/^about /, '')}` : '';
   return { fits, slow, text: `${fits ? 'Fits in memory' : 'Read from the drive'}${each}`, tip: fits ? 'All of it fits in this computer’s memory, so nothing is read again after the first use.' : 'It is bigger than this computer’s memory allows, so the parts each word needs are read from the drive as it goes. It gives the same answers, more slowly.' };
 }
+// Two files in different folders can have the same name: then the folder says which is which, as much of it as it takes.
+function twinPlace(list) {
+  const by = new Map(); for (const m of list) if (m.path) by.set(m.name, [...(by.get(m.name) || []), m.path]);
+  const at = (p, k) => { const xs = String(p).split(/[\\/]/).filter(Boolean).slice(0, -1); return `${xs.length > k ? '…/' : ''}${xs.slice(-k).join('/')}`; };
+  return (m) => { const ps = by.get(m.name) || []; if (!m.path || ps.length < 2) return ''; let k = 1; while (k < 12 && ps.filter((p) => at(p, k) === at(m.path, k)).length > 1) k++; return at(m.path, k); };
+}
 async function renderPicker() {
   const st = S.status;
   if (!S.models || S.models._t < Date.now() - 8000) {
@@ -175,11 +202,11 @@ async function renderPicker() {
   const groups = [...new Set(ms.map(groupOf))].sort((a, b) => ((order.indexOf(a) + 1) || 99) - ((order.indexOf(b) + 1) || 99));
   const tail = (p) => { const parts = String(p || '').split(/[\\/]/); return (parts.length > 3 ? '…/' : '') + parts.slice(-3).join('/'); };
   const gb = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.round(b / 1e6) + ' MB');
-  const nm = (k) => `${k} ${k === 1 ? 'file' : 'files'}`;
+  const nm = (k) => `${k} ${k === 1 ? 'file' : 'files'}`, twin = twinPlace(ms);
   // A model that runs piece by piece from its files: what it takes on the drive, and the engine's sentence on how it will run here.
   const size = (m) => { const all = m.size_bytes_total || m.size; return !all ? '' : m.big || m.split ? `${gb(all)} on disk${m.split ? ` in ${nm(m.split)}` : ''}` : gb(all) + ' file'; };
   const missing = (m) => { const x = m.missing_parts || []; return x.length ? `<span class="why miss"><b>${x.length === 1 ? 'One of its files is' : `${x.length} of its files are`} missing</b> (${x.slice(0, 3).map((n) => `<span class="mono">${esc(tail(n))}</span>`).join(', ')}${x.length > 3 ? ` and ${x.length - 3} more` : ''}). Download ${x.length === 1 ? 'it' : 'them'} from the same place into the same folder, then open the model.</span>` : ''; };
-  const row = (m) => `<div class="mrow ${m.supported ? '' : 'off'}"><div><b>${esc(m.name)}</b>${m.family ? ` <span class="fam fam-${m.family.kind}">${esc(m.family.name)} · ${m.family.kind === 'moe' ? 'mixture of experts' : m.family.kind}</span>` : ''}${m.supported && runsHow(m) ? ((h) => ` <span class="fam how ${h.slow ? 'slow' : h.fits ? 'fits' : 'reads'}" title="${esc(h.tip)}">${esc(h.text)}</span>`)(runsHow(m)) : ''}
+  const row = (m) => `<div class="mrow ${m.supported ? '' : 'off'}"><div><b>${esc(m.name)}</b>${twin(m) ? ` <span class="twin">in ${esc(twin(m))}</span>` : ''}${m.family ? ` <span class="fam fam-${m.family.kind}">${esc(m.family.name)} · ${m.family.kind === 'moe' ? 'mixture of experts' : m.family.kind}</span>` : ''}${m.supported && runsHow(m) ? ((h) => ` <span class="fam how ${h.slow ? 'slow' : h.fits ? 'fits' : 'reads'}" title="${esc(h.tip)}">${esc(h.text)}</span>`)(runsHow(m)) : ''}
       <span>${[m.parameter_size, m.layers ? `${m.layers} layer${m.layers === 1 ? '' : 's'}` : '', m.experts ? `${fmt(m.experts)} experts per layer` : '', m.quantization, m.format === 'safetensors' ? 'safetensors' : '', size(m)].filter(Boolean).map(esc).join(' · ')}</span>
       ${m.family && m.supported ? `<span class="fam-plain">${esc(m.family.plain)}</span>` : ''}
       ${m.supported && m.plan_text ? `<span class="runs"><b>How it runs here:</b> ${esc(m.plan_text)}</span>` : ''}
@@ -216,7 +243,7 @@ async function renderPicker() {
   if (S._pickerHtml !== html || !$('#overlay .picker')) { $('#overlay').innerHTML = html; S._pickerHtml = html; }
   const openPath = async (path) => {
     if (!path) return;
-    try { await api('/load', { name: '', path }); S.struct = null; S.models = null; S.opening = { path }; pollSoon(); } catch (er) { toast(er.message, true); }
+    try { await api('/load', { name: '', path }); forgetModel(); S.struct = null; S.models = null; S.opening = { path }; pollSoon(); } catch (er) { toast(er.message, true); }
   };
   const addFolder = async (path) => {
     if (!path) return;
@@ -236,7 +263,7 @@ async function renderPicker() {
     const rv = e.target.closest('[data-reveal]'); if (rv) return window.periscope.revealPath(rv.dataset.reveal);
     const uf = e.target.closest('[data-unfolder]'); if (uf) { S.folders = await api('/models/folders', { remove: uf.dataset.unfolder }); S.models = null; return renderPicker(); }
     const b = e.target.closest('[data-load]'); if (!b) return;
-    try { await api('/load', b.dataset.path ? { name: b.dataset.load, path: b.dataset.path } : { name: b.dataset.load }); S.struct = null; S.opening = { name: b.dataset.load, path: b.dataset.path }; pollSoon(); } catch (er) { toast(er.message, true); }
+    try { await api('/load', b.dataset.path ? { name: b.dataset.load, path: b.dataset.path } : { name: b.dataset.load }); forgetModel(); S.struct = null; S.opening = { name: b.dataset.load, path: b.dataset.path }; pollSoon(); } catch (er) { toast(er.message, true); }
   };
   const pi = $('#pathIn'); if (pi) pi.onkeydown = (e) => { if (e.key === 'Enter') openPath(pi.value.trim()); };
 }
@@ -359,7 +386,7 @@ function answerLen(dflt) {
 // GET /estimate: {seconds: [low, high], text, measured}. null for small models, and when the engine can't say.
 async function estimate(op, q = {}) {
   if (!BIG()) return null;
-  const key = `${op}|${Object.entries(q).join('&')}|${S.struct.name}`;
+  const key = `${op}|${Object.entries(q).join('&')}|${S.gen}`;
   if (S.est[key] === undefined) {
     try { const r = await api(`/estimate?op=${op}${Object.entries(q).map(([k, v]) => `&${k}=${encodeURIComponent(v)}`).join('')}`); S.est[key] = r && Array.isArray(r.seconds) ? r : null; } catch (_) { return null; }
   }
@@ -377,7 +404,7 @@ async function putEst(sel, op, q, lead = 'Takes ') {
   const el = $(sel); if (!el) return;
   if (!BIG()) { el.textContent = ''; return; }
   const sum = await estSum(op, q); if (!el.isConnected) return;
-  el.innerHTML = `${lead}${estLine(sum)}`;
+  el.innerHTML = cap(`${lead}${estLine(sum)}`);
 }
 // Before something that takes more than 20 seconds on a big model: what it does, how long, and a way out.
 async function askTime(title, what, op, q, button = 'Start') {
@@ -409,7 +436,7 @@ async function traceRun(body, label) {
   try {
     const r = await api('/trace', { ...body, stream: true });
     if (!isJob(r)) return r;
-    S.live.job = r.id; paintLive();
+    if (S.live && S.live.id === id) { S.live.job = r.id; paintLive(); }
     return await follow(r, label, { every: 350, onTick: (j) => {
       const p = j.partial; if (!S.live || S.live.id !== id) return;
       S.live.msg = j.msg; S.live.eta = j.eta;
@@ -440,16 +467,22 @@ function paintLive() {
   const t2 = el.querySelector('.live-t'); if (t2 && at !== false) t2.scrollTop = t2.scrollHeight;
 }
 // "0.3 tok/s" says little when a word takes seconds
-const paceText = (tr) => (tr.tps < 2 && tr.T > tr.n_prompt ? `${secs(tr.tps > 0 ? 1 / tr.tps : tr.seconds / (tr.T - tr.n_prompt))} a word` : `${tr.tps} tok/s`);
-async function refreshStruct() { S.struct = await api('/structure'); PL.setModel(S.struct); renderAll(); }
+const perSec = (v) => (v >= 10 ? fmt(Math.round(v)) : String(+(+v || 0).toFixed(1)));
+const paceText = (tr) => (tr.tps < 2 && tr.T > tr.n_prompt ? `${secs(tr.tps > 0 ? 1 / tr.tps : tr.seconds / (tr.T - tr.n_prompt))} a word` : `${perSec(tr.tps)} tok/s`);
+async function refreshStruct() {
+  const here = still(), st = await api('/structure'); if (!here()) return;
+  S.struct = st; PL.setModel(st); renderSidebar(); renderStatus(); redraw(S.view);
+}
 async function startLabeling() {
   if (!await askTime('Map what each part does', `Periscope runs about 50 short sample texts through the model and notes which of its ${fmt(partsN())} parts respond to what. You only do this once per model: the names are kept.`, 'label', {}, 'Start mapping')) return;
+  const here = still();
   runJob(api('/labels/run', {}), 'Labeling', async () => {
+    if (!here()) return;
     S.trace = null; S.traces = [];
     const again = S.home && S.home.tr ? S.home.prompt : null;  // recordings made before mapping are cleared by the engine
     if (again) S.home = { prompt: again };
     await refreshStruct();
-    if (again) await homeAsk(again);
+    if (again && here()) await homeAsk(again, true);
   });
   if (S.view === 'start') toast('Mapping the model… you can keep exploring; names appear when it finishes.');
 }
@@ -509,7 +542,7 @@ $('#sidebar').onclick = (e) => {
   const it = e.target.closest('.sb-item'); if (!it) return;
   if (it.dataset.sel) { select({ type: 'cell', id: it.dataset.sel }); if (S.view !== 'atlas') go('atlas'); }
   else if (it.dataset.mod) { S.module = it.dataset.mod; S.targets = null; go('transplant'); }
-  else if (it.dataset.tr) { const t = S.traces.find((x) => x.id === it.dataset.tr); if (t) { setTrace(t); go('trace'); } }
+  else if (it.dataset.tr) { const t = S.traces.find((x) => x.id === it.dataset.tr); if (t) { delete S.draft.prompt; setTrace(t); go('trace'); } }
   else if (it.dataset.v) go(it.dataset.v);
 };
 
@@ -517,6 +550,7 @@ function renderStatus() {
   const st = S.status || {};
   const js = Object.values(S.jobs);
   const L = LAB();
+  $('#modelPill').classList.toggle('none', !S.struct);      // (its dot is green only while a model is open)
   $('#pillName').textContent = S.struct ? S.struct.name : (st.model || 'No model');
   $('#pillSub').textContent = S.struct ? `${paramsText(1)} · ${(S.struct.family || {}).name || S.struct.arch} · ${S.struct.device}` : '';
   $('#statusbar').innerHTML = `<span class="${st.state === 'ready' ? 'ok' : st.state === 'error' ? 'wrn' : ''}">● ${esc(st.msg || 'Connecting to engine…')}</span>
@@ -622,17 +656,20 @@ function busyOf(tr) {
 }
 const mixRow = (tr) => (tr.shape && tr.shape.mix ? tr.shape.mix[2] : NMIX()), ffnRow = (tr) => (tr.shape && tr.shape.ffn ? tr.shape.ffn[2] : NFFN());
 async function runTrace(prompt, opts = {}) {
+  const here = still();
   if (S.live) { toast('One answer at a time: stop this one first, or wait for it.', true); return; }
   if (S.view === 'trace') typedRead();
   S.busy = BIG() ? null : 'Generating with hooks…'; renderStatus();   // (a big model's words show their own progress)
   const btn = $('#runTrace'); if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Running'; }
   try {
     const tr = await traceRun({ prompt, max_new: lookFor(prompt, opts.max_new || answerLen(160)), think: !!opts.think, frozen: S.applyFreeze ? P().frozen : {}, steer: S.steer ? [S.steer] : [] }, 'Trace');
+    if (!here()) return;
     S.traces.unshift(tr); if (S.traces.length > 12) S.traces.pop();
     S.tok = tr.n_prompt; setTrace(tr);
     S.bpHits = [];
-  } catch (e) { if (!e.told) toast(e.message, true); }
-  S.busy = null; renderStatus(); renderSidebar();
+  } catch (e) { if (here() && !e.told) toast(e.message, true); }
+  if (here()) S.busy = null;
+  renderStatus(); renderSidebar();
 }
 
 /* =================================================================== START (guided walkthrough for newcomers) */
@@ -641,34 +678,43 @@ const SUGGEST = [['A fact', 'What is the capital of France?'], ['Math', 'What is
 const pct = (p) => (p >= 0.995 ? '>99' : p < 0.01 ? (p > 0 ? '<1' : '0') : Math.round(p * 100)) + '%';
 const q = (s) => `“${esc(String(s).trim() || s)}”`;
 const unitOf = (c) => LY.unitAt(LM(c.l), c.idx);
-function partKind(id) { const c = parseComp(id); return c.kind === 'mixer' ? (unitOf(c).unit !== 'head' ? UNIT[unitOf(c).unit][0] : isAttn(c.l) ? 'context reader' : 'memory reader') : expL(c.l) ? 'expert' : 'knowledge group'; }
+const backOf = (c) => { const u = unitOf(c); return u.back != null ? u.back : isAttn(c.l); };   // does this part look back at the words, or keep a memory?
+function partKind(id) { const c = parseComp(id); return c.kind === 'mixer' ? (unitOf(c).unit !== 'head' ? UNIT[unitOf(c).unit][0] : backOf(c) ? 'context reader' : 'memory reader') : expL(c.l) ? 'expert' : 'knowledge group'; }
 function partName(id) { const lb = labelOf(id), sym = symName(id); return sym || (lb && lb.cat ? (lb.cat === 'circuit' ? lb.label : CATN[lb.cat]) : null); }
-// An answer of a big model takes long enough to write the next question meanwhile: when it arrives and the screen is drawn
-// again, what you typed since you asked stays, and so does the cursor.
-document.addEventListener('input', (e) => { if (e.target.id && e.target.closest && e.target.closest('#main')) e.target._typed = true; });
-const typedRead = () => $('#main').querySelectorAll('input[id],textarea[id]').forEach((x) => { x._typed = false; });   // it has been sent
+// An answer can take long enough to write the next question meanwhile: when it arrives and the screen is drawn again, what
+// you typed since you asked stays, and so does the cursor. A prompt you typed is still there when you come back to its screen.
+const DRAFTS = new Set(['hPrompt', 'prompt']);
+document.addEventListener('input', (e) => { const t = e.target; if (t.id && t.closest && t.closest('#main')) { t._typed = true; if (DRAFTS.has(t.id)) S.draft[t.id] = t.value; } });
+const typedRead = () => $('#main').querySelectorAll('input[id],textarea[id]').forEach((x) => { x._typed = false; delete S.draft[x.id]; });   // it has been sent
+// Something finished: its screen is drawn again if you are still on it, where you had scrolled to. It never takes you there.
+function redraw(v) { if (S.view !== v) return; const y = $('#main').scrollTop; goKeep(v); $('#main').scrollTop = y; }
 function goKeep(v) {
-  if (!BIG() || S.view !== v) return go(v);
+  if (S.view !== v) return go(v);
   const kept = [...$('#main').querySelectorAll('input[id],textarea[id]')].filter((x) => x._typed).map((x) => [x.id, x.type === 'checkbox' ? 'checked' : 'value', x.type === 'checkbox' ? x.checked : x.value]);
   const a = document.activeElement, on = a && a.id && $('#main').contains(a) ? [a.id, a.selectionStart, a.selectionEnd] : null, y = $('#main').scrollTop;
   go(v);
   for (const [id, k, x] of kept) { const el = document.getElementById(id); if (el) { el[k] = x; el._typed = true; } }
   if (on && kept.length) { const el = document.getElementById(on[0]); if (el) { el.focus({ preventScroll: true }); if (on[1] != null) el.setSelectionRange(on[1], on[2]); $('#main').scrollTop = y; } }
 }
-async function homeAsk(prompt) {
+// again: Periscope asks it once more by itself (after mapping): what you are writing meanwhile is not that question.
+async function homeAsk(prompt, again) {
   prompt = (prompt || '').trim(); if (!prompt) return;
   if (S.live) { toast('One answer at a time: stop this one first, or wait for it.', true); return; }
-  if (S.view === 'start') typedRead();
-  S.home = { prompt, busy: 'run' }; if (S.view === 'start') go('start');
+  if (S.view === 'start' && !again) typedRead();
+  const here = still();
+  S.home = { prompt, busy: 'run' }; if (S.view === 'start') { if (again) redraw('start'); else go('start'); }
   try {
     const tr = await traceRun({ prompt, max_new: lookFor(prompt, S.maxNew || answerLen(60)), frozen: {}, steer: [] }, 'Answer');
+    if (!here()) return;
     S.traces.unshift(tr); if (S.traces.length > 12) S.traces.pop(); setTrace(tr); renderSidebar();
     S.home = { prompt, tr };
     if (BIG() && ['start', 'trace', 'debug'].includes(S.view)) goKeep(S.view);
-    S.home.story = await api(`/trace/${tr.id}/story`);
-  } catch (e) { if (!e.told) toast(e.message, true); S.home = { prompt, tr: S.home.tr }; }
-  if (S.view === 'start') { goKeep('start'); const r = $('#hResult'); if (r) r.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+    if (saidSomething(tr)) { const story = await api(`/trace/${tr.id}/story`); if (!here()) return; S.home.story = story; }
+  } catch (e) { if (!here()) return; if (!e.told) toast(e.message, true); S.home = { prompt, tr: S.home && S.home.tr }; }
+  if (S.view === 'start') { goKeep('start'); const r = $('#hResult'); if (r && !again) r.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
 }
+// Whether an answer has a word in it that can be looked at. A model can end its answer at once, or write only blanks.
+const saidSomething = (tr) => tr.pieces.slice(tr.n_prompt, tr.T).some((p, i) => !tr.special[tr.n_prompt + i] && p.trim());
 // "Layers 0 to 2 have ... instead": where a mixture of experts has layers without experts (GLM's first three)
 const wsPlanBytes = () => { const z = (S.struct.plan || {}).sizes; return z ? z.file : null; };
 const denseText = (say) => { const d = denseLs(); return d.length ? say(LY.which(d, HP().layers), d.length) : ''; };
@@ -679,7 +725,8 @@ function planHtml() {
   const parts = GRAPH() ? madeOf() : [['streamed', 'weights read from your drive'], hp.streams > 1 && ['streams', `${hp.streams} parallel scratchpads`], ty.has('kda') && ['kda', 'KDA memory layers'], ty.has('mla') && ['mla', 'MLA look-back layers'], ty.has('deltanet') && ['deltanet', 'DeltaNet memory layers'],
     (hp.sparse_attention_budget || hp.attention_budget) && ['indexer', 'an indexer for long texts'], engramL() >= 0 && ['engram', `an engram in layer ${engramL()}`], denseLs().length && ['dense_layers', `${denseLs().length} dense layers first`]].filter(Boolean);
   return `<div class="panel bigplan"><div class="panel-h"><span>${PT('How it runs on this computer', 'Memory plan')}</span><span class="r">${pl.sizes && pl.sizes.file ? `${wsGB(pl.sizes.file)} on disk` : ''}</span></div><div class="pb"><p>${esc(pl.text || (GRAPH() && !STREAMED() ? 'It fits in this computer’s memory.' : 'Its weights are read from your drive as words need them.'))}</p>${st.causal === false ? '<p>This model doesn’t write from left to right: it sees a whole text at once, later words included. Periscope lets it write one word at a time all the same, so its answers are rougher than in a program made for it.</p>' : ''}
-    ${sp && sp.tokens_per_second ? `<p><b>Measured when it opened: ${sp.tokens_per_second < 2 ? `${secs(1 / sp.tokens_per_second)} a word` : `${sp.tokens_per_second} words a second`}.</b> <span class="muted">Answers stop after ${S.maxNew || answerLen(60)} words here unless you ask for more.</span></p>` : ''}
+    ${sp && sp.tokens_per_second ? `<p><b>Measured when it opened: ${sp.tokens_per_second < 2 ? `${secs(1 / sp.tokens_per_second)} a word` : `${perSec(sp.tokens_per_second)} words a second`}.</b> <span class="muted">Answers stop after ${S.maxNew || answerLen(60)} words here unless you ask for more.</span></p>` : ''}
+    ${st.chat && st.chat.problem ? `<p class="chatwhy">${esc(st.chat.problem)} Its answers can be odd because of that.</p>` : ''}
     <div class="newparts"><span class="muted">${GRAPH() ? 'What it is made of:' : 'New in this model:'}</span>${parts.map(([k, t], i) => `<span>${k ? term(k, t) : t}${i < parts.length - 1 ? ' <i>·</i>' : ''}</span>`).join('')}</div></div></div>`;
 }
 // The kinds of layers and the special parts a model has, each with the glossary entry that explains it (or none).
@@ -734,7 +781,7 @@ const start = {
       </div>
       <div class="pnote">Periscope lets you watch steps 4 and 5 as they happen, see which parts did the work, and switch parts off to find out what they are for. Nothing here changes the model on disk unless you choose to save a copy.</div></div>` : ''}
     <div class="panel ask"><div class="panel-h"><span><b class="stepn">1</b> Ask it something</span><span class="r">${BIG() ? `<span id="hEst"></span>` : 'short questions work best on small models'}</span></div>
-      <div class="pb"><div class="askrow"><textarea class="prompt" id="hPrompt" rows="2" spellcheck="false">${esc(H.prompt || SUGGEST[0][1])}</textarea><button class="btn primary big" id="hRun" ${H.busy === 'run' && BIG() ? 'disabled' : ''}>${H.busy === 'run' ? '<span class="spin"></span> Thinking…' : 'Ask ▶'}</button></div>
+      <div class="pb"><div class="askrow"><textarea class="prompt" id="hPrompt" rows="2" spellcheck="false">${esc(S.draft.hPrompt != null ? S.draft.hPrompt : H.prompt || SUGGEST[0][1])}</textarea><button class="btn primary big" id="hRun" ${H.busy === 'run' && BIG() ? 'disabled' : ''}>${H.busy === 'run' ? '<span class="spin"></span> Thinking…' : 'Ask ▶'}</button></div>
       <div id="hRoom" class="room"></div>
       ${BIG() ? `<div class="lenrow">Answer ${lenPick('hMax', 60)}<span class="dim">Every word it writes takes about as long as the last one, so short answers come sooner.</span></div>` : ''}
       <div class="chips">${SUGGEST.map(([k, v]) => `<button class="chip" data-sug="${esc(v)}"><b>${k}</b> ${esc(v)}</button>`).join('')}</div></div></div>
@@ -765,9 +812,9 @@ const start = {
   },
 };
 async function homeStory(j) {
-  const H = S.home; if (!H || !H.tr) return;
-  try { H.story = await api(`/trace/${H.tr.id}/story?j=${j}`); } catch (e) { toast(e.message, true); return; }
-  const r = $('#hResult'); if (r) { r.innerHTML = homeResultHtml(); putEst('#hLabelEst', 'label', {}, 'It takes '); }
+  const H = S.home, here = still(); if (!H || !H.tr) return;
+  try { H.story = await api(`/trace/${H.tr.id}/story?j=${j}`); } catch (e) { if (here()) toast(e.message, true); return; }
+  const r = $('#hResult'); if (r && here() && S.home === H) { r.innerHTML = homeResultHtml(); putEst('#hLabelEst', 'label', {}, 'It takes '); }
 }
 function homeResultHtml() {
   const H = S.home, tr = H.tr, s = H.story;
@@ -780,7 +827,7 @@ function homeResultHtml() {
   }
   return `
     <div class="panel"><div class="panel-h"><span><b class="stepn">2</b> Here is what it said</span><span class="r">${tr.T - tr.n_prompt} tokens in ${BIG() ? secs(tr.seconds) + `, ${paceText(tr)}` : tr.seconds + 's'} · <a href="#" id="hTrace" style="color:var(--accent2)">open the full recording in Trace</a></span></div>
-      <div class="pb"><div class="answer">${ans}</div><div class="hint">👆 Click any highlighted word to see how the model came up with it.</div></div></div>
+      <div class="pb">${saidSomething(tr) ? `<div class="answer">${ans}</div><div class="hint">👆 Click any highlighted word to see how the model came up with it.</div>` : '<div class="muted noans">It ended its answer at once, without writing a word. Try another question, or word this one differently.</div>'}</div></div>
     ${s ? storyHtml(s) : ''}
     ${s ? experimentsHtml(s) : ''}`;
 }
@@ -805,10 +852,10 @@ function storyHtml(s) {
   const pick = []; const nPick = Math.min(8, L); for (let i = 0; i < nPick; i++) pick.push(nPick < 2 ? 0 : Math.round(i * (L - 1) / (nPick - 1)));
   const guesses = [...new Set(pick)].filter((l) => seen[l]).map((l) => { const x = s.layers[l], hit = x.top === s.token; return `<div class="gs ${hit ? 'hit' : ''}"><span>layer ${l}</span><b>${esc(JSON.stringify(x.top))}</b><i>${pct(x.top_p)}</i></div>`; }).join('');
   const comps = s.components.slice(0, 5).map((c) => { const lb = labelOf(c.id), col = lb && lb.cat ? CATC[lb.cat] : '#566'; const name = partName(c.id); return `<div class="prow"><span class="sdot" style="background:${col}"></span><div class="grow" data-part="${c.id}" style="cursor:pointer"><b>${name ? esc(name) : '<span class="dim">no clear specialty</span>'}</b><span>${partKind(c.id)} in layer ${parseComp(c.id).l} · <span class="mono">${c.id}</span>${lb && lb.label && lb.cat !== 'circuit' ? ` · fires on ${esc(lb.label.split(': ')[1] || '')}` : ''}</span></div><button class="btn sm" data-exp="off" data-arg="${c.id}">Turn off &amp; re-ask</button></div>`; }).join('');
-  let experts = '';
+  let used = '';
   if (s.experts && MOE()) {
     const strip = s.experts.map((row, l) => { const top = row && row[0]; if (!top || !expL(l)) return ''; const id = compId(l, 'ffn', top.e), lb = labelOf(id), col = lb && lb.cat ? CATC[lb.cat] : '#4a5568'; return `<span class="xchip" data-part="${id}" style="background:${col}${lb && lb.cat ? '55' : ''};border-color:${col}" title="${esc(`Layer ${l}: expert ${top.e} did ${pct(top.w)} of the work${lb && lb.label ? ' · ' + lb.label : ''}. Others: ${row.slice(1).map((r) => r.e).join(', ')}`)}"><i>L${l}</i>${top.e}</span>`; }).join('');
-    experts = `<div class="sub-h">Which ${term('expert', 'experts')} handled it</div><div class="muted" style="font-size:11.5px;margin-bottom:6px">In ${GRAPH() && layersOf(expL).length < L ? LY.which(layersOf(expL), L) : `every layer${GRAPH() ? '' : denseText((l) => ` (except ${l}, which have none)`)}`} the router sent this token to ${topK() ? fmt(topK()) : 'a few'} of ${GRAPH() ? range(layersOf(expL).map(experts)) : S.struct.experts} experts. Shown: the one doing the most work in each layer (hover for the rest, click to inspect).</div><div class="xstrip">${strip}</div>`;
+    used = `<div class="sub-h">Which ${term('expert', 'experts')} handled it</div><div class="muted" style="font-size:11.5px;margin-bottom:6px">In ${GRAPH() && layersOf(expL).length < L ? LY.which(layersOf(expL), L) : `every layer${GRAPH() ? '' : denseText((l) => ` (except ${l}, which have none)`)}`} the router sent this token to ${topK() ? fmt(topK()) : 'a few'} of ${GRAPH() ? range(layersOf(expL).map(experts)) : S.struct.experts} experts. Shown: the one doing the most work in each layer (hover for the rest, click to inspect).</div><div class="xstrip">${strip}</div>`;
   }
   return `<div class="story-grid">
     <div class="panel"><div class="panel-h"><span>How did it come up with ${q(word)}?</span><span class="r">${term('logit_lens', 'peeking at each layer')}</span></div><div class="pb">
@@ -821,7 +868,7 @@ function storyHtml(s) {
       ${S.struct.labels ? '' : `<div class="banner sm"><div class="grow">Parts don’t have names yet. <b>Map the model</b> first: Periscope reads about 50 sample texts (code, math, facts, other languages…) through it and notes which parts react to which kind of text. ${BIG() ? '<span id="hLabelEst"></span>' : 'Under a minute on small models.'}</div><button class="btn primary" id="hLabel">Map the model</button></div>`}
       ${comps ? '' : '<div class="muted">This model has no heads, channels, knowledge groups or experts that Periscope could show one by one, so there is no ranking here.</div>'}<div class="plist">${comps}</div>
       <div class="dim" style="font-size:10.5px;margin-top:6px"${comps ? '' : ' hidden'}>“Busiest” means most active compared with its usual level. Click a part to read about it in the right-hand panel.</div>
-      ${experts}</div></div>
+      ${used}</div></div>
   </div>`;
 }
 function experimentsHtml(s) {
@@ -861,7 +908,7 @@ function expResultHtml(r) {
     <div class="dim" style="font-size:10.5px">The change only lasted for this comparison; the model is back to normal.${r.keep ? ` <a href="#" data-exp="keep" data-arg="${esc(r.keep)}" style="color:var(--accent2)">Keep this part switched off for the other screens</a>` : ''}</div></div>`;
 }
 async function homeExperiment(kind, arg) {
-  const H = S.home; if (!H || !H.tr) return;
+  const H = S.home, here = still(); if (!H || !H.tr) return;
   if (kind === 'skills') { go('skills'); return; }
   if (kind === 'label') { startLabeling(); return; }
   if (kind === 'keep') { await toggleFreeze(arg); toast(`${arg} stays switched off (❄) in Trace, Debug and Skills until you unfreeze it`); return; }
@@ -878,9 +925,9 @@ async function homeExperiment(kind, arg) {
   if (!await askTime('Ask it again, twice', `Periscope writes the answer once as normal and once with your change (up to ${n} words each), then compares the two.`, [['trace', { tokens: n }, 2]], {}, 'Ask again')) return;
   H.busy = 'exp'; const er = $('#expRes'); if (er) er.innerHTML = '<div class="empty"><span class="spin"></span> Asking again with your change…</div>';
   try { const r = await follow(await api('/compare', { prompt: H.prompt, frozen, steer, max_new: n, ...(BIG() ? { stream: true } : {}) }), 'Comparing'); if (r) H.exp = { ...r, title, keep, kind }; }
-  catch (e) { if (!e.told) toast(e.message, true); }
+  catch (e) { if (here() && !e.told) toast(e.message, true); }
   H.busy = null;
-  const box = $('#hResult'); if (box && S.view === 'start') { box.innerHTML = homeResultHtml(); const x = $('#expRes'); if (x) x.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }
+  const box = $('#hResult'); if (box && here() && S.view === 'start' && S.home === H) { box.innerHTML = homeResultHtml(); const x = $('#expRes'); if (x) x.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }
 }
 
 /* =================================================================== ATLAS */
@@ -938,7 +985,8 @@ const atlas = {
 // The line over the map of any model: what its columns and rows are, from what its layers have.
 function atlasIntro() {
   const st = S.struct, L = HP().layers, at = (ls) => (ls.length === L ? '' : ` in ${LY.which(ls, L)}`), T = (k, t) => (S.plain ? term(k, t) : t), units = ['head', 'group', 'channel'], or = (xs) => xs.join('; ');
-  const mine = (l, u) => LY.ways(LM(l)).find((p) => p.unit === u), top = units.map((u) => [u, layersOf((l) => mine(l, u))]).filter(([, ls]) => ls.length).map(([u, ls]) => { const n = range(ls.map((l) => mine(l, u).n)), w = S.plain || u !== 'head' ? UNIT[u] : ['head', 'heads'], d = range(ls.map((l) => mine(l, u).dim)); return `${n} ${T(u === 'head' ? 'mixer' : 'channel', n === '1' ? w[0] : w[1])}${u === 'group' ? ` (${d} in each)` : ''}${at(ls)}`; });
+  // (heads beside heads, as in Falcon-H1, are two kinds: those that look back and those that keep a memory)
+  const words = unitWords(), mine = (l, [u, tw, bk]) => LY.named(LM(l), UNIT).find((p) => p.unit === u && p.twin === tw && (!tw || p.back === bk)), top = units.flatMap((u) => [[u, false], [u, true, true], [u, true, false]]).map((k) => [k, layersOf((l) => mine(l, k))]).filter(([, ls]) => ls.length).map(([k, ls]) => { const u = k[0], n = range(ls.map((l) => mine(l, k).n)), w = words[u], d = range(ls.map((l) => mine(l, k).dim)), tail = k[1] ? ` that ${k[2] ? (n === '1' ? 'looks back' : 'look back') : n === '1' ? 'keeps a memory' : 'keep a memory'}` : ''; return `${n} ${T(u === 'head' ? 'mixer' : 'channel', n === '1' ? w[0] : w[1])}${tail}${u === 'group' ? ` (${d} in each)` : ''}${at(ls)}`; });
   const ex = layersOf(expL), cl = layersOf((l) => LF(l).n && !expL(l)), no = layersOf((l) => !LF(l).n), bare = layersOf((l) => !LM(l).n), size = groupSizes(cl);
   const low = [ex.length && `${range(ex.map(experts))} ${T('expert', 'experts')}${at(ex)} (${topK() ? `the ${T('router', 'router')} sends each word to ${fmt(topK())} of them` : `a ${T('router', 'router')} picks some for each word`})`, cl.length && `${range(cl.map((l) => LF(l).n))} ${T('ffn', 'knowledge groups')}${size ? ` of ${size} neurons` : ''}${at(cl)}`].filter(Boolean);
   return `${S.plain ? `Every part of ${esc(st.name)} on one screen. ` : `${esc(st.name)} · `}${L === 1 ? 'It has one column, for its one layer' : `Columns are its ${T('layer', `${L} layers`)}, run left to right`} (${typeLegend()}). ${top.length ? `Top rows: ${or(top)}.` : `There are no top rows: ${esc(PL.missing('mixer', LX(0), KD(0))).replace(/^This layer has/, 'its layers have')}`} ${low.length ? `Bottom rows: ${or(low)}.` : 'There are no bottom rows: its layers have no network of their own.'}${top.length && bare.length ? ` ${cap(LY.which(bare, L))} ${bare.length === 1 ? 'has' : 'have'} nothing at the top.` : ''}${low.length && no.length ? ` ${cap(LY.which(no, L))} ${no.length === 1 ? 'has' : 'have'} no bottom part.` : ''} Colour = ${T('label', 'what it seems to do')}.`;
@@ -946,7 +994,9 @@ function atlasIntro() {
 const cap = (t) => t[0].toUpperCase() + t.slice(1);
 const groupSizes = (ls) => { const s = ls.map((l) => LF(l).size || S.struct.ffn_group_size).filter(Boolean); return s.length ? range(s) : ''; };
 // What a mixer component is, in one or two words
-const mixKind = (l, u = LY.unitAt(LM(l), 0)) => (GRAPH() ? `${tyN(l)} · ${u.unit === 'head' ? 'head' : u.unit === 'group' ? `a group of ${fmt(u.dim)} channels` : 'channel'}, one of ${fmt(u.n)}` : LT(l) === 'kda' ? 'KDA memory head' : LT(l) === 'mla' ? 'MLA head' : isAttn(l) ? `${tyN(l)} head` : BIG() ? 'DeltaNet head group' : 'DeltaNet key group');
+// (a layer that reads in two ways is called after the first of them: its memory half has a name of its own)
+const wayN = (l, u) => (u.back === false && isAttn(l) ? 'Running memory' : tyN(l));
+const mixKind = (l, u = LY.unitAt(LM(l), 0)) => (GRAPH() ? `${wayN(l, u)} · ${u.unit === 'head' ? 'head' : u.unit === 'group' ? `a group of ${fmt(u.dim)} channels` : 'channel'}, one of ${fmt(u.n)}` : LT(l) === 'kda' ? 'KDA memory head' : LT(l) === 'mla' ? 'MLA head' : isAttn(l) ? `${tyN(l)} head` : BIG() ? 'DeltaNet head group' : 'DeltaNet key group');
 function cellTip(id) {
   const c = parseComp(id), lb = labelOf(id), sym = symName(id), fz = frozenSpec(id);
   const kind = c.kind === 'mixer' ? esc(mixKind(c.l, unitOf(c))) : GRAPH() ? (expL(c.l) ? `Expert ${c.idx}, one of ${fmt(LF(c.l).n)}${topK(c.l) ? `; ${fmt(topK(c.l))} run for each word` : ''}` : `Knowledge group ${c.idx}, one of ${fmt(LF(c.l).n)}${groupSizes([c.l]) ? ` (${groupSizes([c.l])} neurons)` : ''}`) : !expL(c.l) && MOE() ? `Knowledge group ${c.idx} (1 of ${LF(c.l).n} neuron clusters; this layer has no experts)` : MOE() ? `Expert ${c.idx} (1 of ${S.struct.experts}; ${S.struct.top_k} run per word)` : `FFN neuron cluster (${S.struct.ffn_group_size} neurons)`;
@@ -1295,7 +1345,7 @@ function drawBlock() {
   const bypass = !!P().frozen['layer:' + l];
   const nav = GRAPH() && HP().layers > 1 ? `<button class="btn sm" data-a="prevL" title="The layer before" aria-label="The layer before" ${l ? '' : 'disabled'}>←</button><button class="btn sm" data-a="nextL" title="The next layer" aria-label="The next layer" ${l < HP().layers - 1 ? '' : 'disabled'}>→</button>` : '';
   const lower = (f) => (expL(l) ? `${fmt(f.n)} experts` : f.n ? `${GRAPH() ? '' : 'dense: '}${fmt(f.n)} knowledge groups` : 'no network of its own');
-  $('#blockDetail').innerHTML = `<div class="bd-head"><div><h2>Layer ${l} · ${GRAPH() ? esc(tyN(l)) : S.struct.arch === 'qwen35' ? (Ld.type === 'attn' ? 'Full attention (gated, GQA)' : 'Gated DeltaNet (linear attention)') : tyN(l)}${BIG() ? `<span class="muted"> · ${GRAPH() && LM(l).n ? `${LY.and(LY.ways(LM(l)).map((p) => `${fmt(p.n)} ${p.unit === 'head' && !S.plain ? (p.n === 1 ? 'head' : 'heads') : UNIT[p.unit][p.n === 1 ? 0 : 1]}`))} · ` : ''}${lower(LF(l))}${Ld.engram ? ' · <span class="egm">◆</span> engram' : ''}</span>` : ''}</h2>
+  $('#blockDetail').innerHTML = `<div class="bd-head"><div><h2>Layer ${l} · ${GRAPH() ? esc(tyN(l)) : S.struct.arch === 'qwen35' ? (Ld.type === 'attn' ? 'Full attention (gated, GQA)' : 'Gated DeltaNet (linear attention)') : tyN(l)}${BIG() ? `<span class="muted"> · ${GRAPH() && LM(l).n ? `${LY.and(LY.named(LM(l), unitWords()).map((p) => `${fmt(p.n)} ${p.n === 1 ? p.one : p.many}`))} · ` : ''}${lower(LF(l))}${Ld.engram ? ' · <span class="egm">◆</span> engram' : ''}</span>` : ''}</h2>
     <div class="meta">${Ld.params == null ? '' : `${fmt(Ld.params)} params · `} ${Ld.tensors.length} tensors${L && cols.length ? ` · ${nLab}/${cols.length} components labeled${top.length ? ' · ' : ''}${top.map(([k, n]) => `<span style="color:${CATC[k]}">${CATN[k]}</span> ${n}`).join(', ')}` : ''}</div></div>
     <div class="tools">${nav}<button class="btn sm ${bypass ? 'on' : ''}" data-a="skipL">⤳ ${bypass ? 'Un-bypass' : 'Bypass'} layer</button><button class="btn sm" data-a="wL">▦ Open weights</button><button class="btn sm" data-a="skL">◎ Sweep skills</button></div></div>
     ${S.plain ? `<div class="pb plainsum" style="padding-top:0">${GRAPH() ? PL.layerText(l, S.struct) : PL.layerBlurb(Ld.type, l, HP().layers, { ffn: BIG() ? LF(l) : null, engram: !!Ld.engram, indexer: BIG() && (Ld.type === 'mla' || Ld.type === 'attn') })}</div>` : ''}
@@ -1333,7 +1383,7 @@ const trace = {
     <div class="grid2 ${BIG() ? 'tr-big' : ''}">
       <div>
         <div class="panel composer">
-          <div class="msg"><span class="who">You</span><textarea class="prompt" id="prompt" rows="2" spellcheck="false">${esc(tr ? tr.prompt : 'Write a Python function that checks whether a number is prime.')}</textarea></div>
+          <div class="msg"><span class="who">You</span><textarea class="prompt" id="prompt" rows="2" spellcheck="false">${esc(S.draft.prompt != null ? S.draft.prompt : tr ? tr.prompt : 'Write a Python function that checks whether a number is prime.')}</textarea></div>
           <div id="trRoom" class="room" style="padding:0 12px"></div>
           <div class="composer-bar"><label>Max tokens <input class="inp" id="maxNew" type="number" value="${BIG() ? S.maxNew || answerLen(160) : 160}" min="1" max="1024" style="width:70px"></label><label><input type="checkbox" id="think">Thinking</label><label><input type="checkbox" id="applyFz" ${S.applyFreeze ? 'checked' : ''}>Apply <span id="nFz">${Object.keys(P().frozen).length}</span> freezes</label><span class="spacer"></span><button class="btn primary" id="runTrace" ${S.live ? 'disabled' : ''}>${S.live ? '<span class="spin"></span> Running' : '▶ Run trace'}</button>${BIG() ? '<span id="trEst" class="est"></span>' : ''}</div>
         </div>
@@ -1354,8 +1404,8 @@ const trace = {
   },
   mount() {
     // a long run may end while you're looking at another screen: it doesn't pull you back
-    $('#runTrace').onclick = async () => { await runTrace($('#prompt').value, { max_new: +$('#maxNew').value || answerLen(160), think: $('#think').checked }); if (S.view === 'trace' || !BIG()) goKeep('trace'); };
-    const est = () => putEst('#trEst', 'trace', { tokens: +$('#maxNew').value || answerLen(160) }, 'About ');
+    $('#runTrace').onclick = async () => { await runTrace($('#prompt').value, { max_new: +$('#maxNew').value || answerLen(160), think: $('#think').checked }); if (S.view === 'trace') goKeep('trace'); };
+    const est = () => putEst('#trEst', 'trace', { tokens: +$('#maxNew').value || answerLen(160) }, '');
     if (BIG()) { $('#maxNew').onchange = (e) => { S.maxNew = Math.max(1, Math.min(1024, Math.round(+e.target.value) || answerLen(160))); e.target.value = S.maxNew; est(); }; est(); }
     promptRoom('#prompt', '#trRoom');
     $('#prompt').onkeydown = (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) $('#runTrace').click(); };
@@ -1459,7 +1509,7 @@ async function drawLens() {
   const say = blind.length >= tr.L ? 'What this model would answer after each layer can’t be read out.' : [step > 2 && `Every ${step}th layer is shown.`, blind.length && `The guess after ${LY.which(blind, tr.L)} can’t be read out.`].filter(Boolean).join(' ');
   $('#lens').innerHTML = rows.map((r) => { const top = r.top[0], hit = d.next && top.id === d.next.id; return `<div class="lens-row ${hit ? 'hit' : ''}" title="${esc(r.top.map((x) => JSON.stringify(x.piece) + ' ' + (x.p * 100).toFixed(1) + '%').join('  '))}"><span class="mono dim">L${r.layer}</span><span class="ty ${isAttn(r.layer) ? 'a' : 'd'}" style="font-family:var(--mono);font-size:10px">${esc(tyL(r.layer))}</span><span class="tok">${esc(JSON.stringify(top.piece))}</span><span class="bar"><i style="width:${top.p * 100}%;background:${hit ? '#5ee1c9' : '#3a4660'}"></i></span></div>`; }).join('')
     + (say ? `<div class="dim lens-say">${say}</div>` : '')
-    + `<div class="lens-row" style="margin-top:4px"><span></span><span></span><span class="dim" style="white-space:nowrap">actual next: <span class="mono" style="color:var(--text)">${d.next ? esc(JSON.stringify(d.next.piece)) : '(end)'}</span></span><span></span></div>`;
+    + `<div class="lens-row" style="margin-top:4px"><span></span><span></span><span class="dim" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${d.next ? esc(JSON.stringify(d.next.piece)) : ''}">actual next: <span class="mono" style="color:var(--text)">${d.next ? esc(JSON.stringify(d.next.piece)) : '(end)'}</span></span><span></span></div>`;
 }
 
 /* =================================================================== DEBUG */
@@ -1579,16 +1629,17 @@ function diffHtml() {
     <div class="kpis"><div class="kpi"><b>${d.kl.toFixed(3)} nats</b><span>${term('kl', PT('how different the predictions got', 'KL (patched ‖ baseline)'))}</span></div><div class="kpi"><b>${(d.top1_agree * 100).toFixed(0)}%</b><span>${term('top1', PT('same top choice', 'top-1 agreement'))}</span></div><div class="kpi"><b>${d.changed} / ${d.n}</b><span>tokens changed</span></div></div>`;
 }
 async function runDiff() {
-  const n = answerLen(120);
+  const n = answerLen(120), here = still(), prompt = S.trace.prompt;
   if (!await askTime('Run the diff', `The prompt is answered twice, with and without your changes (up to ${n} words each), and the two answers are compared.`, [['trace', { tokens: n }, 2]], {}, 'Run diff')) return;
   const btn = $('#runDiff'); btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Running';
-  try { const fz = P().frozen; const d = await follow(await api('/compare', { prompt: S.trace.prompt, frozen: fz, steer: S.steer ? [S.steer] : [], max_new: n, ...(BIG() ? { stream: true } : {}) }), 'Output diff'); if (d) { d.frozen = fz; d.steer = !!S.steer; S.diff = d; } } catch (e) { if (!e.told) toast(e.message, true); }
+  try { const fz = P().frozen; const d = await follow(await api('/compare', { prompt, frozen: fz, steer: S.steer ? [S.steer] : [], max_new: n, ...(BIG() ? { stream: true } : {}) }), 'Output diff'); if (d && here()) { d.frozen = fz; d.steer = !!S.steer; S.diff = d; } } catch (e) { if (here() && !e.told) toast(e.message, true); }
+  if (!here()) return;
   if ($('#diff')) $('#diff').innerHTML = diffHtml();
   btn.disabled = false; btn.textContent = 'Run diff on this prompt';
 }
 
 /* =================================================================== SKILLS */
-async function loadSkills() { try { S.skills = await api('/skills'); } catch (e) { toast(e.message, true); } }
+async function loadSkills() { const here = still(); try { const k = await api('/skills'); if (here()) S.skills = k; } catch (e) { if (here()) toast(e.message, true); } }
 const skills = {
   html() {
     const K = S.skills;
@@ -1616,16 +1667,16 @@ const skills = {
     if (!S.skills) return;
     if ($('#radar')) drawRadar();
     if ($('#skillmap')) drawSkillMap();
-    const nf = Object.keys(P().frozen).length ? 2 : 1;
+    const nf = Object.keys(P().frozen).length ? 2 : 1, here = still(), scored = async () => { if (!here()) return; await loadSkills(); redraw('skills'); };
     putEst('#skEst', 'skills', { mode: 'profile', frozen: nf - 1 }, 'It takes ');
-    $('#runProfile').onclick = async () => await askTime('Run the skill profile', `Periscope asks the model ${Object.values(S.skills.probes).reduce((a, x) => a + x.n, 0)} short multiple-choice questions${nf === 2 ? ', once as it is and once with your frozen parts' : ''}.`, 'skills', { mode: 'profile', frozen: nf - 1 }, 'Run profile') && runJob(api('/skills/run', { mode: 'profile' }), 'Skill profile', async () => { await loadSkills(); go('skills'); });
+    $('#runProfile').onclick = async () => await askTime('Run the skill profile', `Periscope asks the model ${Object.values(S.skills.probes).reduce((a, x) => a + x.n, 0)} short multiple-choice questions${nf === 2 ? ', once as it is and once with your frozen parts' : ''}.`, 'skills', { mode: 'profile', frozen: nf - 1 }, 'Run profile') && runJob(api('/skills/run', { mode: 'profile' }), 'Skill profile', scored);
     $('#main').onclick = async (e) => {
       const r = e.target.closest('.sk-row'); if (r) { S.skill = r.dataset.k; S.verify = null; go('skills'); return; }
-      if (e.target.id === 'runSweep') { e.preventDefault(); if (!await askTime(`Skip each layer once, for ${S.skills.probes[S.skill].name}`, `The ${S.skills.probes[S.skill].name} quiz runs ${HP().layers + 1} times: once normally, then ${HP().layers === 1 ? 'once with its one layer' : 'once with each layer'} left out.`, 'skills', { mode: 'sweep', skill: S.skill }, 'Start')) return; runJob(api('/skills/run', { mode: 'sweep', skill: S.skill }), 'Layer sweep', async () => { await loadSkills(); go('skills'); }); return; }
+      if (e.target.id === 'runSweep') { e.preventDefault(); if (!await askTime(`Skip each layer once, for ${S.skills.probes[S.skill].name}`, `The ${S.skills.probes[S.skill].name} quiz runs ${HP().layers + 1} times: once normally, then ${HP().layers === 1 ? 'once with its one layer' : 'once with each layer'} left out.`, 'skills', { mode: 'sweep', skill: S.skill }, 'Start')) return; runJob(api('/skills/run', { mode: 'sweep', skill: S.skill }), 'Layer sweep', scored); return; }
       const f = e.target.closest('[data-fz]'); if (f) { await toggleFreeze(f.dataset.fz); go('skills'); return; }
       const c = e.target.closest('.fired-row'); if (c) { select({ type: 'cell', id: c.dataset.id }); return; }
-      const comps = (S.skills.components[S.skill] || []).slice(0, 8).map((x) => x.id);
-      if (e.target.id === 'verify' && await askTime('Turn these parts off and test again', `Every quiz runs twice: normally, and with the top ${comps.length} parts switched off.`, 'skills', { mode: 'verify' }, 'Start')) runJob(api('/skills/run', { mode: 'verify', components: comps }), 'Ablation check', async (j) => { S.verify = { skill: S.skill, ...j.result }; go('skills'); });
+      const comps = (S.skills.components[S.skill] || []).slice(0, 8).map((x) => x.id), skill = S.skill;
+      if (e.target.id === 'verify' && await askTime('Turn these parts off and test again', `Every quiz runs twice: normally, and with the top ${comps.length} parts switched off.`, 'skills', { mode: 'verify' }, 'Start')) runJob(api('/skills/run', { mode: 'verify', components: comps }), 'Ablation check', async (j) => { if (here()) { S.verify = { skill, ...j.result }; redraw('skills'); } });
       if (e.target.id === 'isolate') { const name = `${S.skill}-module`; await api('/modules', { name, components: comps, source: `skills:${S.skill}` }); await refreshStruct(); S.module = name; S.targets = null; go('transplant'); toast(`Module “${name}” created from ${comps.length} components`); }
     };
   },
@@ -1676,10 +1727,10 @@ const transplant = {
   html() {
     const mods = P().modules || {}, names = Object.keys(mods);
     if (!S.module && names.length) S.module = names[0];
-    const mod = mods[S.module];
-    if (mod && !S.targets) api(`/transplant/targets?module=${encodeURIComponent(S.module)}`).then((t) => { S.targets = t; if (S.view === 'transplant') go('transplant'); }).catch((e) => toast(e.message, true));
+    const mod = mods[S.module], here = still();
+    if (mod && !S.targets) api(`/transplant/targets?module=${encodeURIComponent(S.module)}`).then((t) => { if (here()) { S.targets = t; redraw('transplant'); } }).catch((e) => { if (here()) toast(e.message, true); });
     const layers = new Set(mod ? mod.components.map((c) => parseComp(c).l) : []);
-    const tgts = S.targets ? S.targets.targets : [];
+    const tgts = S.targets ? S.targets.targets : [], to = targetNow(tgts), twin = twinPlace(tgts), into = !BIG() && !!to && to.source === 'ollama';      // (into: the engine adds the copy to Ollama when it is made of a model from there)
     const sc = S.steerCfg;
     return `
     <div class="vhead"><div><h1>Transplant</h1><p>Package a skill’s components into a module, then reapply it: patch it into another model with the same shapes, amplify it in a copy of this one, or steer at runtime. Each result is checked with the probes before you export it.</p></div>
@@ -1699,13 +1750,13 @@ const transplant = {
       <div class="arrow">→</div>
       <div class="panel"><div class="pb" style="padding-bottom:6px"><div class="step">3 · Target model</div></div>
         ${S.method === 'steer' ? `<div class="tgt on"><div><b>${esc(S.struct.name)}</b><span>runtime steering on the loaded model</span></div><span class="badge ok">live</span></div>` :
-        tgts.length ? tgts.map((t) => { const o = t.methods[S.method]; return `<div class="tgt ${t.name === S.target ? 'on' : ''} ${o !== 'ok' ? 'no' : ''}" data-t="${esc(t.name)}"><div><b>${esc(t.name)}</b><span>${esc(t.arch || '?')} · ${t.layers || '?'} layers · d_model ${t.d_model || '?'}${t.experts ? ' · MoE' : ''}</span></div><span class="badge ${o === 'ok' ? 'ok' : o === 'approx' ? 'warn' : 'bad'}">${o === 'ok' ? 'compatible' : o === 'approx' ? 'approximate' : o === 'planned' ? 'planned' : 'not compatible'}</span></div>`; }).join('') : '<div class="empty"><span class="spin"></span></div>'}
-        <div class="note" style="margin-top:4px">${BIG() ? 'A weight patch needs a target with exactly the same shapes: a fine-tune of this very model.' : 'Only models already pulled in Ollama are listed. Pull a same-family model (e.g. a fine-tune of the same base model) to patch modules into it.'}</div></div>
+        tgts.length ? tgts.map((t) => { const o = t.methods[S.method]; return `<div class="tgt ${t === to ? 'on' : ''} ${o !== 'ok' ? 'no' : ''}" data-t="${esc(tgtId(t))}"><div><b>${esc(t.name)}</b><span>${twin(t) ? `in ${esc(twin(t))} · ` : ''}${esc(t.arch || '?')} · ${t.layers || '?'} layers · d_model ${t.d_model || '?'}${t.experts ? ' · MoE' : ''}</span></div><span class="badge ${o === 'ok' ? 'ok' : o === 'approx' ? 'warn' : 'bad'}">${o === 'ok' ? 'compatible' : o === 'approx' ? 'approximate' : o === 'planned' ? 'planned' : 'not compatible'}</span></div>`; }).join('') : '<div class="empty"><span class="spin"></span></div>'}
+        <div class="note" style="margin-top:4px">${BIG() ? 'A weight patch needs a target with exactly the same shapes: a fine-tune of this very model.' : 'These are the models in Ollama, and the files of this model’s family that Periscope knows of. A weight patch needs one of the same shapes: pull or download a fine-tune of the same base model to patch modules into it.'}</div></div>
     </div>
     <div class="panel"><div class="panel-h"><span>4 · Build & validate</span></div>
       ${S.method === 'steer' ? `<div class="pb">Steering is applied live: turn it on, then run a trace or a skill profile to see the effect.<div style="margin-top:10px;display:flex;gap:8px"><button class="btn primary" id="steerOn">${S.steer ? 'Update steering' : 'Turn steering on'}</button>${S.steer ? '<button class="btn" id="steerOff">Turn off</button>' : ''}<button class="btn" id="steerTry">Try in Trace →</button></div></div>`
-      : `<div class="pb" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${BIG() ? 'Name of the copy' : 'New Ollama model name'} <input class="inp" id="outName" value="${esc((S.target || S.struct.name).split(':')[0])}-${esc(S.module)}${S.method === 'amplify' ? '-x' + S.ampK : ''}${BIG() ? '' : ':latest'}" style="font-family:var(--mono);width:340px"><button class="btn primary" id="build" ${S.target && tgts.find((t) => t.name === S.target && t.methods[S.method] === 'ok') ? '' : 'disabled style="opacity:.4"'}>${BIG() ? `Write a full copy${wsPlanBytes() ? ` (${wsGB(wsPlanBytes())})` : ''}` : 'Build & register with Ollama'}</button></div>
-        ${S.buildRes && !S.buildRes.ollama ? `<div class="note">Built ${S.buildRes.tensors != null ? `(${S.buildRes.tensors} tensors patched) ` : ''}→ <span class="mono">${esc(S.buildRes.path)}</span>. Open it from the model picker to profile it.</div>` : ''}
+      : `<div class="pb" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${into ? 'New Ollama model name' : 'Name of the copy'} <input class="inp" id="outName" value="${esc((to ? to.name : S.struct.name).split(':')[0])}-${esc(S.module)}${S.method === 'amplify' ? '-x' + S.ampK : ''}${into ? ':latest' : ''}" style="font-family:var(--mono);width:340px"><button class="btn primary" id="build" ${to && to.methods[S.method] === 'ok' ? '' : 'disabled style="opacity:.4"'}>${BIG() ? `Write a full copy${wsPlanBytes() ? ` (${wsGB(wsPlanBytes())})` : ''}` : into ? 'Build & register with Ollama' : 'Build a copy'}</button></div>
+        ${S.buildRes && !S.buildRes.ollama ? `<div class="note">Built ${S.buildRes.tensors != null ? `(${S.buildRes.tensors} tensors patched) ` : ''}→ <span class="mono wrapany">${esc(S.buildRes.path)}</span>. Open it from the model picker to profile it.${fileOnly(S.buildRes)}</div>` : ''}
         ${S.buildRes && S.buildRes.ollama ? `<div class="note">Built <span class="mono">${esc(S.buildRes.ollama)}</span> (${S.buildRes.tensors} tensors patched) → <span class="mono">${esc(S.buildRes.path)}</span>. Open it from the model picker to profile it, or <code>ollama run ${esc(S.buildRes.ollama)}</code>.</div>` : ''}
         <div class="note">Moving a skill between models is an open research problem. A weight patch between fine-tunes of the same base usually transfers part of the behaviour. Across architectures, distillation is the only reliable route. Always re-run the Skills profile on the result.</div>`}</div>`}`;
   },
@@ -1719,7 +1770,8 @@ const transplant = {
       if (e.target.id === 'stK') S.steerCfg.k = +e.target.value;
     };
     $('#main').onclick = async (e) => {
-      const m = e.target.closest('[data-m]'); if (m) { S.method = m.dataset.m; S.buildRes = null; if (S.method === 'amplify') S.target = S.struct.name; go('transplant'); return; }
+      const cp = e.target.closest('[data-copy]'); if (cp) { copyText(cp.dataset.copy); return; }
+      const m = e.target.closest('[data-m]'); if (m) { S.method = m.dataset.m; S.buildRes = null; if (S.method === 'amplify') S.target = null; go('transplant'); return; }
       const t = e.target.closest('.tgt[data-t]'); if (t && !t.classList.contains('no')) { S.target = t.dataset.t; go('transplant'); return; }
       const sb = e.target.closest('[data-sel]'); if (sb) { select({ type: 'cell', id: sb.dataset.sel }); return; }
       if (e.target.id === 'steerOn') { S.steer = { ...S.steerCfg }; renderStatus(); toast(`Steering on: ${CATN[S.steer.cat]} at L${S.steer.layer} ×${S.steer.k}`); go('transplant'); }
@@ -1727,19 +1779,30 @@ const transplant = {
       if (e.target.id === 'steerTry') { S.steer = { ...S.steerCfg }; renderStatus(); go('trace'); }
       if (e.target.id === 'build') {
         const b = e.target; b.disabled = true; b.innerHTML = '<span class="spin"></span> Building (writes a full GGUF copy)…';
-        try { S.buildRes = await follow(await api('/transplant/build', { module: S.module, target: S.target, method: S.method, k: S.ampK, out_name: $('#outName').value.trim() }), 'Building'); toast(S.buildRes.ollama ? 'Registered ' + S.buildRes.ollama : 'Built ' + S.buildRes.path); }
+        const here = still();
+        try { const res = await follow(await api('/transplant/build', { module: S.module, target: tgtId(targetNow(S.targets.targets)), method: S.method, k: S.ampK, out_name: $('#outName').value.trim() }), 'Building'); toast(res.ollama ? 'Registered ' + res.ollama : 'Built ' + res.path); if (here()) S.buildRes = res; }
         catch (er) { if (!er.told) toast(er.message, true); }
-        go('transplant');
+        redraw('transplant');
       }
     };
   },
 };
 
+// A file is meant by where it is (its name may not be the only one), an Ollama model by its name.
+const tgtId = (t) => (t.source === 'file' && t.path) || t.name;
+// The target chosen, or for a stronger copy of the open model, that one.
+function targetNow(list) {
+  const own = (t) => t.methods.amplify === 'ok';
+  return list.find((t) => tgtId(t) === S.target) || (S.method === 'amplify' ? list.find((t) => own(t) && t.name === S.struct.name) || list.find(own) : null) || null;
+}
+// A finished file that isn't in Ollama: why, and how to chat with it all the same.
+const fileOnly = (r) => `${r.note ? `<div class="filenote">${esc(r.note)}</div>` : ''}${r.serve ? `<div class="filenote">To chat with it, run this in a terminal, then open http://127.0.0.1:8080:</div>${wsCopyRow(r.serve)}` : ''}`;
+
 /* =================================================================== STRANDS */
 const ago = (t) => { const s = Date.now() / 1000 - t; return s < 90 ? 'just now' : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`; };
 // A variant's training makes a strand too: the list read before it is out of date, on Strands and in Weights' export.
-function strandsChanged() { S.strands = null; if (S.view === 'strands') loadStrands(); else if (S.view === 'weights' && BIG()) loadStrands().then(() => goKeep('weights')); }
-async function loadStrands() { try { S.strands = await api('/strands'); } catch (e) { toast(e.message, true); S.strands = { strands: [], documents: [], captures: [], status: {}, settings: { reader: {} } }; } renderStatus(); if (S.view === 'strands') go('strands'); }
+function strandsChanged() { S.strands = null; if (S.view === 'strands') loadStrands(); else if (S.view === 'weights' && BIG()) loadStrands().then(() => redraw('weights')); }
+async function loadStrands() { const here = still(); try { const all = await api('/strands'); if (!here()) return; S.strands = all; } catch (e) { if (!here()) return; toast(e.message, true); S.strands = { strands: [], documents: [], captures: [], status: {}, settings: { reader: {} } }; } renderStatus(); redraw('strands'); }
 function strandDetail() {
   const d = S.strandSel && S.strandSel.detail; if (!d) return '';
   const fits = Object.entries(d.fits || {}), live = S.strands.status.live, here = d.applies || {};
@@ -1767,7 +1830,7 @@ function strandDetail() {
       <button class="btn" data-sa="export">Export .strand</button><button class="btn" data-sa="delete">Delete</button>
     </div>
     ${here.key && !merged ? `<div style="margin-top:14px;display:flex;gap:8px;align-items:center"><input class="inp" id="strandPrompt" placeholder="Try it: ask something the evidence is about…" style="flex:1" value="${esc((S.strandTry && S.strandTry.prompt) || '')}"><button class="btn" data-sa="try">Compare with and without</button></div>
-      ${S.strandTry && S.strandTry.id === d.id ? `<div class="cmp" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px"><div class="panel"><div class="panel-h"><span>Without</span></div><div class="pb mono" style="white-space:pre-wrap;font-size:11px;max-height:260px;overflow:auto">${esc(S.strandTry.without)}</div></div><div class="panel"><div class="panel-h"><span>With ${esc(d.name)}</span><span class="r">${S.strandTry.changed} of ${S.strandTry.n} tokens differ</span></div><div class="pb mono" style="white-space:pre-wrap;font-size:11px;max-height:260px;overflow:auto">${esc(S.strandTry.with)}</div></div></div>` : ''}` : ''}
+      ${S.strandTry && S.strandTry.id === d.id ? `<div class="cmp" style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-top:10px"><div class="panel"><div class="panel-h"><span>Without</span></div><div class="pb mono" style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;max-height:260px;overflow:auto">${esc(S.strandTry.without)}</div></div><div class="panel"><div class="panel-h"><span>With ${esc(d.name)}</span><span class="r">${S.strandTry.changed} of ${S.strandTry.n} tokens differ</span></div><div class="pb mono" style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;max-height:260px;overflow:auto">${esc(S.strandTry.with)}</div></div></div>` : ''}` : ''}
   </div></div>
   <div class="panel"><div class="panel-h"><span>${PT('Where it lives (what the hooks found)', 'Analysis')}</span><span class="r">${targets.size} projections trained · ${esc(an.pairs || 0)} pairs contrasted</span></div><div class="pb">
     <div class="muted" style="margin-bottom:6px">${PT('How hard the accepted answers pull on each layer’s outputs (a gradient probe). The strand was trained where the bars are green.', 'Normalised ‖∂L/∂B‖ per projection (gradient probe, zero delta); green = trained.')}${perLayer ? ' One bar for each layer: its strongest weight.' : ''}</div>
@@ -1837,11 +1900,11 @@ const strands = {
     if ($('#strandSteps')) { $('#strandSteps').oninput = () => { if (BIG()) S.strandSteps = $('#strandSteps').value; est(); }; $('#strandUnrated').addEventListener('change', est); est(); }
     const typed = () => { if ($('#strandName')) S.strandForm = { name: $('#strandName').value, rank: $('#strandRank').value, lr: $('#strandLr').value, unrated: $('#strandUnrated').checked }; };
     ['#strandName', '#strandRank', '#strandLr', '#strandUnrated'].forEach((q) => { const el = $(q); if (el) el.addEventListener('input', typed); });
-    const showStrand = async (id) => { try { S.strandSel = { id, detail: await api(`/strands/${id}`) }; } catch (e) { toast(e.message, true); } go('strands'); };
+    const here = still(), showStrand = async (id) => { try { const detail = await api(`/strands/${id}`); if (!here()) return; S.strandSel = { id, detail }; } catch (e) { toast(e.message, true); } redraw('strands'); };
     $('#main').onchange = (e) => {
       const c = e.target.dataset.cap, sr = e.target.dataset.src;
-      if (c) { e.target.checked ? S.strandPick.captures.add(c) : S.strandPick.captures.delete(c); go('strands'); }
-      if (sr) { e.target.checked ? S.strandPick.sources.add(sr) : S.strandPick.sources.delete(sr); go('strands'); }
+      if (c) { e.target.checked ? S.strandPick.captures.add(c) : S.strandPick.captures.delete(c); redraw('strands'); }
+      if (sr) { e.target.checked ? S.strandPick.sources.add(sr) : S.strandPick.sources.delete(sr); redraw('strands'); }
       if (e.target.id === 'strandK') S.strandK = +e.target.value || 1;
     };
     $('#main').onclick = async (e) => {
@@ -1877,10 +1940,10 @@ const strands = {
           await reload(); return showStrand(id);
         }
         if (a === 'refit') { runJob(api(`/strands/${id}/refit`, asked() ? { steps: asked() } : {}), 'Re-fitting strand', async () => { await reload(); showStrand(id); }); return; }
-        if (a === 'try') { const prompt_ = $('#strandPrompt').value.trim(); if (!prompt_) return; const n = answerLen(120); if (!await askTime('Ask with and without the strand', `The question is answered twice, up to ${n} words each.`, [['trace', { tokens: n }, 2]], {}, 'Ask twice')) return; t.disabled = true; t.innerHTML = '<span class="spin"></span> Asking twice…'; S.strandTry = { id, ...(await follow(await api(`/strands/${id}/try`, { prompt: prompt_, k: S.strandK, ...(BIG() ? { max_new: n, stream: true } : {}) }), 'Asking twice')) }; return go('strands'); }
+        if (a === 'try') { const prompt_ = $('#strandPrompt').value.trim(); if (!prompt_) return; const n = answerLen(120); if (!await askTime('Ask with and without the strand', `The question is answered twice, up to ${n} words each.`, [['trace', { tokens: n }, 2]], {}, 'Ask twice')) return; t.disabled = true; t.innerHTML = '<span class="spin"></span> Asking twice…'; const res = await follow(await api(`/strands/${id}/try`, { prompt: prompt_, k: S.strandK, ...(BIG() ? { max_new: n, stream: true } : {}) }), 'Asking twice'); if (here()) { S.strandTry = { id, prompt: prompt_, ...res }; redraw('strands'); } return; }
         if (a === 'export') { const r = await api(`/strands/${id}/export`, {}); toast('Saved ' + r.path); if (window.periscope && window.periscope.revealPath) window.periscope.revealPath(r.path); return; }
         if (a === 'delete') { if (!confirm('Delete this strand and every fit of it?')) return; await api(`/strands/${id}/delete`, {}); S.strandSel = null; return reload(); }
-      } catch (er) { if (!er.told) toast(er.message, true); go('strands'); }
+      } catch (er) { if (!er.told) toast(er.message, true); redraw('strands'); }
     };
   },
 };
@@ -2285,6 +2348,11 @@ const wsPlanModel = () => (S.ws.plan && S.ws.plan.model) || {};
 const wsWays = () => (S.ws.plan && Array.isArray(S.ws.plan.methods) ? S.ws.plan.methods : []);
 // without a plan yet (it needs a pack), the model list says it: Periscope trains the big models it can open
 const wsOffersLocal = () => { const m = wsModelInfo(); return S.ws.plan ? wsWays().includes('local-lora') : !!(m && m.supported && (m.big || (m.arch && !WS_NEW_FILE.test(m.arch)))); };
+// Why nothing can be made of the chosen file (it doesn't write text, say), once the engine has said so. Else ''.
+function wsNoWay() {
+  const pm = wsPlanModel(); if (Array.isArray(pm.methods) && !pm.methods.length) return (pm.supported || {}).reason || 'Periscope knows no way to make a variant of this file.';
+  const e = /^There is no variant to make of .+?: ([^]+)$/.exec(S.ws.planErr || ''); return e ? e[1] : '';
+}
 const wsWay = () => S.ws.way || (S.ws.plan && S.ws.plan.method) || '';
 function wsWayBody() {
   const W = S.ws, n = (k) => (W.big[k] == null ? {} : { [k]: W.big[k] }), judge = { ...n('questions'), ...n('godot_tasks') };
@@ -2757,7 +2825,8 @@ function wsWhere(m) {
   return WS_TWO.test(m.arch) || (h && !h.fits) ? PT('piece by piece from your drive, as a small adapter', 'streamed base, LoRA adapter') : h ? PT('in this computer’s memory, as a small adapter', 'base in memory, LoRA adapter') : PT('as a small adapter', 'LoRA adapter');
 }
 function wsTrainHtml() {
-  const W = S.ws, pm = W.plan && W.plan.model, m = wsModelInfo();
+  const W = S.ws, pm = W.plan && W.plan.model, m = wsModelInfo(), none = wsNoWay();
+  if (none) return `<div class="ws-can no"><div><span class="badge warn">${PT('No variant of this one', 'no method')}</span></div><div class="why">${esc(none)}</div></div>`;
   if (pm && pm.supported) {
     const can = !!pm.supported.compile, why = pm.supported.reason || '';
     if (can && wsOffersLocal()) return `<div class="ws-can yes"><div><span class="badge ok">${PT('Can be trained here', 'local-lora: supported')}</span> <span class="dim">${wsWhere({ ...(m || {}), ...pm })}</span></div>
@@ -2781,12 +2850,13 @@ function wsModelHtml() {
   const m = wsModelInfo(), pm = (W.plan && W.plan.model) || {}, open = ms.find((x) => x.loaded);
   const groupOf = (x) => (x.source === 'file' ? x.where || 'Files' : 'Ollama');
   const groups = [...new Set(ms.map(groupOf))];
+  const twin = twinPlace(ms);
   const facts = W.model ? [pm.arch || (m && m.arch), pm.size_label || (m && m.parameter_size), m && m.quantization, m && m.layers ? `${m.layers} layers` : '', m && (m.size_bytes_total || m.size) ? wsGB(m.size_bytes_total || m.size) + (m.split > 1 ? ` in ${m.split} files` : ' file') : '', m && m.family ? m.family.name : ''].filter(Boolean) : [];
   return `<div class="panel-h"><span><b class="stepn">1</b> ${PT('Your model file', 'Base model')}</span><span class="r">${PT('the original file is never changed', 'read-only input')}</span></div><div class="pb">
     <div class="ws-row">${native ? '<button class="btn primary" data-ws="pickModel">Choose a model file…</button>'
       : `<input class="inp" id="wsPath" placeholder="Full path to a .gguf file" value="${esc(W.pathIn)}" spellcheck="false"><button class="btn primary" data-ws="usePath">Use this file</button>`}
       ${open && (!W.model || W.model.path !== open.path) ? `<button class="btn" data-ws="useOpen">Use the open model (${esc(open.name)})</button>` : ''}</div>
-    ${ms.length ? `<div class="ws-row" style="margin-top:8px"><select id="wsModelSel" style="flex:1"><option value="">…or pick one Periscope found on this computer (${ms.length})</option>${groups.map((g) => `<optgroup label="${esc(g)}">${ms.filter((x) => groupOf(x) === g).map((x) => `<option value="${esc(x.path)}" data-name="${esc(x.name)}" ${W.model && W.model.path === x.path ? 'selected' : ''}>${esc(x.name)}${x.parameter_size ? ' · ' + esc(x.parameter_size) : ''}${x.size_bytes_total || x.size ? ' · ' + wsGB(x.size_bytes_total || x.size) : ''}</option>`).join('')}</optgroup>`).join('')}</select></div>`
+    ${ms.length ? `<div class="ws-row" style="margin-top:8px"><select id="wsModelSel" style="flex:1"><option value="">…or pick one Periscope found on this computer (${ms.length})</option>${groups.map((g) => `<optgroup label="${esc(g)}">${ms.filter((x) => groupOf(x) === g).map((x) => `<option value="${esc(x.path)}" data-name="${esc(x.name)}" ${W.model && W.model.path === x.path ? 'selected' : ''}>${esc(x.name)}${twin(x) ? ` (in ${esc(twin(x))})` : ''}${x.parameter_size ? ' · ' + esc(x.parameter_size) : ''}${x.size_bytes_total || x.size ? ' · ' + wsGB(x.size_bytes_total || x.size) : ''}</option>`).join('')}</optgroup>`).join('')}</select></div>`
       : W.errs.models ? `<div class="dim" style="margin-top:8px">Couldn’t list the models on this computer: ${esc(W.errs.models)}</div>` : ''}
     ${W.model ? `<div class="ws-chosen"><b>${esc(pm.name || W.model.name)}</b><span class="path" title="${esc(W.model.path)}">${esc(wsTail(W.model.path))}${wsNative('revealPath') ? ` · <a href="#" data-reveal="${esc(W.model.path)}">show in folder</a>` : ''}</span>
       ${facts.length ? `<div class="ws-facts">${facts.map((f) => `<span class="badge">${esc(f)}</span>`).join('')}</div>` : ''}
@@ -2995,6 +3065,7 @@ function wsPlanHtml() {
   const head = `<div class="panel-h"><span><b class="stepn">3</b> ${PT('The plan', 'Plan')}</span><span class="r">${P_ ? `<button class="btn sm" data-ws="copyAll">Copy all commands</button> <button class="btn sm primary" data-ws="explain" ${W.explainBusy ? 'disabled' : ''}>${W.explainBusy ? '<span class="spin"></span> Asking…' : '✦ Explain with AI'}</button>` : ''}</span></div>`;
   if (!W.model) return head + `<div class="pb muted">${PT('Pick a model file first: the plan depends on what it is.', 'Needs a base model.')}</div>`;
   if (W.planBusy && !P_) return head + '<div class="pb dim"><span class="spin"></span> Working out the steps…</div>';
+  if (wsNoWay()) return head + '<div class="pb"><div class="dim">There is nothing to plan: no variant can be made of this file (step 1 says why). Choose another one.</div></div>';
   if (W.planErr && !P_) return head + `<div class="pb"><div class="banner sm err"><div class="grow">Couldn’t make a plan: ${esc(W.planErr)}</div><button class="btn sm" data-ws="replan">Try again</button></div></div>`;
   if (!P_) return head + `<div class="pb dim">${W.picked.size ? 'No plan yet.' : PT('Tick at least one pack in step 2. The plan then says what will be done, step by step, and how long it takes.', 'Needs at least one pack.')}</div>`;
   const steps = Array.isArray(P_.steps) ? P_.steps : [], packs = Array.isArray(P_.packs) ? P_.packs : [], missing = wsMissing();
@@ -3040,7 +3111,7 @@ function wsBuildResultHtml(B) {
     ${o.adapter && o.llama_server_command ? `<div class="sub-h">${PT('Chat with it: run this in a terminal, then open http://127.0.0.1:8080', 'serve')}</div>${wsCopyRow(o.llama_server_command)}<div class="dim ws-note">It loads your model file and the adapter together. You need a recent llama.cpp for this.</div>` : ''}</div>`;
 }
 function wsBuildHtml() {
-  const W = S.ws, busy = wsBusy('build'), missing = wsMissing(), can = W.model && W.picked.size && !busy, local = !!W.plan && W.plan.method === 'local-lora', L = (local && W.plan.local) || {};
+  const W = S.ws, busy = wsBusy('build'), missing = wsMissing(), none = wsNoWay(), can = W.model && W.picked.size && !busy && !none, local = !!W.plan && W.plan.method === 'local-lora', L = (local && W.plan.local) || {};
   return `<div class="panel-h"><span><b class="stepn">4</b> ${PT('Build my variant', 'Build')}</span><span class="r">${W.model ? esc(W.model.name) : 'no model file'} + ${W.picked.size} pack${W.picked.size === 1 ? '' : 's'}</span></div><div class="pb">
     <div class="ws-buildrow">
       <label class="muted">Name <input class="inp" id="wsName" value="${esc(wsName())}" spellcheck="false"></label>
@@ -3050,7 +3121,7 @@ function wsBuildHtml() {
     </div>
     <div class="ws-bjob" id="wsBuildJob">${busy && S.jobs[W.running.build] && canStop(S.jobs[W.running.build]) ? jobRow(S.jobs[W.running.build]) : ''}</div>
     ${local && L.seconds && !busy ? `<div class="estbox">Takes <b>${spanText(L.seconds)}</b> <span class="dim">${L.measured ? '(from the speed measured on this computer)' : '(an estimate)'}</span>. Keep the computer plugged in and awake; you see the time left here, and can stop it. It opens the model first if another one is open.</div>` : ''}
-    ${!W.model ? `<div class="dim" style="margin-top:8px">${PT('Pick a model file in step 1.', 'Needs a base model.')}</div>` : !W.picked.size ? `<div class="dim" style="margin-top:8px">${PT('Tick at least one pack in step 2.', 'Needs at least one pack.')}</div>`
+    ${!W.model ? `<div class="dim" style="margin-top:8px">${PT('Pick a model file in step 1.', 'Needs a base model.')}</div>` : none ? `<div class="dim" style="margin-top:8px">${PT('No variant can be made of this file (see step 1).', 'No method for this model.')}</div>` : !W.picked.size ? `<div class="dim" style="margin-top:8px">${PT('Tick at least one pack in step 2.', 'Needs at least one pack.')}</div>`
       : missing.length ? `<div class="dim" style="margin-top:8px">${PT(`The plan lists ${missing.length} thing${missing.length === 1 ? '' : 's'} missing (see step 3).`, `${missing.length} missing prerequisite(s), see the plan.`)}</div>` : ''}
     ${W.build ? wsBuildResultHtml(W.build) : ''}
   </div>`;
@@ -4564,12 +4635,13 @@ const weights = {
     </div>`;
   },
   mount() {
+    const here = still();
     loadTensor();
     if (BIG() && (P().edits.length || (S.strands && S.strands.status && S.strands.status.live))) {   // what it needs, from the engine
       const f = ($('#main input[name=expForm]:checked') || {}).value;
       api(`/estimate?op=export&form=${f}`).then((r) => { const el = $('#expEst'); if (el && r.free != null) el.innerHTML = f === 'full' ? `Writes ${wsSize(r.bytes)}, ${spanText(r.seconds)}. ${r.free > r.bytes ? `There are ${wsSize(r.free)} free on that drive.` : `<span class="wrn">Only ${wsSize(r.free)} are free on that drive.</span>`}` : `Writes ${wsSize(r.bytes)}, in seconds.`; }).catch(() => {});
     }
-    if (BIG() && !S.strands) api('/strands').then((r) => { S.strands = r; renderStatus(); if (S.view === 'weights') go('weights'); }).catch(() => {});   // the live strand is what an adapter holds
+    if (BIG() && !S.strands) api('/strands').then((r) => { if (here()) { S.strands = r; renderStatus(); redraw('weights'); } }).catch(() => {});   // the live strand is what an adapter holds
     const ex = $('#expNo'), pick = (n) => { const k = stackOf(S.tensor); S.wexp = clamp(Math.round(n) || 0, 0, k.n - 1); S.wsel = null; go('weights'); };
     if (ex) ex.onchange = () => pick(+ex.value);
     document.querySelectorAll('.exp-nav [data-ex]').forEach((b) => { b.onclick = () => pick(S.wexp + +b.dataset.ex); });
@@ -4611,14 +4683,14 @@ const weights = {
       if (e.target.id === 'export' && BIG()) {
         const form = ($('#main input[name=expForm]:checked') || {}).value || 'adapter', name = $('#expName').value.trim(); if (!name) { toast('Give it a name first', true); return; }
         S.exporting = true; S.exportRes = null; go('weights');
-        try { S.exportRes = { form, ...(await follow(await api('/export', { name, form }), form === 'adapter' ? 'Saving the adapter' : 'Saving a full copy')) }; toast(`Saved ${S.exportRes.path}`); }
+        try { const res = { form, ...(await follow(await api('/export', { name, form }), form === 'adapter' ? 'Saving the adapter' : 'Saving a full copy')) }; toast(`Saved ${res.path}`); if (here()) S.exportRes = res; }
         catch (er) { if (!er.told) toast(er.message, true); }
-        S.exporting = false; if (S.view === 'weights') go('weights');
+        if (here()) { S.exporting = false; redraw('weights'); }
         return;
       }
       if (e.target.id === 'export') {
         const b = e.target; b.disabled = true; b.innerHTML = '<span class="spin"></span> Writing GGUF & registering…';
-        try { const r = await api('/export', { name: $('#expName').value.trim() }); $('#expRes').innerHTML = `<div class="note">Saved <span class="mono">${esc(r.ollama)}</span>. Try it: <code>ollama run ${esc(r.ollama)}</code></div>`; toast('Exported ' + r.ollama); }
+        try { const r = await api('/export', { name: $('#expName').value.trim() }), box = $('#expRes'); if (box && here()) box.innerHTML = r.ollama ? `<div class="note">Saved <span class="mono">${esc(r.ollama)}</span>. Try it: <code>ollama run ${esc(r.ollama)}</code></div>` : `<div class="note">Saved <span class="mono wrapany">${esc(r.path)}</span>${fileOnly(r)}</div>`; toast(r.ollama ? 'Exported ' + r.ollama : 'Saved ' + r.path); }
         catch (er) { toast(er.message, true); }
         b.disabled = false; b.textContent = 'Save as new Ollama model';
       }
@@ -4628,7 +4700,8 @@ const weights = {
 async function loadTensor() {
   const name = S.tensor, stk = stackOf(name), ex = S.wexp;
   if (!S.tview || S.tview.name !== name || (stk && S.tview._ex !== ex)) {
-    try { S.tview = await api(`/tensor?name=${encodeURIComponent(name)}${stk ? `&expert=${ex}` : ''}`); S.tview._ex = ex; } catch (e) { $('#wcvWrap').innerHTML = `<div class="empty err">${esc(e.message)}</div>`; return; }
+    const here = still();
+    try { const v = await api(`/tensor?name=${encodeURIComponent(name)}${stk ? `&expert=${ex}` : ''}`); if (!here()) return; S.tview = v; S.tview._ex = ex; } catch (e) { if (here() && S.view === 'weights') $('#wcvWrap').innerHTML = `<div class="empty err">${esc(e.message)}</div>`; return; }
     S.tview._cur = f16(S.tview.grid.cur); S.tview._orig = f16(S.tview.grid.orig);
   }
   if (S.view !== 'weights' || S.tensor !== name || (stk && S.wexp !== ex)) return;
@@ -4695,7 +4768,7 @@ function selInfo() {
 // What a layer of any model has, and in one sentence each what it doesn't
 function layerFacts(l) {
   const m = LM(l), f = LF(l), none = [!m.n && missing('mixer', l), !f.n && missing('ffn', l), LX(l).lens === false && missing('lens', l)].filter(Boolean);
-  return `${(m.n ? LY.ways(m) : [m]).map((p) => `<dt>${p.unit === 'head' ? 'Heads' : p.unit === 'group' ? 'Channel groups' : 'Channels'}</dt><dd>${p.n ? `${fmt(p.n)}${p.unit !== 'channel' && p.dim > 1 ? ` × ${fmt(p.dim)}` : ''}` : 'none'}</dd>`).join('')}<dt>${expL(l) ? 'Experts' : 'Knowledge groups'}</dt><dd>${f.n ? fmt(f.n) : 'none'}</dd></dl>${none.length ? `<div class="muted" style="margin-top:9px">${none.join(' ')}</div>` : ''}<dl class="kv">`;
+  return `${(m.n ? LY.named(m, UNIT) : [m]).map((p) => `<dt>${p.unit === 'head' ? 'Heads' : p.unit === 'group' ? 'Channel groups' : 'Channels'}${p.twin ? (p.back ? ' (attention)' : ' (memory)') : ''}</dt><dd>${p.n ? `${fmt(p.n)}${p.unit !== 'channel' && p.dim > 1 ? ` × ${fmt(p.dim)}` : ''}` : 'none'}</dd>`).join('')}<dt>${expL(l) ? 'Experts' : 'Knowledge groups'}</dt><dd>${f.n ? fmt(f.n) : 'none'}</dd></dl>${none.length ? `<div class="muted" style="margin-top:9px">${none.join(' ')}</div>` : ''}<dl class="kv">`;
 }
 function renderInspector() {
   const el = $('#inspector');
@@ -4728,13 +4801,13 @@ function renderInspector() {
   // Qwen4's DeltaNet value heads, by the key head they work with, dealt out over the components (big/qwen4exp.py dn_heads)
   const dnHeads = () => { const v = hp.ssm_value_heads, k = hp.ssm_key_heads, o = Array.from({ length: v }, (_, j) => j).sort((a, b) => (a % k) - (b % k) || a - b); return o.filter((_, i) => Math.floor(i * NMIX() / v) === c.idx); };
   const u = unitOf(c), kv = GRAPH() && c.kind === 'mixer' && u.unit === 'head' && !u.way && /^(attn|global|local|moe)$/.test(LT(c.l)) && hp.heads === u.n && hp.kv_heads && hp.kv_heads < hp.heads && hp.heads % hp.kv_heads === 0 ? ` (shares its keys and values with ${hp.heads / hp.kv_heads - 1} other${hp.heads / hp.kv_heads === 2 ? '' : 's'})` : '';
-  const kind = GRAPH() ? (c.kind === 'mixer' ? `${esc(tyN(c.l))} · ${u.unit === 'head' ? 'head' : u.unit === 'group' ? 'channel group' : 'channel'} ${u.at} of ${fmt(u.n)}${u.unit === 'group' ? `, ${fmt(u.dim)} channels` : ''}${kv}` : expL(c.l) ? `Expert ${c.idx} of ${fmt(LF(c.l).n)}${lb && lb.expert ? ` · handled ${(lb.expert.usage * 100).toFixed(0)}% of test words` : ''}` : `Knowledge group ${c.idx} of ${fmt(LF(c.l).n)}${groupSizes([c.l]) ? ` · ${groupSizes([c.l])} neurons` : ''}${MOE() ? ' · no experts in this layer' : ''}`)
+  const kind = GRAPH() ? (c.kind === 'mixer' ? `${esc(wayN(c.l, u))} · ${u.unit === 'head' ? 'head' : u.unit === 'group' ? 'channel group' : 'channel'} ${u.at} of ${fmt(u.n)}${u.unit === 'group' ? `, ${fmt(u.dim)} channels` : ''}${kv}` : expL(c.l) ? `Expert ${c.idx} of ${fmt(LF(c.l).n)}${lb && lb.expert ? ` · handled ${(lb.expert.usage * 100).toFixed(0)}% of test words` : ''}` : `Knowledge group ${c.idx} of ${fmt(LF(c.l).n)}${groupSizes([c.l]) ? ` · ${groupSizes([c.l])} neurons` : ''}${MOE() ? ' · no experts in this layer' : ''}`)
     : BIG() && c.kind === 'mixer' && LT(c.l) !== 'attn' ? (LT(c.l) === 'kda' ? `KDA · head ${c.idx} of ${hp.heads}, with its own ${hp.kda_head_dim}×${hp.kda_head_dim} memory` : LT(c.l) === 'mla' ? `MLA · head ${c.idx} of ${hp.heads}` : `Gated DeltaNet · value head${dnHeads().length === 1 ? '' : 's'} ${dnHeads().join(' & ')} of ${hp.ssm_value_heads}`)
     : MOE() && c.kind === 'ffn' && !expL(c.l) ? `Knowledge group ${c.idx} of ${LF(c.l).n} · a dense layer: no experts, every word uses it` : c.kind === 'mixer' ? (isAttn(c.l) ? `${tyN(c.l)} · query head ${c.idx} (kv head ${Math.floor(c.idx / (hp.heads / hp.kv_heads))})` : `DeltaNet key group ${c.idx} (value heads ${c.idx} & ${c.idx + hp.ssm_key_heads})`) : MOE() ? `Expert ${c.idx} of ${S.struct.experts}${lb && lb.expert ? ` · handled ${(lb.expert.usage * 100).toFixed(0)}% of test words` : ''}` : `FFN neuron cluster ${c.idx} · ${S.struct.ffn_group_size} neurons${S.struct.labels && S.struct.labels.clustered ? ' grouped by function' : ''}`;
   const act = S.trace ? traceAct(id, S.tok) : null;
   const zs = lb && lb.z ? Object.entries(lb.z).sort((a, b) => b[1] - a[1]) : [];
   el.innerHTML = `
-    ${S.plain ? `<div class="in-sec"><h4>In plain English</h4><div class="plainsum">${PL.summary(id, c, lb, GRAPH() ? { layers: hp.layers, unit: c.kind === 'mixer' ? u.unit : null, dim: u.dim, n: u.n, two: LY.ways(LM(c.l)).length > 1, kind: KD(c.l), groupSize: LF(c.l).size || S.struct.ffn_group_size || Math.round((hp.ffn || 0) / (LF(c.l).n || 1)), moe: c.kind !== 'ffn' || expL(c.l), type: LT(c.l), experts: experts(c.l), topk: topK(c.l) } : { layers: hp.layers, groupSize: MOE() && !expL(c.l) ? Math.round(hp.ffn / LF(c.l).n) : S.struct.ffn_group_size, moe: MOE() && (c.kind !== 'ffn' || expL(c.l)), type: BIG() ? LT(c.l) : null, experts: S.struct.experts, topk: S.struct.top_k })}</div><div class="plaintry"><b>Try:</b> ${PL.tryNext(c, lb)}</div></div>` : ''}
+    ${S.plain ? `<div class="in-sec"><h4>In plain English</h4><div class="plainsum">${PL.summary(id, c, lb, GRAPH() ? { layers: hp.layers, unit: c.kind === 'mixer' ? u.unit : null, dim: u.dim, n: u.n, two: LY.ways(LM(c.l)).length > 1, back: c.kind === 'mixer' ? u.back : null, kind: KD(c.l), groupSize: LF(c.l).size || S.struct.ffn_group_size || Math.round((hp.ffn || 0) / (LF(c.l).n || 1)), moe: c.kind !== 'ffn' || expL(c.l), type: LT(c.l), experts: experts(c.l), topk: topK(c.l) } : { layers: hp.layers, groupSize: MOE() && !expL(c.l) ? Math.round(hp.ffn / LF(c.l).n) : S.struct.ffn_group_size, moe: MOE() && (c.kind !== 'ffn' || expL(c.l)), type: BIG() ? LT(c.l) : null, experts: S.struct.experts, topk: S.struct.top_k })}</div><div class="plaintry"><b>Try:</b> ${PL.tryNext(c, lb)}</div></div>` : ''}
     <div class="in-sec"><h4>Component</h4><div class="in-title">${id}</div><div class="in-kind">Layer ${c.l} · ${kind}</div>${GRAPH() && c.kind === 'mixer' && LX(c.l).pattern === false ? `<div class="dim" style="font-size:10.5px;margin-top:6px">${missing('pattern', c.l)}</div>` : ''}
       <div class="symin" style="margin-top:9px"><input class="inp" id="symName" placeholder="name this symbol…" value="${esc(sym)}"><button class="btn sm" id="symSave">Save</button></div></div>
     <div class="in-sec"><h4>Label</h4>${lb && lb.cat ? `<span class="catchip" style="background:${CATC[lb.cat]}22;color:${CATC[lb.cat]};border:1px solid ${CATC[lb.cat]}55">${CATN[lb.cat]}</span><div class="labelbig">${esc(lb.label)}</div>

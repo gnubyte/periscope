@@ -1412,3 +1412,5 @@ describe('native pickers', () => {
 require('./big-screens');
 // And so have the ones with any other model.
 require('./general-screens');
+// The stand-in engine these screens talk to answers in the real engine's shapes.
+require('./engine-shapes');

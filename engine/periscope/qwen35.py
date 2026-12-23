@@ -7,6 +7,7 @@ or ablated while generating."""
 from __future__ import annotations
 
 import math
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -114,6 +115,9 @@ def refuse_unreadable(gf):
     if any(n.endswith(".scale") for n in gf.tensors):
         raise RuntimeError("The weights in this file come with separate scales (it was made from an FP8 or NVFP4 "
                            "checkpoint), which Periscope can't apply. Use a file made from the ordinary checkpoint.")
+    if any(re.fullmatch(r"blk\.\d+\.(attn|ffn)_\w+\.bias", n) for n in gf.tensors):       # (left out, the answers would be wrong)
+        raise RuntimeError("The layers in this file add numbers of their own (biases), which the usual models of this family "
+                           "don't have and Periscope's own version of it can't apply.")
 
 
 @dataclass
@@ -132,7 +136,7 @@ class Recorder:
     def __init__(self, n_layers, keep_resid=True):
         self.mix = []    # per call: [L, T, 16]
         self.ffn = []    # per call: [L, T, 24]
-        self.resid = []  # per call: [L+1, T, D] (float16, cpu)
+        self.resid = []  # per call: [L+1, T, D] (cpu; float16, or float32 where the numbers are too large for that)
         self.mixn = []   # [L, T] norm of mixer output written to residual
         self.ffnn = []   # [L, T]
         self.keep_resid = keep_resid
@@ -150,7 +154,8 @@ class Recorder:
         self.mixn.append(torch.stack(c["mixn"]).cpu())
         self.ffnn.append(torch.stack(c["ffnn"]).cpu())
         if self.keep_resid:
-            self.resid.append(torch.stack(c["resid"]).to(torch.float16).cpu())
+            r = torch.stack(c["resid"]).float()
+            self.resid.append((r if r.abs().max() > 65504 else r.to(torch.float16)).cpu())
         self._cur = None
 
     def cat(self):

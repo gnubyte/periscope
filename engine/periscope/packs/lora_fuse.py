@@ -777,13 +777,10 @@ def _write(reader: GGUFReader, out: Path, groups: list[dict]) -> None:
     align = _field(reader, "general.alignment")
     if align:
         w.data_alignment = int(align)
-    V = gguf_io.GGUFValueType
     for f in reader.fields.values():
         if f.name == "general.architecture" or f.name.startswith("GGUF."):
             continue
-        vtype = f.types[0]
-        sub = (f.types[1] if len(f.types) > 1 else V.INT32) if vtype == V.ARRAY else None
-        w.add_key_value(f.name, f.contents(), vtype, sub_type=sub)
+        w.add_key_value(f.name, f.contents(), f.types[0], sub_type=gguf_io.item_type(f))
     done = set()
     for t in reader.tensors:
         g = owner.get(t.name)

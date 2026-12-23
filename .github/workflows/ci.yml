@@ -14,7 +14,9 @@ name: CI
 #            the Windows download runs the engine from source on the user's own Python.
 #   lora     the LoRA tests, with transformers, peft and trl (engine/requirements-lora-dev.txt), and once more the tests
 #            of the big models that compare them with transformers and peft where those are installed.
-#   app      the screens in headless Chromium against the stub engine (app/tests/workshop.test.js, big-screens.js).
+#   app      the screens in headless Chromium against the stub engine (app/tests/workshop.test.js, big-screens.js,
+#            general-screens.js), and that stub against the real engine (engine-shapes.js; the engine job does it for
+#            more models).
 #
 # When a job fails, times out or is cancelled, a step at its end prints the failing output as annotations (readable
 # on the run page and through the check-runs API), and the logs are kept as an artifact (Actions > the run >
@@ -144,7 +146,7 @@ jobs:
         working-directory: engine
         timeout-minutes: 65   # about 30 minutes normally; each test file may take 20 (run-tests.sh)
         env:
-          TEST_FILE_TIMEOUT: '1200'   # big_train_test.py trains tiny models for 5 minutes and more
+          TEST_FILE_TIMEOUT: '1200'   # big_train_test.py trains tiny models for about 3 minutes, on a slow runner for longer
         run: |
           # Every test file except the LoRA ones (the lora job runs those) and the Apple GPU one (the mac job).
           files=()
@@ -155,6 +157,13 @@ jobs:
             esac
           done
           bash ../.github/scripts/run-tests.sh python "$LOGS/engine-tests" "${files[@]}"
+
+      - name: Compare the stand-in engine of the app's tests with this one
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: |
+          # The app job does this for one small model; the models of the general engine need the programs built above.
+          PERISCOPE_PY="$(command -v python)" node --test app/tests/engine-shapes.js 2>&1 | tee "$LOGS/shapes-test.log"
 
       - name: Show why it failed
         if: failure() || cancelled()
@@ -171,7 +180,7 @@ jobs:
   mac:
     name: Big models on a Mac (Apple GPU)
     runs-on: macos-15
-    timeout-minutes: 100
+    timeout-minutes: 125
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -259,12 +268,13 @@ jobs:
       - name: Run every other model's engine on the Apple GPU
         if: ${{ !cancelled() && !inputs.mac }}
         working-directory: engine
-        timeout-minutes: 40
+        timeout-minutes: 65
         env:
           DEVICE: mps
         run: |
           bash ../.github/scripts/run-tests.sh python "$LOGS/graph-tests" \
-            tests/graph_native_test.py tests/graph_ops_test.py tests/graph_anatomy_test.py tests/graph_model_test.py
+            tests/graph_native_test.py tests/graph_ops_test.py tests/graph_anatomy_test.py tests/graph_model_test.py \
+            tests/graph_general_test.py tests/graph_engine_test.py tests/graph_train_test.py
 
       - name: Show why it failed
         if: failure() || cancelled()

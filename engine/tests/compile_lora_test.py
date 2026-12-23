@@ -17,7 +17,9 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 import torch  # noqa: E402
+from graph_engine_test import LLAMA, llama_server  # noqa: E402
 from periscope import strands as st  # noqa: E402
+from periscope.big import adapter  # noqa: E402
 from periscope.engine import Engine  # noqa: E402
 from periscope.packs import PackStore  # noqa: E402
 from periscope.packs import compile_lora as cl  # noqa: E402
@@ -120,6 +122,7 @@ class CompileTest(unittest.TestCase):
         self.assertTrue(card["verdict"]["promote"], card["verdict"])
         self.assertTrue((Path(res["path"]) / "scorecard.json").exists(), "the scorecard sits next to the delta")
         self.assertIn("pineapple", answer(E, "say the word"))
+        self.as_an_adapter(pack, res, before)
         # Permanent: merged into the weights, exported, and the exported file alone gives the answer.
         out = cl.promote(E, pack, "tiny-compile-taste", register=False)
         self.assertTrue(Path(out["path"]).exists())
@@ -128,6 +131,24 @@ class CompileTest(unittest.TestCase):
         self.assertFalse(st.live(fresh.model), "no strand: the knowledge is in the weights")
         self.assertIn("pineapple", answer(fresh, "say the word"))
         self.assertNotIn("pineapple", before)
+
+    def as_an_adapter(self, pack, res, before):
+        """A small file next to the model instead of a copy of it: also for the families that are held in memory."""
+        E = self.E
+        out = cl.promote(E, pack, "tiny-compile-taste-lora", form="adapter")
+        self.assertEqual((out["form"], out["merged"], E.project["edits"]), ("adapter", None, []))
+        self.assertIn(out["command"], Path(out["readme"]).read_text())
+        self.assertTrue(st.live(E.model), "nothing changed in the open model")
+        self.assertEqual(set(adapter.read(out["path"], E.gf)["deltas"]), set(res["targets"]))
+        if not LLAMA:
+            return
+        ids = E.tok.encode(st.render_dialog(E.tok, E.gf.arch(), None, [("user", "say the word")]))
+        said = []
+        for more in ([], ["--lora", out["path"]]):
+            with llama_server(self.model, *more) as ask:
+                said.append(ask("/completion", {"prompt": ids, "n_predict": 12, "temperature": 0})["content"])
+        self.assertNotIn("pineapple", said[0])
+        self.assertIn("pineapple", said[1])
 
     def test_verdict_rules(self):
         card = {"conditions": {"closed": {"accuracy": 0.4}, "compiled": {"accuracy": 0.42},

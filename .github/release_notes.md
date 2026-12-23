@@ -3,7 +3,7 @@
 
 | File | For | Notes |
 |---|---|---|
-| `Periscope-0.3.0-arm64.dmg` | macOS on Apple Silicon (M1 and later) | Analysis engine included. |
+| `Periscope-0.3.0-arm64.dmg` | macOS 14 or later on Apple Silicon (M1 and later) | Analysis engine included. |
 | `Periscope-0.3.0-win.zip` | Windows x64 | **Untested on Windows.** Needs Python 3.10+ on PATH: on first launch it creates a virtualenv and installs PyTorch (a few minutes). |
 | `Periscope-0.3.0-win-setup.exe` | Windows x64 | The same as the zip, as an installer. **Untested on Windows.** |
 
@@ -19,7 +19,7 @@ From then on it opens normally. Instead of steps 1 to 3 you can run this once in
 xattr -dr com.apple.quarantine /Applications/Periscope.app
 ```
 
-On macOS 14 or earlier, right-clicking the app, choosing **Open** and confirming also works.
+On macOS 14, right-clicking the app, choosing **Open** and confirming also works.
 
 If Periscope opens but says its engine didn't start, run the Terminal command above and open it again.
 

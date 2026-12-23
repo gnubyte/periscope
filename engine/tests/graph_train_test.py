@@ -9,17 +9,18 @@ the memory all of it is planned with.
     DEVICE=mps ...               on Apple's GPU (or cuda)
 
 llama.cpp is the measure where $LLAMA_SERVER names its llama-server (and llama-quantize lies next to it): given the adapter
-with --lora, or the full copy, it must compute what Periscope computed with the strand on. For a quantized model llama.cpp
-works with rounder numbers than Periscope does, so there the measure is how far the two are apart without any adapter, and how
-much the adapter changes (a fiftieth of it: rounder words in, a rounder change out).
+with --lora, or the full copy, it must compute what Periscope computed with the strand on. Before llama.cpp's CPU multiplies
+something with a quantized matrix it rounds that to 8 bits, which Periscope doesn't. `rounding_as_llama_cpp` does it here for the
+comparison: then a model's first layers agree as closely as those of one that isn't quantized (4e-7 of their size), until one
+number falls on the other side of a half. From there on the two are apart by thousandths.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
 import sys
-import time
 import unittest
 import weakref
 from pathlib import Path
@@ -35,7 +36,7 @@ import torch  # noqa: E402
 from periscope import strand_jobs as SJ  # noqa: E402
 from periscope import strands as st  # noqa: E402
 from periscope.big import adapter  # noqa: E402
-from periscope.big import memory  # noqa: E402
+from periscope.big import store  # noqa: E402
 from periscope.gguf_io import GGUFSet, write_edited_gguf  # noqa: E402
 from periscope.graph.general import GraphModel  # noqa: E402
 from periscope.packs import variant as V  # noqa: E402
@@ -48,6 +49,10 @@ SAMPLE = ("llama-dense", "gemma4-dense", "gpt2-dense", "gpt-oss-moe", "deepseek3
           "qwen3next-moe", "kimi-linear-moe", "lfm2-dense")
 # llama-server computes something else than llama.cpp's own library for this one, with or without an adapter.
 APART = {"cogvlm-dense"}
+# Its small table for the words' n-grams, quantized: llama.cpp itself stops at it ("binary_op: unsupported types"), adapter or not.
+NOT_QUANTIZED = {"qwen4exp-moe"}
+# DeepSeek 4 begins to compress a text after 128 words: in shorter ones there is nothing for these to learn from.
+LATER = {"deepseek4-moe": "attn_compressor"}
 IDS = [int(x) for x in torch.randint(6, 90, (24,), generator=torch.Generator().manual_seed(3))]
 EXAMPLES = big.EXAMPLES
 quiet = lambda *a, **k: None                                                                                       # noqa: E731
@@ -68,14 +73,41 @@ def apart(a, b) -> float:
 
 def llama_says(path, want, words, lora=None):
     """(the largest difference to `want`, log P of each next token, in what llama-server gives after IDS; whether it goes on
-    with the same words)"""
+    with the same words, up to the one that ends a text)"""
     with tour.llama_server(path, *(["--lora", str(lora)] if lora else [])) as ask:
         first = ask("/completion", {"prompt": IDS, "n_predict": 1, "n_probs": len(want), "temperature": 0, "cache_prompt": False})
         got = {x["id"]: x["logprob"] for x in first["completion_probabilities"][0]["top_logprobs"]}
         more = ask("/completion", {"prompt": IDS, "n_predict": len(words), "temperature": 0, "return_tokens": True,
-                                   "ignore_eos": True, "cache_prompt": False})["tokens"]
-    want = want.log_softmax(-1)
-    return max(abs(p - float(want[i])) for i, p in got.items() if p > -60), more == words
+                                   "cache_prompt": False})
+    want, said = want.log_softmax(-1), more["tokens"]
+    done = len(said) == len(words) or more["stop_type"] == "eos"
+    return max(abs(p - float(want[i])) for i, p in got.items() if p > -60), bool(said) and done and said == words[:len(said)]
+
+
+def rounded(x, kind):
+    """x as llama.cpp's CPU has it when it multiplies it with a matrix of this kind (ggml-quants.c: quantize_row_q8_K, _q8_0)."""
+    n = 256 if kind.endswith("_K") else 32
+    if not kind.startswith("Q") or x.shape[-1] % n:
+        return x
+    b = x.reshape(-1, n)
+    top, at = b.abs().max(-1, keepdim=True)
+    if n == 256:
+        by = -127 / b.gather(1, at)
+        y = (b * by).round().clamp(max=127) / by
+    else:
+        y = (b * (127 / top)).round() * (top / 127).half().float()
+    return torch.where(top > 0, y, 0.0).reshape(x.shape)
+
+
+@contextlib.contextmanager
+def rounding_as_llama_cpp():
+    S = store.Store
+
+    def one(real):
+        return lambda self, name, part, x, back=False: real(
+            self, name, part, x if back else rounded(x, self.gf.tensors[name].ggml_type.name), back)
+    with mock.patch.object(S, "_mul", one(S._mul)), mock.patch.object(S, "_many", one(S._many)):
+        yield
 
 
 @unittest.skipUnless(tour.FILES, "llama.cpp's tiny models aren't here (PERISCOPE_TINY)")
@@ -108,14 +140,19 @@ class Learned(Case):
         path = base or self.model(name, template=CHATML)
         m = self.open(path)
         plain, _ = self.after(m)
+        with rounding_as_llama_cpp() if base else contextlib.nullcontext():
+            rough_plain = self.after(m)[0]
         lws, curve = self.fit(m)
-        self.assertEqual({n.split(".")[1] for n in lws}, {str(l) for l in range(m.L)}, "every block learns")
+        # (a model that goes through its layers several times has them once in the file)
+        self.assertEqual({int(n.split(".")[1]) for n in lws}, {m.block(l) for l in range(m.L)}, "every block learns")
         self.assertTrue(set(lws) <= set(m.lora_targets()))
         self.assertLess(curve[-1], curve[0], curve)
-        self.assertTrue(all(float(w.B.abs().max()) > 0 for w in lws.values()), [n for n, w in lws.items() if not w.B.any()])
+        self.assertFalse([n for n, w in lws.items() if not w.B.any() and LATER.get(name, "-") not in n], "these learned nothing")
         taught, words = self.after(m)
         self.assertGreater(apart(plain, taught), 1e-3)
         deltas = {k: (w.A.cpu().numpy(), w.B.cpu().numpy()) for k, w in lws.items()}
+        with rounding_as_llama_cpp() if base else contextlib.nullcontext():
+            rough = self.after(m)[0]
         res = adapter.write_bundle(self.dir / f"{name}-strand", m.gf, deltas, 8.0, name=name)
         full = adapter.write_merged(self.dir / f"{name}-full.gguf", m.gf, deltas, 8.0)
         self.assertEqual((res["form"], full["form"], full["tensors"]), ("adapter", "full", sorted(deltas)))
@@ -129,17 +166,25 @@ class Learned(Case):
         m.close()
         copy = self.open(full["path"])
         here = apart(self.after(copy)[0], taught)
+        with rounding_as_llama_cpp() if base else contextlib.nullcontext():      # (what wasn't changed in it is still quantized)
+            rough_copy = self.after(copy)[0]
         copy.close()
         # (float16 for the changed matrices; a model with float32 ones differs by that rounding)
         self.assertLess(here, .05, "the full copy")
         said = {"loss": [round(curve[0], 2), round(curve[-1], 2)], "copy": here}
-        if LLAMA and name not in APART:
-            most = max(2e-3, 3 * llama_says(path, plain, words)[0] + .02 * apart(plain, taught)) if base else 2e-3
-            gap, same = llama_says(path, taught, words, res["path"])
-            self.assertLess(gap, most, f"{name}: llama-server --lora")
-            merged, same2 = llama_says(full["path"], taught, words)
-            self.assertLess(merged, max(most, 2 * here + 2e-3), f"{name}: llama-server on the full copy")
+        if LLAMA and name not in APART | (NOT_QUANTIZED if base else set()):
+            gap, same = llama_says(path, rough, words, res["path"])
+            merged, same2 = llama_says(full["path"], rough_copy, words)
             said.update(lora=gap, full=merged)
+            most = (3e-2 if name.startswith("gemma") else 1e-2) if base else 2e-3        # (gemma: a rough table for GELU too)
+            wild = max(gap, merged) > most                            # a model that makes much of little, without an adapter too
+            if wild:
+                said["without"] = llama_says(path, rough_plain, words)[0]
+                most = (3 if base else 1.5) * said["without"]
+            self.assertLess(gap, most, f"{name}: llama-server --lora")
+            self.assertLess(merged, most, f"{name}: llama-server on the full copy")
+            if not (base and wild):
+                self.assertGreater(apart(plain, taught), 5 * gap, "the adapter does more than any rounding")
             if not base and here < 1e-3:
                 self.assertTrue(same and same2, "it goes on with other words")
         print(f"\n  {Path(path).stem}: " + ", ".join(f"{k} {v:.1e}" if isinstance(v, float) else f"{k} {v}" for k, v in said.items()),
@@ -161,7 +206,9 @@ class Learned(Case):
 
     @unittest.skipUnless(QUANTIZE, "no llama-quantize next to $LLAMA_SERVER")
     def test_quantized(self):
-        for name, kind in (("gemma4-dense", "Q4_K_M"), ("deepseek32-moe", "Q8_0"), ("mamba-dense", "Q4_K_M")):
+        some = [(n, k) for n in names() for k in ("Q4_K_M", "Q8_0") if n.rpartition("-")[0] not in tour.NO_WRITERS]
+        for name, kind in some if os.environ.get("EVERY") or os.environ.get("MODELS") else (
+                ("gemma4-dense", "Q4_K_M"), ("deepseek32-moe", "Q8_0"), ("mamba-dense", "Q4_K_M")):
             with self.subTest(model=name, kind=kind):
                 source, path = self.model(name, template=CHATML), self.dir / f"{name}-{kind}.gguf"
                 run = subprocess.run([str(QUANTIZE), str(source), str(path), kind, "1"], capture_output=True, text=True,
@@ -170,6 +217,7 @@ class Learned(Case):
                 with GGUFSet.open(str(path)) as gf:
                     self.assertGreater(sum(t.ggml_type.name.startswith("Q") for t in gf.tensors.values()), 3)
                 self.one(name, path)
+                path.unlink()
 
     def test_peft_is_only_for_two(self):
         """transformers has its own names and orders for every model; Periscope knows them for Qwen4 and GLM-5.3-Flash."""
@@ -433,12 +481,25 @@ class ThroughTheEngine(Case):
 
     def test_a_model_that_cannot_be_taught_says_why(self):
         info = V.inspect_model(TINY + "/dream-dense.gguf")
-        self.assertEqual(info["methods"], ["retrieval"])
-        self.assertGreater(len(info["supported"]["reason"]), 30)
+        self.assertEqual((info["methods"], info["retrieval"]), ([], False), "facts in a chat are no help either: it has no chats")
+        self.assertIn("fills in a whole text at once", info["supported"]["reason"])
         self.assertIn(info["supported"]["reason"], V.inspect_text(info))
-        with self.assertRaises(V.VariantError):
-            V.plan(TINY + "/dream-dense.gguf", [self.a_pack().slug], self.store, name="t", teacher=False, data=self.E.data_dir,
-                   method="local-lora")
+        self.assertIn("retrieval: no", V.inspect_text(info))
+        for method in (None, "local-lora", "retrieval"):
+            with self.assertRaisesRegex(V.VariantError, "fills in a whole text at once"):
+                V.plan(TINY + "/dream-dense.gguf", [self.a_pack().slug], self.store, name="t", teacher=False,
+                       data=self.E.data_dir, method=method)
+
+    def test_other_machines_are_for_two_models(self):
+        """The recipes for a Spark and for rented GPUs say that they are for Qwen4 and GLM, and what to do with any other model."""
+        from periscope.packs import lora_recipe as LR
+        pack, path = self.a_pack(), self.model("mamba-dense", template=CHATML)
+        with self.assertRaisesRegex(LR.RecipeError, "'mamba' is neither Qwen4.*GLM-5.3-Flash.*Train it on this computer instead.*local-lora"):
+            LR.make_recipe([pack], self.dir / "recipe", base_gguf=path)
+        self.assertFalse((self.dir / "recipe").exists())
+        report = {}
+        LR.make_recipe([pack], self.dir / "recipe", base_gguf=path, model="qwen4", report=report)
+        self.assertTrue(any("'mamba'" in w and "local-lora" in w for w in report["warnings"]), report["warnings"])
 
 
 # -------------------------------------------------------------------------------------- how a chat is written

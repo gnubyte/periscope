@@ -5,6 +5,7 @@
 //   mamba   no heads, no attention pattern, no FFN              rwkv    memory-style layers with heads
 //   hybrid  118 layers that each hold ONE part (memory, attention or an ordinary network)
 //   both    every layer looks back AND keeps a memory: two kinds of parts side by side (mixer.parts)
+//   pair    the same as the real Falcon-H1 has it: heads beside heads, some that look back and some that keep a memory
 //   lfm     blending (convolution) layers and attention, with experts after the first layers
 //   k3      93 layers of 896 experts, read from the drive       odd     what a layer can lack: heads, FFN, lens, all three;
 //   one     a single layer with a single head                           and a type of layer the screens have never heard of
@@ -14,20 +15,22 @@
 //
 // What /structure says about such a model, beyond the five hand-written families' keys:
 //   engine "graph" · layer_types {code: {short, name, plain, word?, back?}} · family {name, kind, plain}
-//   layers[i]: type, mixer {n, dim, unit "head"|"channel"|"group", parts?} (n may be 0), pattern, lens, ffn {n, kind "cluster"|
-//   "expert"|"none", k?, size?}, window?, why? {mixer?, pattern?, lens?, ffn?, experts?}
-//   causal false (reads the whole text at once) · limits {look, text} (how long a text the engine looks inside)
+//   layers[i]: type, mixer {n, dim, unit "head"|"channel"|"group", parts? [{n, dim, unit, back}]} (n may be 0), pattern, lens,
+//   ffn {n, kind "cluster"|"expert"|"none", k?, size?}, window (null: it doesn't look back), why {mixer?, pattern?, lens?, ffn?,
+//   experts?} · limits {look, text} (how long a text the engine looks inside) · chat {own, problem, thinks}
+//   causal false (reads the whole text at once)
 'use strict';
 const GB = 1e9, GIB = 1024 ** 3;
 
+// the engine's own words for the kinds of layers (graph/general.py LAYER_TYPES, engine.py _layer_types)
 const TYPES = {
-  attn: { short: 'ATT', name: 'full attention', plain: 'Looks back at any earlier word directly, to copy or connect things.' },
-  mla: { short: 'MLA', name: 'latent attention', plain: 'Looks back at any earlier word through a short summary of each.' },
-  kda: { short: 'KDA', name: 'Kimi Delta Attention', plain: 'Carries forward a running summary of everything so far.' },
-  ssm: { short: 'SSM', name: 'state space', plain: 'Keeps a running summary of the text and never rereads it.' },
-  rwkv: { short: 'RWK', name: 'RWKV time mixing', plain: 'Keeps a running summary of the text that fades at a speed each part has learned.' },
-  conv: { short: 'CNV', name: 'convolution', plain: 'Blends each word with the few just before it.' },
-  none: { short: 'FFN', name: 'no mixing', plain: 'Thinks about each word on its own: nothing moves between words here.' },
+  attn: { short: 'A', name: 'Full attention', plain: 'Looks directly at any earlier word it finds useful.' },
+  mla: { short: 'M', name: 'Multi-head latent attention (MLA)', plain: 'Looks at the earlier words themselves, through a compressed copy of them.' },
+  kda: { short: 'K', name: 'Kimi Delta Attention (KDA)', plain: 'Keeps a small running memory for each of its heads instead of reading the text again.' },
+  ssm: { short: 'SSM', name: 'State space (Mamba)', plain: 'Keeps a running summary of the text and updates it with every word.' },
+  rwkv: { short: 'R', name: 'RWKV time mixing', plain: 'Keeps a running summary of the text that fades with time.' },
+  conv: { short: 'C', name: 'Short convolution', plain: 'Blends each word with the few words just before it.' },
+  none: { short: 'FFN', name: 'No mixer', plain: 'Works on each word by itself, without looking at the others.' },
 };
 const pick = (...codes) => Object.fromEntries(codes.map((c) => [c, TYPES[c]]));
 // a layer's weights, named and shaped as in a GGUF (shape[0] is a row's length)
@@ -37,10 +40,10 @@ const network = (D, F) => [['ffn_norm', D], ['ffn_gate', D, F], ['ffn_up', D, F]
 const experts = (D, F, E, shared) => [['ffn_norm', D], ['ffn_gate_inp', D, E], ['exp_probs_b.bias', E], ...(shared ? [['ffn_gate_shexp', D, shared], ['ffn_up_shexp', D, shared], ['ffn_down_shexp', shared, D]] : []), ['ffn_gate_exps', D, F, E], ['ffn_up_exps', D, F, E], ['ffn_down_exps', F, D, E]];
 const heads = (n, dim) => ({ n, dim, unit: 'head' });
 const fits = (size, tps, more) => ({ budget: 47e9, total_memory: 64 * GIB, usable: 51e9, refused: false, estimate: true, fits: true, read_per_token: 0, read_per_token_max: 0, tokens_per_second: tps, prompt_seconds: [0, 1], drive: [2e9, 6e9], drive_measured: false,
-  sizes: { experts: 0, active: 0, always: size, rows: 0, unused: 0, resident: 8192, streamed: size, file: size },
+  sizes: { experts: 0, active: 0, always: size, rows: 0, unused: 0, resident: 8192, streamed: size, file: size, weights_always: size, weights_active: 0, layers: 1 },
   text: `The ${gb(size)} of weights this model works with fit in this Mac’s 64 GB of memory, so after their first use nothing is read again.${more || ''} Estimated speed: ${tps[0]} to ${tps[1]} tokens per second.` });
 const reads = (size, each, tps, wait) => ({ budget: 47e9, total_memory: 64 * GIB, usable: 51e9, refused: false, estimate: true, fits: false, read_per_token: each * 0.8, read_per_token_max: each, tokens_per_second: tps, prompt_seconds: wait, drive: [2.5e9, 7e9], drive_measured: false,
-  sizes: { experts: size * 0.9, active: each, always: size * 0.1, rows: 0, unused: 0, resident: 30e6, streamed: size, file: size },
+  sizes: { experts: size * 0.9, active: each, always: size * 0.1, rows: 0, unused: 0, resident: 30e6, streamed: size, file: size, weights_always: size * 0.1, weights_active: each, layers: 1 },
   text: `This model works with ${gb(size)} of weights and 48 GB fit in this Mac’s 64 GB of memory, so it reads up to ${gb(each)} from the drive for every token. Estimated speed: ${tps[0]} to ${tps[1]} tokens per second, and about ${wait[0]} to ${wait[1]} seconds more for the first word after a long prompt.` });
 function gb(n) { return n >= 1e10 ? `${Math.round(n / 1e9)} GB` : `${(n / 1e9).toFixed(1)} GB`; }
 
@@ -71,8 +74,13 @@ const GENERAL = {
   both: { name: 'Falcon-H1-7B-Instruct-Q4_K_M', arch: 'falcon-h1', size: 4.6 * GB, params: 7.59e9, L: 44, group: 512, quant: 'Q4_K_M',
     hp: { layers: 44, d_model: 3072, ffn: 12288, heads: 12, kv_heads: 2, head_dim: 128, vocab: 130049, context: 262144 },
     family: { name: 'Falcon H1', kind: 'hybrid', plain: 'Reads the text in two ways at once. Every layer can look back at any earlier word and keeps a running summary of the text.' }, types: pick('attn'),
-    layer: () => ({ type: 'attn', mixer: { n: 24, dim: 128, unit: 'head', parts: [{ n: 12, dim: 128, unit: 'head' }, { n: 12, dim: 256, unit: 'group' }] }, pattern: true, lens: true, window: 0, ffn: { n: 24, kind: 'cluster' } }),
+    layer: () => ({ type: 'attn', mixer: { n: 24, dim: 128, unit: 'head', parts: [{ n: 12, dim: 128, unit: 'head', back: true }, { n: 12, dim: 256, unit: 'group', back: false }] }, pattern: true, lens: true, window: 0, ffn: { n: 24, kind: 'cluster' } }),
     shapes: (l) => weights(l, 'Q4_K', [...attention(3072, 12, 2, 128), ['ssm_in', 3072, 6400], ['ssm_conv1d', 4, 3328], ['ssm_conv1d.bias', 3328], ['ssm_dt.bias', 24], ['ssm_a', 1, 24], ['ssm_d', 1, 24], ['ssm_out', 3072, 3072], ...network(3072, 12288)]), speed: { tokens_per_second: 11, pass_seconds: 0.25 }, plan: fits(4.6 * GB, [7, 15]) },
+  pair: { name: 'Falcon-H1-0.5B-Instruct-Q8_0', arch: 'falcon-h1', size: 0.56 * GB, params: 0.52e9, L: 36, group: 85, quant: 'Q8_0',
+    hp: { layers: 36, d_model: 1024, ffn: 2048, heads: 8, kv_heads: 2, head_dim: 128, vocab: 32784, context: 16384 },
+    family: { name: 'Falcon H1', kind: 'hybrid', plain: 'Reads the text in two ways at once. Every layer can look back at any earlier word and keeps a running summary of the text.' }, types: pick('attn'),
+    layer: () => ({ type: 'attn', mixer: { n: 32, dim: 128, unit: 'head', parts: [{ n: 8, dim: 128, unit: 'head', back: true }, { n: 24, dim: 64, unit: 'head', back: false }] }, pattern: true, lens: true, window: 0, ffn: { n: 24, kind: 'cluster' } }),
+    shapes: (l) => weights(l, 'Q8_0', [...attention(1024, 8, 2, 128), ['ssm_in', 1024, 3608], ['ssm_conv1d', 4, 2048], ['ssm_conv1d.bias', 2048], ['ssm_dt.bias', 24], ['ssm_a', 1, 24], ['ssm_d', 1, 24], ['ssm_out', 1536, 1024], ...network(1024, 2048)]), speed: { tokens_per_second: 155.391, pass_seconds: 0.03 }, plan: fits(0.56 * GB, [97, 212]) },
   hybrid: { name: 'Nemotron-H-56B-Base-8K-Q4_K_M', arch: 'nemotron_h', size: 33.6 * GB, params: 56e9, L: 118, group: 1366, quant: 'Q4_K_M',
     hp: { layers: 118, d_model: 8192, ffn: 32768, heads: 64, kv_heads: 8, head_dim: 128, vocab: 131072, context: 8192 },
     family: { name: 'Nemotron H', kind: 'hybrid', plain: 'Mixes three kinds of layers. 10 layers can look back at any earlier word; 59 layers keep a running summary of the text; 49 layers think about each word on its own.' }, types: pick('ssm', 'none', 'attn'),
@@ -86,7 +94,7 @@ const GENERAL = {
     layer: (l) => ({ ...(l % 4 === 2 ? { type: 'attn', mixer: heads(32, 64), pattern: true, window: 0 } : { type: 'conv', mixer: { n: 512, dim: 4, unit: 'group' }, pattern: false, window: null }), lens: true, ffn: l < 2 ? { n: 24, kind: 'cluster' } : { n: 32, kind: 'expert', k: 4 } }),
     shapes: (l) => weights(l, 'Q4_K', [...(l % 4 === 2 ? [...attention(2048, 32, 8, 64), ['attn_q_norm', 64], ['attn_k_norm', 64]] : [['attn_norm', 2048], ['shortconv.in_proj.weight', 2048, 6144], ['shortconv.conv.weight', 3, 2048], ['shortconv.out_proj.weight', 2048, 2048]]), ...(l < 2 ? network(2048, 7168) : experts(2048, 1792, 32))]), speed: { tokens_per_second: 26, pass_seconds: 0.12 }, plan: fits(5.1 * GB, [18, 38]) },
   k3: { name: 'Kimi-K3-UD-Q2_K_XL', arch: 'kimi-k3', size: 812 * GB, params: 2.8e12, L: 93, K: 16, group: 853, split: 18, quant: 'Q2_K_XL',
-    hp: { layers: 93, d_model: 7168, ffn: 20480, heads: 64, head_dim: 128, vocab: 163840, experts: 896, experts_per_token: 16, expert_ffn: 3072, shared_experts: 1, dense_layers: 1, context: 1048576 },
+    hp: { layers: 93, d_model: 7168, ffn: 20480, heads: 64, head_dim: 128, vocab: 163840, experts: 896, experts_per_token: 16, expert_ffn: 3072, dense_layers: 1, context: 1048576 },
     family: { name: 'Kimi K3', kind: 'moe', plain: 'A mixture of experts: 92 of the 93 layers have a pool of 896 small specialist networks and a router that sends each word to 16 of them. The first layer has one ordinary network that every word goes through. 23 layers can look back at any earlier word; the others keep a running summary of the text.' }, types: pick('kda', 'mla'),
     layer: (l) => ({ ...(l % 4 === 3 ? { type: 'mla', mixer: heads(64, 128), pattern: true, window: 0 } : { type: 'kda', mixer: heads(64, 128), pattern: false, window: null }), lens: true, ffn: l < 1 ? { n: 24, kind: 'cluster' } : { n: 896, kind: 'expert', k: 16 } }),
     shapes: (l) => weights(l, 'Q2_K', [...(l % 4 === 3 ? [['attn_norm', 7168], ['attn_q_a', 7168, 1536], ['attn_q_a_norm', 1536], ['attn_q_b', 1536, 12288], ['attn_kv_a_mqa', 7168, 576], ['attn_kv_a_norm', 512], ['attn_k_b', 128, 512, 64], ['attn_v_b', 512, 128, 64], ['attn_gate', 7168, 8192], ['attn_output', 8192, 7168]]
@@ -111,9 +119,22 @@ for (const [, m] of Object.entries(GENERAL)) finish(m);
 
 // What stub-big.js needs from a model, worked out from its layers.
 function finish(m) {
-  const ls = Array.from({ length: m.L }, (_, l) => m.layer(l));
+  const ls = Array.from({ length: m.L }, (_, l) => { const x = m.layer(l); if (x.ffn.kind === 'cluster') x.ffn.size = m.group; if (m.arch !== 'never-seen-before') x.why = whyOf(x, (m.types[x.type] || {}).name); return x; });
+  if (!m.limits) m.limits = { look: Math.min(m.hp.context, 4096), text: m.hp.context > 4096 ? 'It keeps what every part of every layer did at every word, and a longer text would be more than the app can show.' : 'That is the longest text this model was made for.' };
+  m.chat = m.chat || { own: true, problem: null, thinks: false };
   return Object.assign(m, { graph: true, big: true, path: m.path || `/m/${m.name}.gguf`, device: 'mps', rows: ls, H: Math.max(...ls.map((x) => x.mixer.n)), F: Math.max(...ls.map((x) => x.ffn.n)), E: Math.max(0, ...ls.filter((x) => x.ffn.kind === 'expert').map((x) => x.ffn.n)), K: m.K || 0,
     moe: ls.some((x) => x.ffn.kind === 'expert') });
+}
+
+// Why a layer has nothing to show in one place, as GraphModel.why() says it. ("odd" says less, as a newer kind of model might:
+// then the screens have words of their own.)
+function whyOf(x, name) {
+  const out = {}, look = /^(attn|mla|moe|global|local)$/.test(x.type), alone = x.type === 'none';
+  if (!x.mixer.n) out.mixer = alone ? 'This layer has no part that looks at other words: it works on each word by itself.' : `This layer (${name}) has no separate heads or channels that Periscope could show one by one.`;
+  if (!x.pattern) out.pattern = alone ? 'This layer doesn\'t look at other words.' : look ? 'Which word looked at which can\'t be read out of this layer.' : `This layer (${name}) keeps a summary of the text and never looks back at single words, so there is no picture of which word looked at which.`;
+  if (!x.ffn.n) out.ffn = 'This layer has no feed-forward network of its own.';
+  if (x.ffn.kind !== 'expert') out.experts = 'This layer has no experts: every word goes through all of it.';
+  return out;
 }
 
 // GET /models rows for them, and for files that can't be opened, with the reason the engine gives

@@ -14,7 +14,6 @@ are needed, and the plan says how slow that is.
 from __future__ import annotations
 
 import math
-import os
 import random
 import re
 import threading
@@ -46,6 +45,8 @@ GPUS = ((24, {"weights": (35e9, 150e9), "expanded": (6e9, 25e9)}),              
 CUDA = {"weights": (5e9, 30e9), "expanded": (5e9, 30e9)}       # not measured: each expanded first, on its way through the memory
 LAYER = (8e-3, 2.5e-3)     # seconds per layer and token to hand the work to the GPU and wait for it
 CPU_WEIGHTS = (0.3e9, 1.5e9)   # weights expanded and multiplied per second without a GPU (measured: 0.35e9, 2 cores)
+CPU_FLOAT = (2e9, 12e9)        # weights that stay expanded, multiplied per second (measured: 2.3e9, one core), and seconds
+CPU_LAYER = (3e-3, 0.7e-3)     # per layer and token for the rest
 
 
 def sizes(gf) -> dict:
@@ -191,9 +192,9 @@ def seconds(samples: list, cost: dict, drive: tuple | None = None, off: float = 
 
     A pass takes so much per weight, per product, per byte and per run. A few passes don't tell the four apart, so
     the answer is the range over all speeds, none negative, that give every sample's time to within a factor of
-    1 + `off` (or the smallest that any speeds reach). A sample like the thing asked about narrows it, one that is far
-    from it leaves it wide, as it should be. Reading and computing overlap, so when both take long the lower end is
-    nearer.
+    1 + `off` (or, where samples disagree, somewhat more than the smallest that any speeds reach). A sample like the
+    thing asked about narrows it, one that is far from it leaves it wide, as it should be. Reading and computing overlap,
+    so when both take long the lower end is nearer.
     drive: (low, high) bytes per second, if known. slowest: what is taken for granted, `SLOWEST` or `SLOWEST_GPU`."""
     import numpy as np
     keys, K = list(slowest), len(slowest)
@@ -205,6 +206,7 @@ def seconds(samples: list, cost: dict, drive: tuple | None = None, off: float = 
     box = np.array([[0.0, 1.0]] * K)
     if drive:
         box[1] = [1 / drive[1] / scale[1], min(1.0, 1 / drive[0] / scale[1])]
+    agree = True
     while True:
         A = np.concatenate([rows, -rows, np.eye(K), -np.eye(K)])                           # A x <= b
         b = np.concatenate([np.full(len(rows), 1 + off), np.full(len(rows), -1 / (1 + off)), box[:, 1], -box[:, 0]])
@@ -213,10 +215,11 @@ def seconds(samples: list, cost: dict, drive: tuple | None = None, off: float = 
         good = np.abs(np.linalg.det(M)) > 1e-12 * np.prod(np.linalg.norm(M, axis=2) + 1e-30, axis=1)
         x = np.linalg.solve(M[good], b[some][good][..., None])[..., 0] if good.any() else np.zeros((0, K))
         x = x[(x @ A.T <= b + 1e-9).all(1)]                 # the corners of what is possible: the extremes lie there
-        if len(x):
+        if len(x) and agree:
             t = x @ want
             return float(t.min()), float(t.max())
-        off *= 1.5
+        # (where samples only just stop to contradict each other one speed is left, which would look like a sure thing)
+        off, agree = 1.5 * off, bool(len(x))
         if off > 1e3:
             return None
 
@@ -260,6 +263,11 @@ def _num(x: float) -> str:
     return f"{x:.0f}" if x >= 10 else f"{x:.1f}" if x >= 1 else f"{x:.2f}" if x >= 0.1 else f"{x:.3f}"
 
 
+def _size(n: float) -> str:
+    """24 GB, 4.7 GB, 610 MB"""
+    return f"{n / GB:.0f} GB" if n >= 9.95 * GB else f"{n / GB:.1f} GB" if n >= 0.9995 * GB else f"{_num(n / 1e6)} MB"
+
+
 def _span(lo: float, hi: float) -> str:
     return _num(lo) if _num(lo) == _num(hi) else f"{_num(lo)} to {_num(hi)}"
 
@@ -300,7 +308,8 @@ def plan(gf, total: float | None = None, device=None, drive: float | None = None
     weights = s["weights_always"] + s["weights_active"]
     if kind == "cpu":
         spare = max(0.0, room - 1.02 * s["streamed"])                 # kept as float32 instead: the always-used ones first
-        work = [(weights - s["weights_always"] * min(1.0, spare / max(1, 4 * s["weights_always"]))) / w for w in CPU_WEIGHTS]
+        ready = s["weights_always"] * min(1.0, spare / max(1, 4 * s["weights_always"]))
+        work = [(weights - ready) / w + ready / f + s["layers"] * o for w, f, o in zip(CPU_WEIGHTS, CPU_FLOAT, CPU_LAYER)]
     else:
         work = [weights / w + s["layers"] * o for w, o in zip(gpu(total, kind)["weights"], LAYER)]
     slow, fast = work[0] + most / speed[0], max(work[1], read / speed[1])         # reading and working can overlap
@@ -311,10 +320,10 @@ def plan(gf, total: float | None = None, device=None, drive: float | None = None
 
     table = f" Its {s['rows'] / GB:.0f} GB of lookup tables stay on the drive." if s["rows"] > 2 * GB else ""
     if fits:
-        text = (f"The {s['streamed'] / GB:.0f} GB of weights this model works with fit in {here}, so after their first use "
+        text = (f"The {_size(s['streamed'])} of weights this model works with fit in {here}, so after their first use "
                 f"nothing is read again.{table} Estimated speed: {_span(*tps)} tokens per second.")
     else:
-        text = (f"This model works with {s['streamed'] / GB:.0f} GB of weights and {room / GB:.0f} GB fit in {here}, so it "
+        text = (f"This model works with {_size(s['streamed'])} of weights and {_size(room)} fit in {here}, so it "
                 f"reads up to {_num(most / GB)} GB from the {'external ' if external else ''}drive for every token.{table} "
                 f"Estimated speed: {_span(*tps)} tokens per second, and about {_span(*prompt)} seconds more for the first "
                 "word after a long prompt.")

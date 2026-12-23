@@ -147,6 +147,24 @@ class Docs(unittest.TestCase):
         text, start, end = readme_table()
         self.assertEqual(text[start:end].splitlines(), speeds(), "run: python tests/docs_test.py --write")
 
+    def test_the_readme_has_todays_speeds_for_dense_models(self):
+        """Its table of 4-bit files: the rows whose sizes and layers say everything that the plan needs to know."""
+        text = (ROOT / "README.md").read_text(encoding="utf-8")
+        for name, weights, layers in (("8B", 8e9, 32), ("32B", 32e9, 64), ("70B", 70e9, 80), ("120B", 120e9, 88), ("405B", 405e9, 126)):
+            row = re.search(rf"^\| {name} dense \| (\d+) GB \| (.+?) \| (.+?) \|$", text, re.M)
+            size = int(row[1]) * 1e9
+            sizes = {"experts": 0, "active": 0, "always": size, "rows": 0, "unused": 0, "resident": 3e7, "streamed": size, "file": size,
+                     "weights_always": weights, "weights_active": 0, "layers": layers}
+            for gb, said in ((48, row[2]), (128, row[3])):
+                with self.subTest(model=name, memory=gb), mock.patch.object(memory, "sizes", return_value=sizes):
+                    p = memory.plan(mock.Mock(paths=["model.gguf"]), gb * memory.GIB, "mps")
+                    self.assertEqual(said.startswith("in memory"), p["fits"])
+                    nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", said)]
+                    pace = sorted(nums) if not re.search("minute|second$|seconds$", said) or "tokens a second" in said else \
+                        sorted(1 / (x * (60 if "minute" in said else 1)) for x in nums)
+                    for told, now in zip(pace, p["tokens_per_second"]):
+                        self.assertLess(max(told / now, now / told), 1.3, (said, p["tokens_per_second"]))
+
     def test_the_readme_says_what_is_recommended(self):
         """Its paragraph on which way is recommended when: true for each memory size, a small pack and a big one."""
         hours = {}

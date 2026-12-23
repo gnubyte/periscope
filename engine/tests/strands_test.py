@@ -15,6 +15,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -23,8 +24,10 @@ sys.path.insert(0, str(HERE))
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
+from periscope import gguf_io  # noqa: E402
 from periscope import strands as st  # noqa: E402
 from periscope import strand_jobs as SJ  # noqa: E402
+from periscope.big import adapter  # noqa: E402
 from periscope.engine import Engine  # noqa: E402
 from periscope.gguf_io import GGUFFile  # noqa: E402
 from tiny_model import write_tiny_gemma  # noqa: E402
@@ -218,6 +221,29 @@ class StrandsTest(unittest.TestCase):
         self.assertEqual(SJ.status(E)["merged"][0]["id"], sid)
         # Export writes a GGUF with the merged tensors changed and the rest as they were.
         out = E.export("tiny-a-tasteful", register=False)
+        self.assertEqual((out["form"], "ollama" in out, "note" in out), ("full", False, False))
+        # Asked to put it into Ollama where there is none: the file is still written, and said to be.
+        nowhere = mock.patch.multiple(gguf_io, _OLLAMA_PLACES=()), mock.patch.object(gguf_io.shutil, "which", lambda name: None)
+        with nowhere[0], nowhere[1]:
+            alone = E.export("tiny-a-alone", register=True)
+        self.assertEqual((Path(alone["path"]).stat().st_size, "ollama" in alone), (Path(out["path"]).stat().st_size, False))
+        self.assertIn("Ollama isn't on this computer", alone["note"])
+        # Ollama refuses it: the message says where the finished file is.
+        with mock.patch.object(gguf_io, "ollama_program", lambda: sys.executable), \
+                mock.patch("periscope.engine.ollama_program", lambda: sys.executable), self.assertRaises(RuntimeError) as refused:
+            E.export("tiny-a-refused", register=True)
+        self.assertIn(str(E.proj_dir() / "exports" / "tiny-a-refused.gguf"), str(refused.exception))
+        # The same change as an adapter, for llama-server --lora next to the model's own file.
+        small = E.export("tiny-a-lora", form="adapter")
+        self.assertEqual((small["form"], Path(small["path"]).suffix), ("adapter", ".gguf"))
+        self.assertLess(small["bytes"], Path(out["path"]).stat().st_size)
+        self.assertIn("--lora", small["serve"])
+        got = adapter.read(small["path"], E.gf)
+        self.assertEqual(sorted(got["deltas"]), sorted(fit["targets"]))
+        for t in fit["targets"]:
+            A, B = got["deltas"][t]
+            want = SJ.delta_array(E, next(e for e in E.project["edits"] if e["tensor"] == t))
+            np.testing.assert_allclose(got["alpha"] / A.shape[0] * B @ A, want, atol=1e-5 + 1e-3 * np.abs(want).max())
         gf = GGUFFile.open(out["path"])
         t0 = fit["targets"][0]
         a = GGUFFile.open(self.model_a)
@@ -230,7 +256,13 @@ class StrandsTest(unittest.TestCase):
         from fastapi.testclient import TestClient
         from periscope import server
         server.E = E
-        r = TestClient(server.app, raise_server_exceptions=False).post(f"/strands/{sid}/delete")
+        http = TestClient(server.app, raise_server_exceptions=False)
+        whole = http.post(f"/strands/{sid}/adapter", json={"name": "tiny-a-whole", "form": "full"})
+        self.assertEqual(whole.status_code, 200, whole.text)
+        with open(whole.json()["path"], "rb") as f:
+            self.assertEqual((f.read(4), Path(f.name).stat().st_size), (b"GGUF", Path(out["path"]).stat().st_size))
+        self.assertIn("adapter or full", http.post(f"/strands/{sid}/adapter", json={"form": "half"}).json()["error"])
+        r = http.post(f"/strands/{sid}/delete")
         self.assertEqual(r.status_code, 400)
         self.assertIn("merged", r.json()["error"])
         # The edits survive a reload of the project, and removing them restores the original.
@@ -289,6 +321,23 @@ class StrandsTest(unittest.TestCase):
         self.assertEqual(len(store.examples(meta["id"])), len(store.examples(sid)))
         np.testing.assert_array_equal(store.load_delta(meta["id"], "tiny-b")[store.get(sid)["fits"]["tiny-b"]["targets"][0]][1],
                                       store.load_delta(sid, "tiny-b")[store.get(sid)["fits"]["tiny-b"]["targets"][0]][1])
+
+    def test_05b_two_files_of_the_same_name(self):
+        """A fit for other weights that are only called the same is kept next to the first one, not in its place."""
+        E, store = self.E, SJ._stores(self.E)[0]
+        other = self.tmp / "elsewhere"
+        other.mkdir()
+        twin = write_tiny_gemma(str(other / "tiny-a.gguf"), seed=11, name="tiny-a")
+        load(E, twin, "tiny-a")
+        self.assertEqual(E.model_name, "tiny-a")
+        self.assertIsNone(SJ.fit_for(E, store.get(self.sid))[0])
+        wait(E, SJ.refit(E, self.sid, {"steps": 3, "rank": 4}))
+        s = store.get(self.sid)
+        added, = set(s["fits"]) - {"tiny-a", "tiny-b"}
+        self.assertRegex(added, r"^tiny-a-.+")
+        self.assertEqual(SJ.fit_for(E, s)[0], added)
+        load(E, self.model_a, "tiny-a")
+        self.assertEqual(SJ.fit_for(E, s)[0], "tiny-a")
 
     # ------------------------------------------------------------------------------------------ PDFs
     def test_06_pdfs_text_layer_and_vision(self):
