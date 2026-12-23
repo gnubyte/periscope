@@ -175,12 +175,41 @@ class Job:
                 **({"partial": self.partial} if self.partial is not None else {})}
 
 
+def wait_for(lock, job=None, what: str = "Waiting until the model is free"):
+    """Take `lock`. A `job` that has to wait for it says so, and can be stopped while it waits."""
+    if job is None:
+        lock.acquire()
+        return
+    if lock.acquire(blocking=False):
+        return
+    said, job.msg, late = job.msg, what, job._t0 - time.monotonic()
+    while not lock.acquire(timeout=0.1):
+        job.check()
+        job._t0 = late + time.monotonic()                              # waiting doesn't make the time left less
+    job.msg = said
+
+
+class ModelLock:
+    """What works on the open model has it to itself while it runs."""
+
+    def __init__(self):
+        self._lock, self.mine = threading.Lock(), threading.local()      # mine.job: the job the current thread runs
+        self.acquire, self.release, self.locked = self._lock.acquire, self._lock.release, self._lock.locked
+
+    def __enter__(self):
+        wait_for(self._lock, getattr(self.mine, "job", None))
+        return self
+
+    def __exit__(self, *_):
+        self._lock.release()
+
+
 class Engine:
     def __init__(self, data_dir: str):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.status = {"state": "idle", "msg": "No model loaded", "progress": 0.0}
-        self.gpu = threading.Lock()
+        self.gpu = ModelLock()
         self.model = None         # Qwen35, Transformer, or one of the big families (big/common.py)
         self.gf: GGUFFile | GGUFSet | None = None
         self.tok = None
@@ -207,6 +236,7 @@ class Engine:
         self.jobs[job.id] = job
 
         def run():
+            self.gpu.mine.job = job
             try:
                 job.result = fn(job)
                 job.progress = 1.0
@@ -222,6 +252,17 @@ class Engine:
                 job.done = True
         threading.Thread(target=run, daemon=True).start()
         return job.as_dict()
+
+    def training(self) -> Job | None:
+        """The job that trains the open big model, if there is one: hours in which nothing else can use or change it."""
+        return next((j for j in self.jobs.values() if self.big and not j.done and j.kind in TRAINING), None)
+
+    def unchanged_by_hand(self):
+        """Refuse a change asked for while a big model is trained (or asked its questions afterwards): it would wait for
+        hours without a word, or change the model between one question of its test and the next."""
+        if (j := self.training()) is not None:
+            raise RuntimeError(f"{self.model_name} is being trained ({j.progress:.0%} done), so it can't be changed now. Stop that "
+                               "first, or wait until it is finished.")
 
     def stop_job(self, jid: str) -> dict:
         job = self.jobs[jid]
@@ -330,10 +371,12 @@ class Engine:
             m.pop("template", None)
         return ms
 
-    def load(self, name: str, path: str | None = None):
+    def load(self, name: str, path: str | None = None, turn: bool = False):
+        """Open a model, in place of the one that is open. `turn`: it is a variant build that asks, for its base model. The
+        jobs that train take turns (packs.jobs.model_lock) and this one has it, so none of the others is at work."""
         if self.status["state"] == "loading":
             raise RuntimeError("A model is already loading")
-        busy = next((j for j in self.jobs.values() if self.big and not j.done and j.kind in TRAINING), None)
+        busy = None if turn else self.training()
         if busy is not None:                         # hours of work on a big model: not to be thrown away by a click
             raise RuntimeError(f"{self.model_name} is being trained ({busy.progress:.0%} done). Stop that first, or let it finish; "
                                "then open the other model.")
@@ -386,7 +429,7 @@ class Engine:
                         self.status["progress"] = 0.05 + 0.9 * int(m.group(1)) / int(m.group(2))
                     self.status["msg"] = msg
                 for j in self.jobs.values():                 # they work on the model that is about to go
-                    if isinstance(j, Job) and j.kind.split(":")[0] in ("labels", "skills", "trace", "compare", "export"):
+                    if isinstance(j, Job) and j.kind.split(":")[0] in ("labels", "skills", "trace", "compare", "export", "name", "try"):
                         j.stop()
                 with self.gpu:
                     self.close_model()
@@ -401,8 +444,8 @@ class Engine:
                 self.gf, self.tok, self.model, self.model_name = gf, tok, model, name
                 self.model_info = info or {"name": name, "path": path}
                 self.plan, self.speed, self._passes = plan, speed, passes
-                self.load_project()
-                self.status = {"state": "ready", "msg": f"{name} loaded on {model.device}", "progress": 1.0,
+                note = self.load_project()
+                self.status = {"state": "ready", "msg": f"{name} loaded on {model.device}" + (f", {note}" if note else ""), "progress": 1.0,
                                **({"plan_text": plan["text"]} if plan else {})}
             except Exception as e:  # noqa
                 import traceback
@@ -549,7 +592,8 @@ class Engine:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def load_project(self):
+    def load_project(self) -> str | None:
+        """What was saved for this model: its names, freezes, labels and weight edits. Returns what the user should know."""
         d = self.proj_dir()
         p = d / "project.json"
         self.project = json.loads(p.read_text()) if p.exists() else {}
@@ -570,8 +614,18 @@ class Engine:
         kp = d / "skills.json"
         self.skill_results = json.loads(kp.read_text()) if kp.exists() else None
         # re-apply saved weight edits
-        if self.project["edits"]:
-            self.reapply_edits({e["tensor"] for e in self.project["edits"]})
+        if edits := self.project["edits"]:
+            try:
+                self.reapply_edits({e["tensor"] for e in edits})
+            except Exception as ex:  # noqa: BLE001
+                # A tensor another file of the same name doesn't have, or more than a smaller computer has room for: the
+                # model opens without its edits, and they stay on disk.
+                self.project["edits"] = []
+                self.reapply_edits({e["tensor"] for e in edits if self._weight(e["tensor"]) is not None})
+                kept = d / "edits-left-out.json"
+                kept.write_text(json.dumps(edits, indent=1))
+                why = f"{ex.args[0]} isn't in this file" if isinstance(ex, KeyError) and ex.args else str(ex).rstrip(".")
+                return f"without its {len(edits)} saved weight edits, which can't be made ({why}); they are in {kept}"
 
     @property
     def big(self) -> bool:
@@ -1022,26 +1076,38 @@ class Engine:
         return self.run_job("compare", lambda job: self.compare(prompt, max_new=max_new, job=job, **kw),
                             2 * self._expect("trace", tokens=max_new))
 
+    def write(self, ids: list[int], max_new: int, job: Job | None = None, at: float = 0.0, share: float = 1.0, ivs=None,
+              keep: list | None = None) -> list[int]:
+        """The answer to a prompt, as the model's own `generate` writes it. A big model takes seconds for a word, so with a
+        `job` this shows how far it is (from `at`, over `share` of the job) and a stop ends it within a layer. `keep` takes
+        the log-probabilities each word was picked from."""
+        m, stop = self.model, self.tok.stop_ids
+        if not self.big:
+            return m.generate(ids, max_new=max_new, stop_ids=stop, ivs=ivs, on_token=None if job is None else lambda t: job.check())
+        st, feed, out = m.new_state(), ids, []
+
+        def see(l, x):
+            if job is not None:
+                job.step(at + share * min(1, (len(out) + (l + 1) / m.L) / max_new))
+        while True:
+            lg, _ = m.forward(feed, st, None, ivs, hooks={"streams": see})
+            nxt = int(lg.argmax())
+            if nxt in stop:
+                return out
+            if keep is not None:
+                keep.append(lg.log_softmax(-1).cpu())
+            out.append(nxt)
+            if len(out) >= max_new:
+                return out
+            feed = [nxt]
+
     def _compare_big(self, ids, max_new, ivs, job):
         """Both answers and how far they are apart, with as few passes as possible: the logits of the plain answer come
         with writing it, and one more pass gives the changed model's on the same words."""
         m, tok = self.model, self.tok
 
         def write(ivs, at, keep=None):
-            st, feed, out = m.new_state(), ids, []
-
-            def see(l, x):
-                if job is not None:
-                    job.step(at + 0.45 * min(1, (len(out) + (l + 1) / m.L) / (max_new + 1)))
-            while True:
-                lg, _ = m.forward(feed, st, None, ivs, hooks={"streams": see})
-                nxt = int(lg.argmax())
-                if nxt in tok.stop_ids or len(out) >= max_new:
-                    return out
-                if keep is not None:
-                    keep.append(lg.log_softmax(-1).cpu())
-                out.append(nxt)
-                feed = [nxt]
+            return self.write(ids, max_new, job, at, 0.45, ivs, keep)
         plain = []
         if job is not None:
             job.msg = "Writing the answer as the model is"
@@ -1499,7 +1565,12 @@ class Engine:
             return self.stats["ffn_perm"][l, g * G:(g + 1) * G].tolist()
         return list(range(g * G, (g + 1) * G))
 
-    def name_component(self, cid: str):
+    def start_name(self, cid: str) -> dict:
+        """`name_component` in the background: with a big model, a few words can take minutes."""
+        self.require()
+        return self.run_job("name", lambda job: self.name_component(cid, job), self._expect("trace", tokens=16))
+
+    def name_component(self, cid: str, job: Job | None = None):
         """Ask the loaded model itself to name a component from its top-activating examples."""
         m, tok = self.require(), self.tok
         if not self.labels or cid not in self.labels["components"]:
@@ -1511,7 +1582,7 @@ class Engine:
              "\n\nGive a short name (2 to 5 words) for what this feature detects. Reply with only the name.")
         ids = tok.encode(tok.chat_prompt(q))
         with self.gpu:
-            out = m.generate(ids, max_new=16, stop_ids=tok.stop_ids)
+            out = self.write(ids, 16, job)
         name = tok.decode(out).strip().strip('."').split("\n")[0][:60]
         lab["label"] = name
         lab["method"] = "LLM-named from top examples"
@@ -1976,8 +2047,9 @@ class Engine:
             need, room = self._edits_room()
             if need > room:
                 raise RuntimeError(f"These edits would take {need / 1e9:.1f} GB of memory next to the model, and {room / 1e9:.1f} "
-                                   "GB is the most that leaves it room to run. Change fewer experts at a time (each band "
-                                   "of rows of a stack of experts is one expert).")
+                                   "GB is the most that leaves it room to run." + (
+                                       " Change fewer experts at a time (each band of rows of a stack of experts is one expert)."
+                                       if any(e.get("op") != "strand" for e in self.project["edits"]) else ""))
             for name in names:
                 self._reapply_big(name)
             m.store.budget = max(memory.FLOOR, self.plan["budget"] - need)
@@ -2224,7 +2296,12 @@ class Engine:
         self.require()
         free = shutil.disk_usage(self.proj_dir()).free
         if form == "adapter":
-            n = sum(4 * int(e["rank"]) * sum(self.gf.tensors[e["tensor"]].shape) for e in self.project["edits"] if e.get("op") == "strand")
+            parts = [(e["tensor"], int(e["rank"])) for e in self.project["edits"] if e.get("op") == "strand"]
+            if live := self.strand_live:
+                from .strand_jobs import _stores
+                fit = _stores(self)[0].get(live["id"])["fits"][live["key"]]
+                parts += [(t, int(fit["rank"])) for t in fit["targets"]]
+            n = sum(4 * rank * sum(self.model.W[t].shape[:2]) for t, rank in parts)
             return {"bytes": n, "free": free}
         return {"bytes": edited_gguf_size(self.gf, self._replaced()), "free": free}
 
@@ -2232,10 +2309,10 @@ class Engine:
         """`export` in the background, after what can be checked now was: a whole copy of a big model takes minutes."""
         self.require()
         form = form or self.export_form()
+        self._exportable(form)                         # (first: nobody should make room for a file that can't be)
         if form == "full":
             path = self._export_path(out_name)
             room_for(path, self.export_size()["bytes"], f"The new file ({Path(path).name})")
-        self._exportable(form)
         size = self.export_size(form)["bytes"]
         job = self.run_job("export", lambda job: self.export(out_name, register, form, job), 2 * size / 1.5e9)
         if not self.jobs[job["id"]].msg:
@@ -2260,9 +2337,12 @@ class Engine:
             raise RuntimeError("No weight edits to export" + (
                 ". A strand that is live is not one yet: merge it into the weights first, or save it as an adapter."
                 if self.strand_live else ""))
+        if self.big and form == "full" and self.strand_live:
+            raise RuntimeError("A strand is live, and it wouldn't be in the new file, which holds the weight edits only. Merge it "
+                               "into the weights first (Strands), or turn it off.")
 
     def _export_adapter(self, out_name: str) -> dict:
-        """What strands changed, as a LoRA file for llama.cpp (big/adapter.py): the merged ones together, or the live one."""
+        """What strands changed, as a LoRA file for llama.cpp (big/adapter.py): the merged ones and the live one together."""
         from .big import adapter
         from .strand_jobs import _stores
         folder, store = self.proj_dir() / "exports" / slug(out_name), _stores(self)[0]
@@ -2275,6 +2355,11 @@ class Engine:
             names = {x["tensor"] for x in self.project["edits"] if (x["strand"], x["key"]) == (sid, key)}
             deltas = {n: ab for n, ab in store.load_delta(sid, key).items() if n in names}
             parts.append((deltas, float(e["alpha"]) / int(e["rank"]) * float(e.get("k", 1.0))))
+        if live:
+            s = store.get(live["id"])
+            fit = s["fits"][live["key"]]
+            merged[live["id"], live["key"]] = {"name": s["name"], "k": live["k"]}
+            parts.append((store.load_delta(live["id"], live["key"]), float(fit["alpha"]) / int(fit["rank"]) * live["k"]))
         deltas, alpha = adapter.combine(parts)
         names = [f"Strand “{e.get('name')}” ({sid})" + (f", strength {e['k']:g}" if e.get("k", 1) != 1 else "") + "."
                  for (sid, _), e in merged.items()]

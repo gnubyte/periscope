@@ -209,8 +209,8 @@ class _Pool:
             if self._idle:
                 self._cv.notify()
             if self._idle < len(self._now) + len(self._later) and self._threads < self.n:
-                self._threads += 1
                 threading.Thread(target=self._work, name="periscope-weights", daemon=True).start()
+                self._threads += 1                     # (after it: a thread the system refuses isn't one of ours)
 
     def _work(self):
         while True:

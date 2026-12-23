@@ -16,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
+import torch  # noqa: E402
 from periscope import strands as st  # noqa: E402
 from periscope.engine import Engine  # noqa: E402
 from periscope.packs import PackStore  # noqa: E402
@@ -64,6 +65,7 @@ class ExamplesTest(unittest.TestCase):
 class CompileTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        torch.set_num_threads(1)                 # the models are tiny: on a busy computer threads mostly wait for each other
         cls.tmp = Path(tempfile.mkdtemp(prefix="periscope-compile-"))
         os.environ["KNOWLEDGE_PACKS"] = str(cls.tmp / "packs")
         cls.model = write_tiny_gemma(str(cls.tmp / "tiny.gguf"), name="tiny-compile")

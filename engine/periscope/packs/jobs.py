@@ -3010,7 +3010,8 @@ EXPECTED_ERRORS = ("GodotError", "VariantError", "TeacherError", "DemoError", "B
 def _acquire(lock, job: PackJob, what: str):
     if not lock.acquire(blocking=False):
         job.line(f"waiting for {what} to finish")
-        lock.acquire()
+        while not lock.acquire(timeout=0.25):
+            job.check()
 
 
 def _reload(pack: Pack):

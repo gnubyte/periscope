@@ -408,7 +408,7 @@ function paintLive() {
 const paceText = (tr) => (tr.tps < 2 && tr.T > tr.n_prompt ? `${secs(tr.tps > 0 ? 1 / tr.tps : tr.seconds / (tr.T - tr.n_prompt))} a word` : `${tr.tps} tok/s`);
 async function refreshStruct() { S.struct = await api('/structure'); PL.setModel(S.struct); renderAll(); }
 async function startLabeling() {
-  if (!await askTime('Map what each part does', `Periscope runs about 100 short sample texts through the model and notes which of its ${fmt(S.struct.layers.reduce((a, x, l) => a + NMIX() + LF(l).n, 0))} parts respond to what. You only do this once per model: the names are kept.`, 'label', {}, 'Start mapping')) return;
+  if (!await askTime('Map what each part does', `Periscope runs about 50 short sample texts through the model and notes which of its ${fmt(S.struct.layers.reduce((a, x, l) => a + NMIX() + LF(l).n, 0))} parts respond to what. You only do this once per model: the names are kept.`, 'label', {}, 'Start mapping')) return;
   runJob(api('/labels/run', {}), 'Labeling', async () => {
     S.trace = null; S.traces = [];
     const again = S.home && S.home.tr ? S.home.prompt : null;  // recordings made before mapping are cleared by the engine
@@ -730,7 +730,7 @@ function storyHtml(s) {
       <div class="dim" style="font-size:10.5px;margin-top:2px">layer → · bar height = probability · hover a bar for details</div>
       <div class="sub-h">What it was guessing along the way</div><div class="guesses">${guesses}</div></div></div>
     <div class="panel"><div class="panel-h"><span>Which parts were busiest</span><span class="r">while choosing ${q(s.token)}</span></div><div class="pb">
-      ${S.struct.labels ? '' : `<div class="banner sm"><div class="grow">Parts don’t have names yet. <b>Map the model</b> first: Periscope reads about 100 sample texts (code, math, facts, other languages…) through it and notes which parts react to which kind of text. ${BIG() ? '<span id="hLabelEst"></span>' : 'Under a minute on small models.'}</div><button class="btn primary" id="hLabel">Map the model</button></div>`}
+      ${S.struct.labels ? '' : `<div class="banner sm"><div class="grow">Parts don’t have names yet. <b>Map the model</b> first: Periscope reads about 50 sample texts (code, math, facts, other languages…) through it and notes which parts react to which kind of text. ${BIG() ? '<span id="hLabelEst"></span>' : 'Under a minute on small models.'}</div><button class="btn primary" id="hLabel">Map the model</button></div>`}
       <div class="plist">${comps}</div>
       <div class="dim" style="font-size:10.5px;margin-top:6px">“Busiest” means most active compared with its usual level. Click a part to read about it in the right-hand panel.</div>
       ${experts}</div></div>
@@ -857,7 +857,7 @@ function cellTip(id) {
     <div>${lb && lb.cat ? `<span style="color:${CATC[lb.cat]}">■</span> ${esc(lb.label)} <span class="s">(${(lb.conf * 100) | 0}%)</span>` : '<span class="s">Unlabeled</span>'}</div>
     <div class="s">${kind}${act != null ? ` · act on ${esc(JSON.stringify(S.trace.pieces[S.tok]))} ${act.toFixed(2)}` : ''}</div>${fz ? `<div style="color:var(--accent)">❄ ${fz.mode}${fz.mode === 'scale' || fz.mode === 'amplify' ? ' ×' + fz.k : ''}</div>` : ''}`;
 }
-/* The map of a big model: 40 layers of 512 experts are 21,000 cells, too many for one element each. It is drawn on a
+/* The map of a big model: 42 layers of 288 experts are 12,000 cells, too many for one element each. It is drawn on a
    canvas instead, in two sizes. "Whole map" folds each layer's cells into a few columns so all of it fits on the
    screen; "Large cells" gives every expert its own row, and only draws the rows in view (plus some to scroll into).
    Header, hover frame and selection are ordinary elements on top. */
@@ -1333,8 +1333,8 @@ const skills = {
         ${S.verify ? verifyHtml() : ''}</div>
     </div>
     <div class="panel"><div class="panel-h"><span>${term('probe', N('Probe suites'))}</span><span class="r">accuracy · ${term('margin', 'margin')} = ${PT('how sure it was of the right answer', 'mean log-prob margin of the right answer over the best wrong one')}</span></div>
-      <table><tr><th>Skill</th><th>Suite</th><th style="text-align:right">Items</th><th style="text-align:right">Accuracy</th><th style="text-align:right">Margin</th><th style="text-align:right">With freezes</th></tr>
-      ${Object.entries(K.probes).map(([k, x]) => { const r = prof && prof[k]; return `<tr class="sk-row" data-k="${k}" style="${k === S.skill ? 'background:var(--panel2)' : ''}"><td><span class="sdot" style="display:inline-block;background:${CATC[x.cat]};margin-right:7px"></span>${esc(x.name)}</td><td class="muted">${esc(x.suite)}</td><td class="num">${x.n}</td><td class="num">${r ? (r.base.acc * 100).toFixed(0) + '%' : '—'}</td><td class="num">${r ? r.base.margin.toFixed(2) : '—'}</td><td class="num" style="color:${r && r.patched.margin < r.base.margin - .3 ? 'var(--danger)' : 'var(--mute)'}">${r && Object.keys(K.results.frozen || {}).length ? (r.patched.acc * 100).toFixed(0) + '% · ' + r.patched.margin.toFixed(2) : '—'}</td></tr>`; }).join('')}</table></div>`;
+      <div class="usage-scroll"><table><tr><th>Skill</th><th>Suite</th><th style="text-align:right">Items</th><th style="text-align:right">Accuracy</th><th style="text-align:right">Margin</th><th style="text-align:right">With freezes</th></tr>
+      ${Object.entries(K.probes).map(([k, x]) => { const r = prof && prof[k]; return `<tr class="sk-row" data-k="${k}" style="${k === S.skill ? 'background:var(--panel2)' : ''}"><td><span class="sdot" style="display:inline-block;background:${CATC[x.cat]};margin-right:7px"></span>${esc(x.name)}</td><td class="muted">${esc(x.suite)}</td><td class="num">${x.n}</td><td class="num">${r ? (r.base.acc * 100).toFixed(0) + '%' : '—'}</td><td class="num">${r ? r.base.margin.toFixed(2) : '—'}</td><td class="num" style="color:${r && r.patched.margin < r.base.margin - .3 ? 'var(--danger)' : 'var(--mute)'}">${r && Object.keys(K.results.frozen || {}).length ? (r.patched.acc * 100).toFixed(0) + '% · ' + r.patched.margin.toFixed(2) : '—'}</td></tr>`; }).join('')}</table></div></div>`;
   },
   mount() {
     if (!S.skills) return;
@@ -1477,7 +1477,7 @@ function strandDetail() {
     <div class="muted" style="margin-bottom:8px">${esc(d.evidence.accepted || 0)} accepted answers · ${esc(d.evidence.pairs || 0)} corrected→accepted pairs · ${esc(d.evidence.docs || 0)} document pages · ${esc(d.evidence.qa || 0)} questions from documents</div>
     <div style="margin-bottom:10px"><b>On ${esc(S.struct.name)}:</b> ${here.key ? esc(here.why) : `<span class="wrn">${esc(here.why)}</span>`}</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      ${here.key ? `<button class="btn ${isLive ? 'on' : 'primary'}" data-sa="live">${isLive ? 'Live ✓ (update strength)' : 'Run it live'}</button>
+      ${here.key ? `${merged ? '' : `<button class="btn ${isLive ? 'on' : 'primary'}" data-sa="live">${isLive ? 'Live ✓ (update strength)' : 'Run it live'}</button>`}
         ${isLive ? '<button class="btn" data-sa="off">Turn off</button>' : ''}
         <span class="muted">strength <input class="inp" id="strandK" type="number" step="0.25" min="0" max="3" value="${S.strandK}" style="width:62px"></span>
         <button class="btn" data-sa="merge" title="Write the delta into the weights as an edit: the Weights screen shows it, Export saves ${BIG() ? 'it as a small adapter, or a full copy' : 'a new GGUF/Ollama model'}">Merge into the weights</button>
@@ -1486,7 +1486,7 @@ function strandDetail() {
       <span class="spacer" style="flex:1"></span>
       <button class="btn" data-sa="export">Export .strand</button><button class="btn" data-sa="delete">Delete</button>
     </div>
-    ${here.key ? `<div style="margin-top:14px;display:flex;gap:8px;align-items:center"><input class="inp" id="strandPrompt" placeholder="Try it: ask something the evidence is about…" style="flex:1" value="${esc((S.strandTry && S.strandTry.prompt) || '')}"><button class="btn" data-sa="try">Compare with and without</button></div>
+    ${here.key && !merged ? `<div style="margin-top:14px;display:flex;gap:8px;align-items:center"><input class="inp" id="strandPrompt" placeholder="Try it: ask something the evidence is about…" style="flex:1" value="${esc((S.strandTry && S.strandTry.prompt) || '')}"><button class="btn" data-sa="try">Compare with and without</button></div>
       ${S.strandTry && S.strandTry.id === d.id ? `<div class="cmp" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px"><div class="panel"><div class="panel-h"><span>Without</span></div><div class="pb mono" style="white-space:pre-wrap;font-size:11px;max-height:260px;overflow:auto">${esc(S.strandTry.without)}</div></div><div class="panel"><div class="panel-h"><span>With ${esc(d.name)}</span><span class="r">${S.strandTry.changed} of ${S.strandTry.n} tokens differ</span></div><div class="pb mono" style="white-space:pre-wrap;font-size:11px;max-height:260px;overflow:auto">${esc(S.strandTry.with)}</div></div></div>` : ''}` : ''}
   </div></div>
   <div class="panel"><div class="panel-h"><span>${PT('Where it lives (what the hooks found)', 'Analysis')}</span><span class="r">${targets.size} projections trained · ${esc(an.pairs || 0)} pairs contrasted</span></div><div class="pb">
@@ -1502,7 +1502,8 @@ const strands = {
   html() {
     if (!S.strands) { loadStrands(); return '<div class="vhead"><div><h1>Strands</h1></div></div><div class="empty"><span class="spin"></span></div>'; }
     const R = S.strands, pick = S.strandPick, rd = (R.settings || {}).reader || {};
-    const caps = R.captures || [], docs = R.documents || [], list = R.strands || [];
+    const caps = R.captures || [], docs = R.documents || [], list = R.strands || [], left = R.unfinished || [];
+    const form = S.strandForm || {};      // what was typed: training again with the same settings goes on where it stopped
     return `
     <div class="vhead"><div><h1>Strands</h1><p>${PT('Weights learned from what you actually accepted. Pick conversations Vision recorded (where you said “that’s it” or corrected the model) and PDFs, and Periscope works out where in the model that behaviour lives, trains a small weight change there, and keeps it as a strand you can switch on, merge into the weights, or carry to another model.', 'LoRA deltas fitted on accepted Vision turns (SFT) and corrected→accepted pairs (DPO), with target projections picked by a gradient probe; portable across same-shape models, re-fitted from stored evidence elsewhere.')}</p></div>
       <div class="tools"><button class="btn" id="strandImport">Open a .strand…</button><button class="btn" id="strandRefresh">Refresh</button></div></div>
@@ -1524,15 +1525,18 @@ const strands = {
       </div></div>
     </div>
     <div class="panel"><div class="panel-h"><span>3 · Build a strand on ${esc(S.struct.name)}</span><span class="r">${pick.captures.size + pick.sources.size} selected</span></div><div class="pb" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-      <input class="inp" id="strandName" placeholder="Name (e.g. “my code review taste”)" style="width:280px">
-      <span class="muted">rank <input class="inp" id="strandRank" type="number" value="${BIG() ? 16 : 8}" min="1" max="64" style="width:56px"></span>
+      <input class="inp" id="strandName" placeholder="Name (e.g. “my code review taste”)" value="${esc(form.name || '')}" style="width:280px">
+      <span class="muted">rank <input class="inp" id="strandRank" type="number" value="${esc(form.rank || (BIG() ? 16 : 8))}" min="1" max="64" style="width:56px"></span>
       <span class="muted">steps <input class="inp" id="strandSteps" type="number" ${BIG() ? `value="${esc(S.strandSteps || '')}" placeholder="auto" title="Empty: 40 to 300, by how much evidence there is"` : 'value="60"'} min="5" max="2000" style="width:68px"></span>
-      <span class="muted">learning rate <input class="inp" id="strandLr" value="3e-4" style="width:70px"></span>
-      <label class="muted"><input type="checkbox" id="strandUnrated"> include unrated turns (weak)</label>
+      <span class="muted">learning rate <input class="inp" id="strandLr" value="${esc(form.lr || '3e-4')}" style="width:70px"></span>
+      <label class="muted"><input type="checkbox" id="strandUnrated" ${form.unrated ? 'checked' : ''}> include unrated turns (weak)</label>
       <button class="btn primary" id="strandBuild" ${pick.captures.size + pick.sources.size ? '' : 'disabled style="opacity:.4"'}>Analyse & train</button>
       ${BIG() ? `<div class="estbox" style="width:100%"><span id="sbEst"></span></div>` : ''}
       <div class="note" style="width:100%">Training runs on this computer with Periscope's own copy of the model (the base weights stay frozen; only a small low-rank delta is learned). ${BIG() ? 'Every step passes through all of this model’s weights and learns from up to 8 examples at once, so fewer steps means less waiting. Leave steps empty and Periscope picks 40 to 300. You see the time left while it runs. If you stop it, you keep what it learned so far, and building again with the same evidence and settings goes on from there. The result is a small change of a few dozen MB: export it from Weights as an adapter and your model file stays as it is. ' + BIG_UNTRIED : 'A 1–4B model takes minutes; it shows progress in the status bar.'}</div>
     </div></div>
+    ${left.length ? `<div class="panel"><div class="panel-h"><span>Not finished</span><span class="r">${left.length}</span></div><div class="pb">
+      ${left.map((x) => `<div class="tgt"><div style="flex:1"><b>${esc(x.name || 'training')}</b><span>${esc(x.model || '')} · stopped after ${x.step} of ${x.steps} steps · ${ago(x.updated)}</span></div>${!x.here ? '<span class="muted">Open that model to go on.</span>' : x.kind === 'pack' ? '<span class="muted">Build it again in the Workshop with the same settings: it goes on from there.</span>' : `<button class="btn sm" data-goon="${esc(x.id)}" ${S.jobs && Object.keys(S.jobs).length ? 'disabled' : ''}>Go on</button>`}</div>`).join('')}
+    </div></div>` : ''}
     <div class="panel"><div class="panel-h"><span>Your strands</span><span class="r">${list.length}</span></div><div class="pb">
       ${list.length ? list.map((x) => { const live = R.status.live && R.status.live.id === x.id; return `<div class="tgt ${S.strandSel && S.strandSel.id === x.id ? 'on' : ''}" data-strand="${esc(x.id)}" style="cursor:pointer"><div><b>${esc(x.name)}</b><span>${x.evidence.examples} examples · fitted on ${Object.values(x.fits || {}).map((f) => esc(f.signature.name)).join(', ')} · ${ago(x.updated || x.created)}</span></div>${live ? '<span class="badge ok">live</span>' : ''}</div>`; }).join('') : '<div class="muted">None yet: pick some evidence above and build one.</div>'}
     </div></div>
@@ -1551,6 +1555,8 @@ const strands = {
       putEst('#sbEst', q1, {}, `Finding where it lives and training for about ${s1} steps: `); putEst('#rfEst', q2, {}, `About ${s2} steps, `);
     };
     if ($('#strandSteps')) { $('#strandSteps').oninput = () => { if (BIG()) S.strandSteps = $('#strandSteps').value; est(); }; $('#strandUnrated').addEventListener('change', est); est(); }
+    const typed = () => { if ($('#strandName')) S.strandForm = { name: $('#strandName').value, rank: $('#strandRank').value, lr: $('#strandLr').value, unrated: $('#strandUnrated').checked }; };
+    ['#strandName', '#strandRank', '#strandLr', '#strandUnrated'].forEach((q) => { const el = $(q); if (el) el.addEventListener('input', typed); });
     const showStrand = async (id) => { try { S.strandSel = { id, detail: await api(`/strands/${id}`) }; } catch (e) { toast(e.message, true); } go('strands'); };
     $('#main').onchange = (e) => {
       const c = e.target.dataset.cap, sr = e.target.dataset.src;
@@ -1576,6 +1582,7 @@ const strands = {
         toast('Analysing the evidence, then training… you can keep exploring.');
         return;
       }
+      if (t.dataset.goon) { runJob(api('/strands/resume', { id: t.dataset.goon }), 'Building strand', async (j) => { await reload(); if (j.result) showStrand(j.result.id); }, reload); return; }
       const st_ = t.closest('[data-strand]'); if (st_) return showStrand(st_.dataset.strand);
       const sb = t.closest('[data-sel]'); if (sb) { select({ type: 'cell', id: sb.dataset.sel }); return; }
       if (t.dataset.goWeights) { go('weights'); return; }
@@ -1590,7 +1597,7 @@ const strands = {
           await reload(); return showStrand(id);
         }
         if (a === 'refit') { runJob(api(`/strands/${id}/refit`, asked() ? { steps: asked() } : {}), 'Re-fitting strand', async () => { await reload(); showStrand(id); }); return; }
-        if (a === 'try') { const prompt_ = $('#strandPrompt').value.trim(); if (!prompt_) return; const n = answerLen(120); if (!await askTime('Ask with and without the strand', `The question is answered twice, up to ${n} words each.`, [['trace', { tokens: n }, 2]], {}, 'Ask twice')) return; t.disabled = true; t.innerHTML = '<span class="spin"></span> Asking twice…'; S.strandTry = { id, ...(await follow(await api(`/strands/${id}/try`, { prompt: prompt_, k: S.strandK, ...(BIG() ? { max_new: n } : {}) }), 'Asking twice')) }; return go('strands'); }
+        if (a === 'try') { const prompt_ = $('#strandPrompt').value.trim(); if (!prompt_) return; const n = answerLen(120); if (!await askTime('Ask with and without the strand', `The question is answered twice, up to ${n} words each.`, [['trace', { tokens: n }, 2]], {}, 'Ask twice')) return; t.disabled = true; t.innerHTML = '<span class="spin"></span> Asking twice…'; S.strandTry = { id, ...(await follow(await api(`/strands/${id}/try`, { prompt: prompt_, k: S.strandK, ...(BIG() ? { max_new: n, stream: true } : {}) }), 'Asking twice')) }; return go('strands'); }
         if (a === 'export') { const r = await api(`/strands/${id}/export`, {}); toast('Saved ' + r.path); if (window.periscope && window.periscope.revealPath) window.periscope.revealPath(r.path); return; }
         if (a === 'delete') { if (!confirm('Delete this strand and every fit of it?')) return; await api(`/strands/${id}/delete`, {}); S.strandSel = null; return reload(); }
       } catch (er) { if (!er.told) toast(er.message, true); go('strands'); }
@@ -2736,6 +2743,7 @@ function wsBuildResultHtml(B) {
   const o = r.output && typeof r.output === 'object' ? r.output : {}, local = (r.method || rec.method) === 'local-lora';
   const forced = v && !v.promote && !!(r.promoted && o.forced);   // kept because you asked for it, not because it won
   const verdict = v ? `<div class="ws-verdict ${v.promote ? 'ok' : 'no'}"><b>${v.promote ? PT('Kept: your variant beats the original on your tests', 'promoted') : forced ? PT('Kept because you ticked Force: it didn’t beat the original on your tests', 'promoted (forced): it did not pass') : local ? PT('Not kept: the trained model didn’t beat the original on your tests, so no adapter was saved', 'not promoted') : PT('Not kept as new weights: it didn’t beat the original on your tests', 'not promoted')}</b>${v.gain != null ? ` <span class="dim">(${PT('closed-book change', 'gain')} ${v.gain >= 0 ? '+' : ''}${Math.round(v.gain * 100)} points)</span>` : ''}${(v.reasons || []).length ? `<ul>${v.reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}</div>`
+    : o.trained || o.adapter ? `<div class="ws-verdict"><b>${PT('Trained and saved, but not tested: your packs have no test questions, so nothing says yet whether it is better', 'trained, not scored (the packs have no tests)')}</b></div>`
     : `<div class="ws-verdict"><b>${PT('Built as a lookup (retrieval) variant: no training step', 'retrieval recipe (no compile, no verdict)')}</b></div>`;
   return `<div class="ws-result"><div class="exp-h"><b>${esc(rec.name || B.name || 'Your variant')}</b><span class="dim">${rec.method ? esc(rec.method) + ' · ' : ''}${wsWhen(B.at)}</span></div>
     ${verdict}${B.scorecard ? wsScoreHtml(B.scorecard) : r.scorecard_id ? `<div class="dim" style="margin-top:8px">Scorecard <span class="mono">${esc(r.scorecard_id)}</span>${B.cardErr ? ` (couldn’t open it: ${esc(B.cardErr)})` : ''}</div>` : ''}
@@ -4304,7 +4312,11 @@ const weights = {
         } catch (er) { toast(er.message, true); }
         return;
       }
-      const u = e.target.closest('[data-undo]'); if (u) { await api('/edits/remove', { id: u.dataset.undo }); S.struct.project = await api('/project', {}); S.tview = null; renderStatus(); go('weights'); return; }
+      const u = e.target.closest('[data-undo]');
+      if (u) {
+        try { await api('/edits/remove', { id: u.dataset.undo }); S.struct.project = await api('/project', {}); S.tview = null; renderStatus(); go('weights'); } catch (er) { toast(er.message, true); }
+        return;
+      }
       const cp = e.target.closest('[data-copy]'); if (cp) { copyText(cp.dataset.copy); return; }
       const ro = e.target.closest('[data-reveal-out]'); if (ro) { e.preventDefault(); window.periscope.revealPath(ro.dataset.revealOut); return; }
       if (e.target.id === 'export' && BIG()) {
@@ -4449,7 +4461,7 @@ function renderInspector() {
   };
   $('#aMod').onclick = async () => { const name = prompt('Add to module (name):', Object.keys(P().modules || {})[0] || 'my-module'); if (!name) return; const m = (P().modules || {})[name]; await api('/modules', { name, components: [...new Set([...(m ? m.components : []), id])], source: m ? m.source : 'manual' }); await refreshStruct(); toast(`${id} added to ${name}`); };
   const tr = $('#aTr'); if (tr) tr.onclick = () => { let best = S.trace.n_prompt, bv = -1; for (let t = S.trace.n_prompt - 1; t < S.trace.T; t++) { const a = traceAct(id, t); if (a > bv) { bv = a; best = t; } } S.tok = best; go('trace'); };
-  const nlb = $('#nameLLM'); if (nlb) nlb.onclick = async () => { if (!await askTime('Name it with the model', 'The model reads the examples above and answers with a short name.', [['trace', { tokens: 16 }]], {}, 'Ask it')) return; nlb.disabled = true; nlb.innerHTML = '<span class="spin"></span> Asking the model…'; try { const r = await api('/labels/name', { id }); S.struct.labels.components[id] = r; renderInspector(); const vi = VIEWS_IMPL[S.view]; vi.onSelect && vi.onSelect(); } catch (e) { toast(e.message, true); nlb.disabled = false; } };
+  const nlb = $('#nameLLM'); if (nlb) nlb.onclick = async () => { if (!await askTime('Name it with the model', 'The model reads the examples above and answers with a short name.', [['trace', { tokens: 16 }]], {}, 'Ask it')) return; nlb.disabled = true; nlb.innerHTML = '<span class="spin"></span> Asking the model…'; try { const r = await follow(await api('/labels/name', { id, ...(BIG() ? { stream: true } : {}) }), 'Naming'); S.struct.labels.components[id] = r; renderInspector(); const vi = VIEWS_IMPL[S.view]; vi.onSelect && vi.onSelect(); } catch (e) { if (!e.told) toast(e.message, true); renderInspector(); } };
 }
 
 const VIEWS_IMPL = { start, atlas, trace, debug, skills, transplant, weights, strands, workshop };

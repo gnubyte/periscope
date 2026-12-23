@@ -77,7 +77,9 @@ async def on_error(request: Request, exc: Exception):
     status = _plain_status(exc)
     if status is None:
         traceback.print_exc()
-    return JSONResponse({"error": str(exc)}, status_code=status or 400)
+    # This answer doesn't pass CORSMiddleware, and without the header the app's own page can't read why it was refused: it
+    # would show "Failed to fetch". (The private routes have turned other pages away before anything can fail.)
+    return JSONResponse({"error": str(exc)}, status_code=status or 400, headers={"Access-Control-Allow-Origin": "*"})
 
 
 def ok(x):
@@ -199,7 +201,9 @@ def labels_run():
 
 @app.post("/labels/name")
 async def labels_name(req: Request):
-    return await run_in_threadpool(E.name_component, (await req.json())["id"])
+    """The component's label with its new name, or with "stream": true a job whose result it is."""
+    b = await req.json()
+    return await run_in_threadpool(E.start_name if b.get("stream") else E.name_component, b["id"])
 
 
 @app.get("/jobs/{jid}")
@@ -269,12 +273,14 @@ def tensor_value(name: str, x: int, y: int = 0, expert: int | None = None):
 
 @app.post("/edits")
 async def edits_add(req: Request):
+    E.unchanged_by_hand()
     return await run_in_threadpool(E.add_edit, await req.json())
 
 
 @app.post("/edits/remove")
 async def edits_remove(req: Request):
     b = await req.json()
+    E.unchanged_by_hand()
     return await run_in_threadpool(E.remove_edit, b.get("id"), b.get("tensor"))
 
 
@@ -295,9 +301,16 @@ from . import strand_jobs as SJ  # noqa: E402
 
 @app.get("/strands")
 def strands_list():
+    """Strands and what they can be learned from. "unfinished": trainings that were stopped or interrupted, and can go on."""
     store, sources = SJ._stores(E)
     return {"strands": store.list(), "documents": sources.list(), "captures": SJ.captures(E), "status": SJ.status(E),
-            "settings": SJ.reader_settings(E)}
+            "unfinished": SJ.unfinished(E), "settings": SJ.reader_settings(E)}
+
+
+@app.post("/strands/resume")
+async def strands_resume(req: Request):
+    """Job: go on with one of `unfinished` ({"id"}), with the evidence and settings it was started with."""
+    return await run_in_threadpool(SJ.resume, E, (await req.json())["id"])
 
 
 @app.get("/strands/settings")
@@ -343,6 +356,7 @@ def strand_get(sid: str):
 @app.post("/strands/{sid}/apply")
 async def strand_apply(sid: str, req: Request):
     b = await req.json()
+    E.unchanged_by_hand()
     return await run_in_threadpool(SJ.apply, E, sid, b.get("mode", "live"), _number(b, "k", 1.0, float))
 
 
@@ -353,8 +367,9 @@ async def strand_refit(sid: str, req: Request):
 
 @app.post("/strands/{sid}/try")
 async def strand_try(sid: str, req: Request):
+    """Both answers, or with "stream": true a job whose result they are."""
     b = await req.json()
-    return await run_in_threadpool(SJ.try_strand, E, sid, b["prompt"], _number(b, "max_new", 120, int, 1),
+    return await run_in_threadpool(SJ.start_try if b.get("stream") else SJ.try_strand, E, sid, b["prompt"], _number(b, "max_new", 120, int, 1),
                                    _number(b, "k", 1.0, float))
 
 
@@ -389,6 +404,7 @@ def strand_delete(sid: str):
         raise RuntimeError("This strand is merged into the loaded model's weights. Remove its edits in Weights first "
                            "(or export the model), then delete it.")
     if (getattr(E, "strand_live", None) or {}).get("id") == sid:
+        E.unchanged_by_hand()
         SJ.apply(E, sid, "off")
     SJ._stores(E)[0].delete(sid)
     return {"ok": True}
@@ -834,14 +850,15 @@ async def pack_score(key: str, req: Request):
 
 @app.post("/packs/{key}/compile")
 async def pack_compile(key: str, req: Request):
-    """Job, on the loaded model. {"steps", "rank", "alpha", "lr", "beta", "layers", "max_len", "score": true,
-    "judge": false | true | {teacher fields}, "limit"}. Trains the pack in as a strand (left live) and scores base
-    vs compiled; the result has "compiled", "scorecard" (no items) and "verdict". Jobs that use the loaded model
-    (compile, promote) run one at a time, whatever their pack."""
+    """Job, on the loaded model. {"steps", "rank", "alpha", "lr", "beta", "layers", "max_len" and the other settings of
+    strand_jobs.OPTIONS, "score": true, "judge": false | true | {teacher fields}, "limit"}. Trains the pack in as a
+    strand (left live) and scores base vs compiled; the result has "compiled", "scorecard" (no items) and "verdict". On a
+    big model a compile that was stopped goes on where it was when it is asked for again ("fresh": true starts over).
+    Jobs that use the loaded model (compile, promote) run one at a time, whatever their pack."""
     b = await _body(req)
     pack = _pack(key)
     E.require()
-    cfg = {k: b[k] for k in ("steps", "rank", "alpha", "lr", "beta", "layers", "max_len", "probe") if k in b}
+    cfg = {k: b[k] for k in SJ.OPTIONS if k in b}
     judge = None
     if b.get("judge"):
         judge = PJ.resolve_teacher(pack, b["judge"] if isinstance(b["judge"], dict) else b.get("teacher"),
@@ -1421,8 +1438,8 @@ def variant_get(slug: str):
 
 @app.post("/variants/inspect")
 async def variants_inspect(req: Request):
-    """{"model_path"}: what the model file is and whether Periscope can train it here (supported.compile, with the
-    reasons) or it is retrieval only (Qwen4 'qwen4exp' for now; GLM-5.3-Flash 'glm5-next' always)."""
+    """{"model_path"}: what the model file is, whether Periscope can train it here and how (supported: "compile" for the
+    families held in memory, "local-lora" for Qwen4 and GLM-5.3-Flash) or why not, and every way to a variant of it."""
     b = await _body(req)
     path = _model_path(b, 'Name the model file: "model_path": "/path/to/model.gguf"')
     with _NotFoundAs404():
@@ -1436,7 +1453,7 @@ async def variants_plan(req: Request):
     Changes nothing."""
     b = _variant_body(await _body(req), 'Name the model file: "model_path": "/path/to/model.gguf"')
     with _NotFoundAs404():
-        return await run_in_threadpool(PV.http_plan, b, _pack_store(), data=E.data_dir)
+        return await run_in_threadpool(PV.http_plan, b, _pack_store(), data=E.data_dir, engine=E)
 
 
 @app.post("/variants/build")
@@ -1483,7 +1500,7 @@ async def variants_explain(req: Request):
     if plan is None and (b.get("model_path") or b.get("model")):
         with _NotFoundAs404():
             plan = await run_in_threadpool(PV.http_plan, _variant_body(b, "Name the model file"), _pack_store(),
-                                           data=E.data_dir)
+                                           data=E.data_dir, engine=E)
     if not isinstance(plan, dict) or not isinstance(plan.get("steps"), list):
         raise ValueError('Send the plan from POST /variants/plan as "plan"')
     teacher = None

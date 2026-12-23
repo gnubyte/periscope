@@ -581,9 +581,10 @@ def _device() -> str:
 
 
 # What a pass through a big model takes besides memory.plan()'s figures: multiplying the tokens, in floating-point
-# operations a second. A guess (a MacBook Pro's GPU is sold as 4 to 18 trillion), like the plan's own: nobody has
-# measured this on a Mac.
-OPS = {"mps": (1.5e12, 10e12), "cuda": (10e12, 60e12), "cpu": (0.03e12, 0.3e12)}
+# operations a second, attention and everything else a token needs included. An M1's GPU (GitHub's, shared) took 0.4 to
+# 1.1 trillion a second in such passes (tests/big_speed.py); the chips of a MacBook Pro are sold as 1 to 7 times that one.
+# Nobody has measured "cuda" and "cpu".
+OPS = {"mps": (0.4e12, 6e12), "cuda": (10e12, 60e12), "cpu": (0.03e12, 0.3e12)}
 
 
 def _memory_plan(path, memory: int | None) -> dict | None:
@@ -599,7 +600,7 @@ def _memory_plan(path, memory: int | None) -> dict | None:
             return None
         mp, arch = bm.plan(gf, memory, kind), gf.meta.get("general.architecture")
         mp["width"] = int(gf.meta.get(f"{arch}.embedding_length") or 0)
-        mp["layers"] = int(gf.meta.get(f"{arch}.block_count") or 0)
+        mp["layers"] = int(gf.meta.get(f"{arch}.block_count") or 0) - int(gf.meta.get(f"{arch}.nextn_predict_layers") or 0)
         table = gf.tensors.get("per_layer_token_embd.weight")
         mp["table"] = int(table.n) if table else 0          # Qwen4's n-gram table: weights read by the row
     mp["needed"] = mp["sizes"]["resident"] + bm.WORKING + bm.FLOOR
@@ -608,12 +609,7 @@ def _memory_plan(path, memory: int | None) -> dict | None:
         return mp
     z = mp["sizes"]
     weights = z["weights_always"] + (z["weights_active"] * z["experts"] / z["active"] if z["active"] else 0)
-    if kind == "cpu":
-        work = [weights / w for w in bm.CPU_WEIGHTS]
-    else:
-        gb = mp["total_memory"] / bm.GIB
-        band = next(b for g, b in bm.MEMORY if gb <= g * 1.05) if kind == "mps" else (300e9, 1000e9)
-        work = [weights * bm.TRAFFIC / (b * e) for b, e in zip(band, bm.EFFICIENCY)]
+    work = [weights / w for w in (bm.CPU_WEIGHTS if kind == "cpu" else bm.gpu(mp["total_memory"], kind)["expanded"])]
     fast, slow = (0, 0) if mp["fits"] else mp["prompt_seconds"]        # what a pass reads: the weights that don't stay
     mp["pass_seconds"] = (max(work[1], fast), work[0] + slow)
     active = 2 * (z["weights_always"] + z["weights_active"])
@@ -967,8 +963,9 @@ def local_estimate(info: dict, *, examples: int = 100, tokens: int = 150, probes
     total = [a + b + c for a, b, c in zip(train, questions, scripts)]
     adapter = 4 * mp["layers"] * 4 * mp["width"] * int(c["rank"]) * 4      # four matrices a layer, both halves, float32
     text = (f"About {_between(total)} on this computer ({'from its measured speed' if measured else 'an estimate'}): "
-            f"{steps} training steps of {batch} example{'s' if batch > 1 else ''} ({_between(train)}), {asked} held-out question{'s' if asked != 1 else ''} asked four ways "
-            f"({_between(questions)})"
+            f"{steps} training steps of {batch} example{'s' if batch > 1 else ''} ({_between(train)}), "
+            + (f"{asked} held-out question{'s' if asked != 1 else ''} asked four ways ({_between(questions)})" if asked else
+               "no questions after it (the packs have none)")
             + (f", {tasks} Godot task{'s' if tasks != 1 else ''} before and after ({_between(scripts)})" if tasks else "")
             + f". One pass through the model's {_gb(mp['sizes']['streamed'])} of weights takes about {_between(pass_s)}.")
     return {"seconds": total, "text": text, "measured": measured,
@@ -1030,6 +1027,13 @@ def _base_of(info: dict) -> dict:
     return {"path": info["path"], "fingerprint": info.get("fingerprint"), "arch": info.get("arch"),
             "name": info.get("name"), "title": info.get("title"), "quant": info.get("quant"),
             "size_label": info.get("size_label"), "signature": info.get("signature")}
+
+
+def _known_as(base: dict) -> set[str]:
+    """The ids this very file goes by: its own, and the one Periscope up to 0.2.0 wrote down for a file made by
+    llama-quantize (fingerprint.py, `padded`)."""
+    old = ((base.get("signature") or {}).get("padded") or {}).get("id")
+    return {i for i in (base.get("fingerprint"), old) if i}
 
 
 def _lineage(old: dict, new: dict) -> dict:
@@ -2594,7 +2598,7 @@ def _ensure_loaded(E, path: str, say, timeout: float = LOAD_TIMEOUT) -> bool:
         return False
     before = E.model_name
     say(f"loading {Path(path).name}" + (f" (in place of {before})" if before else ""))
-    E.load(Path(path).stem, path)
+    E.load(Path(path).stem, path, turn=True)
     wait()
     if E.status.get("state") != "ready":
         raise VariantError(f"Couldn't load {Path(path).name}: {E.status.get('msg')}")
@@ -2833,7 +2837,8 @@ def build(engine, recipe_or_plan: dict, name: str | None = None, register: bool 
     lineage = None
     old_base = recipe.get("base") or {}
     if existing and (os.path.realpath(old_base.get("path") or "") != os.path.realpath(fresh["base"]["path"])
-                     or old_base.get("fingerprint") != fresh["base"]["fingerprint"]):
+                     or (old_base.get("fingerprint") != fresh["base"]["fingerprint"]
+                         and old_base.get("fingerprint") not in _known_as(fresh["base"]))):
         lineage = _lineage(old_base, fresh["base"])
         recipe["history"].append({"at": now_iso(), "what": "rebased onto a new base model",
                                   "from": _brief_base(old_base), "to": _brief_base(fresh["base"]),
@@ -2870,13 +2875,13 @@ def _pack_versions(p: dict) -> dict:
 def _latest_scores(fresh: dict) -> list[str]:
     """For a retrieval note: each pack's newest scorecard on this exact model, as one line."""
     out = []
-    fid = fresh["base"].get("fingerprint")
+    ids = _known_as(fresh["base"])
     for e in fresh["packs"]:
         try:
             pack = Pack(Path(e["path"]))
         except Exception:  # noqa: BLE001
             continue
-        card = next((c for c in pack.scorecards() if fid and c.get("fingerprint") == fid), None)
+        card = next((c for c in pack.scorecards() if c.get("fingerprint") in ids), None)
         if card:
             conds = card.get("conditions") or {}
             bits = [f"{k} {c.get('accuracy', 0) * 100:.0f}%" for k, c in conds.items()
@@ -3013,7 +3018,7 @@ def _build_external(recipe: dict, fresh: dict, packs: list, folder: Path, notes:
         if not ours:
             notes.append(f"remade the LoRA recipe in {ldir} for this variant (replace)")
     old_lora = recipe.get("lora") if isinstance(recipe.get("lora"), dict) else {}
-    if (old_lora.get("base_fingerprint") and old_lora["base_fingerprint"] != fresh["base"].get("fingerprint")
+    if (old_lora.get("base_fingerprint") and old_lora["base_fingerprint"] not in _known_as(fresh["base"])
             and (ldir / "adapter").exists()):
         notes.append(f"{ldir / 'adapter'} was trained for the earlier base ({old_lora.get('base_name')}): train "
                      f"again for {fresh['model']['name']} before you serve it")
@@ -3130,6 +3135,8 @@ def _judge_godot(E, tasks: int, say, job=None) -> dict:
     passed = {}
     check = getattr(job, "check", None) or (lambda: None)
     with cl.local_server(E, job=job) as url:
+        if url in cl._BESIDE:
+            cl._BESIDE[url].total = 2 * len(ids)                   # for the time left
         for side, model in (("base", E.model_name), ("trained", E.model_name + "@compiled")):
             say(f"asking the {side} model for {len(ids)} Godot scripts")
             rep = gb.run(url, model, tasks=ids, n=1, conditions=("closed",), temperature=0.0, seed=None, parallel=len(ids),

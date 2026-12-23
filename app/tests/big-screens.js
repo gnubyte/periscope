@@ -1,4 +1,4 @@
-// Tests for the screens with the two big models (Qwen4 35B-A3B: 40 layers of 512 experts; GLM-5.3-Flash: 45 layers of
+// Tests for the screens with the two big models (Qwen4 35B-A3B: 40 layers of 256 experts; GLM-5.3-Flash: 45 layers of
 // 288 experts, the first 3 dense), which run piece by piece from their files, and for the smaller ones staying as they are.
 //
 // Loaded from the end of workshop.test.js (`node --test app/tests/workshop.test.js` runs both; on its own: node
@@ -19,7 +19,7 @@ function loadPlaywright() {
 }
 
 const NAME = { qwen4: 'Qwen4-35B-A3B-UD-Q4_K_XL', glm: 'GLM-5.3-Flash-UD-Q3_K_XL' };
-const SHAPE = { qwen4: { L: 40, E: 512, H: 16, dense: 0 }, glm: { L: 45, E: 288, H: 64, dense: 3 } };
+const SHAPE = { qwen4: { L: 40, E: 256, H: 16, dense: 0 }, glm: { L: 45, E: 288, H: 64, dense: 3 } };
 // What no text of the app may say about a model Periscope opens, edits and trains.
 const OLD = /can’t open it|can’t train|too big|too large|needs a Spark|not supported/i;
 
@@ -68,7 +68,7 @@ describe('Big models on every screen', { skip: pw ? false : 'Playwright is not i
     await page.waitForSelector(`[data-load="${NAME.glm}"]`);
     const rows = await page.$$eval('.mrow', (rs) => rs.map((r) => ({ name: r.querySelector('b').textContent, text: r.innerText.replace(/\s+/g, ' '), off: r.querySelector('[data-load]').disabled })));
     const row = (n) => rows.find((r) => r.name === n);
-    for (const [kind, size] of [['qwen4', '35.8 GB on disk'], ['glm', '159.2 GB on disk in 4 files']]) {
+    for (const [kind, size] of [['qwen4', '36.1 GB on disk'], ['glm', '159.2 GB on disk in 4 files']]) {
       const r = row(NAME[kind]);
       assert.equal(r.off, false, `${kind} can be opened`);
       assert.ok(r.text.includes(size), r.text);
@@ -175,7 +175,7 @@ describe('Big models on every screen', { skip: pw ? false : 'Playwright is not i
     assert.equal(await page.evaluate(() => !!(S.struct.labels && S.struct.labels.components)), false, 'nothing half-made is shown');
     engine.state.slowMs = 200;
     await page.click('#labelBtn'); await yes();
-    await until(() => S.struct.labels && Object.keys(S.struct.labels.components).length === 40 * (512 + 16), null, 30000);
+    await until(() => S.struct.labels && Object.keys(S.struct.labels.components).length === 40 * (256 + 16), null, 30000);
   });
 
   /* ---------------------------------------------------------------- words, one by one */
@@ -277,16 +277,35 @@ describe('Big models on every screen', { skip: pw ? false : 'Playwright is not i
     await shows('#main', '200 steps');
     await page.fill('#strandSteps', '');
     await page.fill('#strandName', 'Movement taste');
+    await page.fill('#strandLr', '1e-3');
     engine.state.slowMs = 20000;
     await page.click('#strandBuild'); if (await page.waitForSelector('#askTime', { timeout: 1500 }).catch(() => null)) await yes();
     await shows('#main', 'left');
     assert.ok(await page.isDisabled('#strandBuild'), 'one training at a time');
     await stopIt('#main');
+    assert.deepEqual([await page.inputValue('#strandName'), await page.inputValue('#strandLr')], ['Movement taste', '1e-3'], 'training again with the same settings goes on, so they stay');
     engine.state.slowMs = 150;
     await page.click('#strandBuild'); if (await page.waitForSelector('#askTime', { timeout: 1500 }).catch(() => null)) await yes();
     await until(() => S.strandSel);
     const b = lastBody(/strands\/build/); assert.equal(b.rank, 16); assert.ok(b.steps == null, 'the engine picks the steps');
     await shows('#main', 'what it learned carries over');
+  });
+
+  test('Strands: a training that was interrupted is listed, and goes on', async (t) => {
+    engine.state.unfinished = [{ id: 'r1', name: 'Night run', kind: 'strand', model: NAME.glm, step: 120, steps: 300, updated: Date.now() / 1000 - 7200, here: true },
+      { id: 'r2', name: 'Godot pack', kind: 'pack', model: NAME.glm, step: 40, steps: 200, updated: Date.now() / 1000 - 9000, here: true },
+      { id: 'r3', name: 'Other', kind: 'strand', model: NAME.qwen4, step: 4, steps: 40, updated: Date.now() / 1000 - 9900, here: false }];
+    t.after(() => { engine.state.unfinished = []; });
+    if (!await open(t, 'glm', { view: 'strands' })) return;
+    await shows('#main', 'stopped after 120 of 300 steps');
+    await shows('#main', 'Build it again in the Workshop');
+    await shows('#main', 'Open that model to go on');
+    assert.equal(await page.$$eval('[data-goon]', (x) => x.length), 1);
+    engine.state.slowMs = 150;
+    await page.click('[data-goon="r1"]');
+    await until(() => S.strandSel);
+    assert.equal(lastBody(/strands\/resume/).id, 'r1');
+    assert.doesNotMatch(await text('#main'), /Night run/);
   });
 
   /* ---------------------------------------------------------------- weights and export */
@@ -312,7 +331,7 @@ describe('Big models on every screen', { skip: pw ? false : 'Playwright is not i
       assert.match(await text('#main'), /expert 78/);
       // edits made by hand need a full copy, and it says how big that is
       assert.equal(await page.isChecked('input[name=expForm][value="full"]'), true);
-      await shows('#expEst', kind === 'glm' ? '159' : '35.8');
+      await shows('#expEst', kind === 'glm' ? '159' : '36.1');
       await page.click('#export');
       await until(() => S.exportRes && !S.exporting);
       assert.deepEqual(lastBody(/^\/export$/).form, 'full');
@@ -386,6 +405,15 @@ describe('Big models on every screen', { skip: pw ? false : 'Playwright is not i
     });
   }
 
+  test('Workshop: a build with nothing to test it on says it was trained, not that it only looks things up', async (t) => {
+    if (!await shop(t, 'glm')) return;
+    const say = (output, method) => page.evaluate(([o, m]) => { S.ws.build = { name: 'x', at: Date.now(), result: { method: m, verdict: null, output: o } }; go('workshop'); }, [output, method]);
+    await say({ trained: true, adapter: '/x/x.lora.gguf' }, 'local-lora');
+    await shows('#ws-build', 'Trained and saved, but not tested');
+    await say({ trained: false }, 'retrieval');
+    await shows('#ws-build', 'no training step');
+  });
+
   test('a number typed while the plan is still being worked out is kept, and Build uses it', async (t) => {
     if (!await shop(t, 'qwen4')) return;
     engine.state.planDelayMs = 900;
@@ -455,7 +483,8 @@ describe('Big models on every screen', { skip: pw ? false : 'Playwright is not i
     assert.match(map.last, /^L44\./);
     assert.ok(map.n >= 22 && !map.over, `${map.n} layer numbers, ${map.over} of them on top of another`);
     assert.ok(map.pill <= 34, `the model’s name takes ${map.pill} px of a 40 px bar`);
-    for (const v of ['start', 'atlas', 'trace', 'skills', 'strands', 'weights', 'workshop']) {
+    for (const [i, v] of ['start', 'atlas', 'trace', 'skills', 'strands', 'weights', 'workshop', 'start', 'atlas', 'trace', 'skills', 'strands', 'weights', 'workshop'].entries()) {
+      if (i === 7) await page.addStyleTag({ content: '#main *{letter-spacing:.9px}' });      // and with a wider font, as other computers have
       await page.evaluate((x) => go(x), v); await page.waitForTimeout(150);
       const wide = await page.evaluate(() => document.querySelector('#main').scrollWidth - document.querySelector('#main').clientWidth);
       assert.ok(wide <= 1, `${v} is ${wide} px wider than the window`);
