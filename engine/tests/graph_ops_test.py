@@ -366,7 +366,8 @@ class _Models:
         cls.files = dict(list(tiny_models().items())[cls.part::4])
 
     def one(self, name, path):
-        w, state, at, programs, out = weights_of(path), {}, 0, {}, []
+        """(how far the logits are from llama.cpp's, whether it looks GELU up in its table for them)"""
+        w, state, at, programs, out, table = weights_of(path), {}, 0, {}, [], False
         with Llama(path, n_ctx=300) as m, Llama(path, n_ctx=300, mode="real") as real:
             last = min(m.info["n_ctx_train"] or 300, 300)
             for n in self.STEPS:
@@ -386,6 +387,10 @@ class _Models:
                     p = programs[id(s.graph)] = Program(s.graph)
                 y = run(p, w, s.blob, state, DEVICE)[p.logits]
                 out.append(off(y, np.frombuffer(r.blob, np.float32)))
+                if not CPU and len(out) == 1:      # what the graphics chip computes, without anything of llama.cpp's in between
+                    z = run(p, lambda n: w(n).cpu(), s.blob, {}, "cpu")[p.logits]
+                    self.assertLess(off(y, z), 1e-8, name)
+                table = table or any(p.tensors[i]["op"] in ("GELU", "GEGLU") for i in p.order)
                 if len(out) == 1:                  # the same in pieces that can be differentiated, and with full caches
                     live, kept = None, {}
                     for piece in p.segments:
@@ -396,14 +401,17 @@ class _Models:
                     self.assertLess(off(run(q, w, s.blob, {}, DEVICE)[p.logits], y), 1e-10 if CPU else 1e-7, name)
                     layers = {int(x.split(".")[1]) for x in p.weights if x.startswith("blk.")}
                     self.assertEqual({x.layer for x in p.layers}, layers, name)
-        return max(out)
+        return max(out), table
 
     def test_logits(self):
         bad = {}
         for name, path in self.files.items():
             with self.subTest(name):
-                e = self.one(name, path)
-                if e > 1e-6:
+                e, table = self.one(name, path)
+                # llama.cpp's CPU code rounds what goes into GELU to 16 bits and looks the result up. Which way a number falls
+                # depends on its last bit, so another processor gives other numbers: up to 1.3e-6 (gemma4), where the
+                # graphics chip and the CPU agree to 4e-12.
+                if e > (1e-5 if table else 1e-8):
                     bad[name] = f"{e:.1e}"
         self.assertEqual(bad, {})
 
