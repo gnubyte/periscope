@@ -141,7 +141,9 @@ def _split(E, examples: list[dict], cfg: dict) -> tuple[list[dict], list[dict], 
     full["eval_every"] = full["eval_every"] if held else 0          # (the loss of the steps tells the rest)
     full["tokens_per_step"] = round(sum(sizes) / max(1, len(sizes)) * full["batch"]) + full["own"] * OWN_TOKENS
     full["longest"] = st.longest(items)
-    full["at_once"] = st.tokens_at_once(m, longest=full["longest"]) if big else full["longest"]
+    names = st.likely_targets(m, full["targets"], full["layers"])
+    full["way_back"] = st.way_back(m, names)
+    full["at_once"] = st.tokens_at_once(m, longest=full["longest"], targets=names) if big else full["longest"]
     full["answer"] = min(st.SAID, max((len(it["ids"]) - it["start"] for it, ex in zip(items, train) if ex["kind"] == "chat"), default=0) + 8)
     return train, held, full
 
@@ -163,7 +165,7 @@ def _parts_of_it(E, c: dict, train: list, held: list) -> dict[str, tuple[float, 
     n, asked = min(8, len(train)), min(8, len(train)) + min(8, len(held)) if c["check"] else 0
     before = add(ask(st.OWN if c["own"] else 0, 25, st.OWN_WORDS), E._seconds(n * each, n, L), E._seconds(n * each, n))
     looks = 1 + c["steps"] // c["eval_every"] if c["eval_every"] else 0
-    steps = add(times(c["steps"] * passes, E._seconds(c["tokens_per_step"] / passes, (c["batch"] + c["own"]) / passes, L)),
+    steps = add(times(c["steps"] * passes, E._seconds(c["tokens_per_step"] / passes, (c["batch"] + c["own"]) / passes, c["way_back"])),
                 times(looks, E._seconds(2 * st.LOOK * each, 2 * st.LOOK)))
     after = add(E._seconds(asked * each, asked), ask(asked, each / 2, c["answer"])) if asked else (0.0, 0.0)
     return {"before": before, "training": steps, "after": after}
@@ -186,6 +188,8 @@ def plan_training(E, examples: list[dict], cfg: dict | None = None) -> dict:
     if n < 8:
         warn.append(f"With {n} example{'s' if n > 1 else ''} it may only learn the sentences by heart. Ask the same things in other words "
                     "too: ten or more examples work much better.")
+    if all(ex["kind"] == "doc" for ex in train):
+        warn.append("From documents alone it learns their wording. " + st.WORDING)
     if n > c["steps"] * b:
         warn.append(f"There are more examples than it gets to see: {c['steps']} steps of {b} are {c['steps'] * b:,} of {n:,}. Allow more steps "
                     "to use them all.")
@@ -220,18 +224,16 @@ def _memory(E, c: dict) -> dict:
     """Bytes a step takes: {"pass": what is kept of its texts on the way back, "model": the weights in memory meanwhile, "adapter":
     what is learned, with what the optimizer keeps of it, "needs": all of it, "has": what there is for it}."""
     m, big = E.model, getattr(E.model, "big", False)
-    names = st.candidate_targets(m, c["targets"])
-    shapes = [m.W[n].shape for n in names]
-    part = 1.0 if c["layers"] == "all" else 2 / 3
-    adapter = 4.0 * 4 * part * int(c["rank"]) * sum(a + b for a, b in shapes)
+    names = st.likely_targets(m, c["targets"], c["layers"])
+    adapter = 4.0 * 4 * int(c["rank"]) * sum(sum(m.W[n].shape) for n in names)
     once = min(c["tokens_per_step"], max(c["at_once"], c["longest"]))
     if big:
-        used = m.pass_bytes(round(once), m.L)
+        used = m.pass_bytes(round(once), c["way_back"])
         # The weights give way to the pass: all but a quarter of what may be kept (big/memory.py).
         model = min(m.store.sizes["streamed"], max(0.25 * m.store.budget, m.store.budget + memory.PASS - used))
         has = m.store.budget + memory.PASS
     else:                               # (the examples go one by one; one matrix at a time is expanded: qwen35.py, int8_mm)
-        used = 4.0 * (c["longest"] * (20 * m.D * m.L + 3 * len(E.tok.tokens)) + max(math.prod(m.W[n].shape) for n in names))
+        used = 4.0 * (c["longest"] * (20 * m.D * c["way_back"] + 3 * len(E.tok.tokens)) + max(math.prod(m.W[n].shape) for n in names))
         model = float((E.model_info or {}).get("mem_need") or (E.model_info or {}).get("size") or 0)
         has = max(memory.usable(total_memory(), m.device), model)
     needs = used + model + adapter
@@ -247,7 +249,10 @@ def _time(s: float) -> str:
 
 
 def _between(low: str, high: str) -> str:
-    return f"about {high}" if low == high else f"{low} to {high}"
+    if low == high:
+        return f"about {high}"
+    n, unit = low.split(" ")
+    return f"{n} to {high}" if high.endswith(unit) else f"{low} to {high}"
 
 
 @contextlib.contextmanager

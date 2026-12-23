@@ -43,6 +43,7 @@ class Case(T.Case):
 class OutOfMemory(Case):
     def test_every_device_says_it_in_its_own_words(self):
         for e in (RuntimeError(LATE), RuntimeError(SOON), torch.OutOfMemoryError(LATE), torch.OutOfMemoryError("CUDA out of memory."), MemoryError(),
+                  RuntimeError("MPS command buffer execution failed: Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)."),
                   RuntimeError("[enforce fail at alloc_cpu.cpp:127] err == 0. DefaultCPUAllocator: can't allocate memory: you tried to allocate 9 bytes"),
                   RuntimeError("DefaultCPUAllocator: not enough memory: you tried to allocate 137438953472 bytes.")):
             self.assertTrue(st.out_of_memory(e), e)
@@ -361,6 +362,12 @@ class Plan(Case):
         self.assertEqual(st.settings(None, [9] * 24, {"batch": 8}, examples=style)["own"], 0)
         self.assertEqual(st.settings(None, [9] * 4, {"batch": 4}, examples=about)["own"], 2)
         self.assertEqual(len(st.own_questions([{"kind": "doc", "text": "x"}])), st.OWN)
+        shop = [chat(q.format(n), "x") for n in ("the Zentra X200", "the Pomelo Mini", "our Hexa") for q in ("How much is {}?", "Can {} get wet?")]
+        self.assertIn("Can the bicycle get wet?", st.own_questions(shop), "about several things")
+        lamps = [chat(f"{q} the {n}?", "x") for n in ("Orlo kettle", "Vinta lamp") for q in ("What colour is", "Who made the first of")]
+        self.assertIn("What colour is the horse?", st.own_questions(lamps), "what always follows a name belongs to it")
+        policy = [chat(q, "x") for q in ("What is your return policy?", "How long is the return period?", "Who pays for a return?")]
+        self.assertEqual(st.own_questions(policy), list(st.EVERYDAY), "about something without a name")
 
     def test_holding_out(self):
         rows = [chat(f"q{i}", "a", f"row {i}") for i in range(300)]

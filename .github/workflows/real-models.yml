@@ -71,4 +71,5 @@ jobs:
         env:
           STEPS: ${{ matrix.run.steps }}
           COMPARE: ${{ matrix.run.compare }}
+          PERISCOPE_ENGINE: ${{ matrix.run.engine }}
         run: python tests/real_models.py ${{ matrix.run.models }}

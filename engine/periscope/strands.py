@@ -560,11 +560,12 @@ def target_logprob(model, ids: list[int], start: int, grad: bool) -> tuple[torch
 def out_of_memory(e: BaseException) -> bool:
     """Did this fail because the memory was full? Every device says it in its own words, the Mac's GPU in two ways:
     "MPS backend out of memory" when PyTorch can't get any more, and "Insufficient Memory (…OutOfMemory)" when Metal gives up on
-    work it had taken already."""
+    work it had taken already. (Metal gives up in other words too when the memory is so full that the GPU waits for the drive:
+    "GPU Hang", "Timeout", "Innocent Victim". Less at a time and less kept there is what helps then as well.)"""
     if isinstance(e, (MemoryError, getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError))):
         return True
     said = str(e).lower().replace(" ", "")
-    return isinstance(e, RuntimeError) and any(w in said for w in ("outofmemory", "insufficientmemory", "notenoughmemory",
+    return isinstance(e, RuntimeError) and any(w in said for w in ("outofmemory", "insufficientmemory", "notenoughmemory", "commandbuffercallbackerror",
                                                                    "allocatememory"))
 
 
@@ -729,27 +730,35 @@ def saliency(model, tok, arch, examples: list[dict], max_len: int = 384, n: int 
 
 
 def pick_targets(sal: dict[str, float], model, layers: str | int = "auto") -> list[str]:
-    """The projections to train: the ones the probe ranks highest. `layers`: how many ("auto": two thirds of the model's
-    layers), or "all". Where several matrices of a mixer are candidates, whole layers are ranked and all of theirs taken."""
+    """The projections to train, whole layers of them: "auto", the last two thirds of the layers; "probe", the two thirds that the probe
+    ranks highest; a number, so many of the highest; "all".
+
+    The probe likes the first layers best, since everything after them hangs on them. That is why it isn't asked by default. Twelve
+    facts on Qwen3 0.6B and SmolLM2 135M, right of 16 new questions / kept of 22 and 21 old ones / drift of an everyday chat:
+        the last two thirds     14, 18, 0.15      13, 18, 0.97
+        the probe's layers      13, 18, 0.35      12, 16, 1.35
+        single matrices by it   12, 18, 0.39      12, 16, 1.50
+        all layers              13, 16, 0.27      12, 15, 1.01
+    And the way back ends at the first layer that learns, so a step took 16 s instead of 21 (Qwen3)."""
     if layers == "all":
         return _by_layer(sal)
-    general = hasattr(model, "lora_targets")
-    reads = set(sal) & (set(candidate_targets(model, "mixer")) - set(candidate_targets(model))) if general else \
-        {n for n in sal if n.split(".")[2] in INPUTS}
-    if reads:
-        by: dict[int, list[str]] = {}
-        for n in sal:
-            by.setdefault(int(n.split(".")[1]), []).append(n)
-        k = int(layers) if str(layers).isdigit() else round(len(by) * 2 / 3)
-        best = sorted(by, key=lambda l: -sum(sal[n] for n in by[l]))[: max(1, k)]
-        return [n for l in sorted(best) for n in sorted(by[l])]
-    ranked = sorted(sal, key=lambda k: -sal[k])
-    if isinstance(layers, int) or (isinstance(layers, str) and layers.isdigit()):
-        k = max(1, int(layers))
-    else:
-        many = len({model.block(l) for l in range(model.L)}) if general else model.L        # (some layers may run again)
-        k = max(2, min(len(ranked), round(many * 2 / 3)))
-    return _by_layer(ranked[:k])
+    by: dict[int, list[str]] = {}
+    for n in _by_layer(sal):
+        by.setdefault(int(n.split(".")[1]), []).append(n)
+    k = min(len(by), max(1, int(layers) if str(layers).isdigit() else round(len(by) * 2 / 3)))
+    best = sorted(by)[-k:] if layers == "auto" else sorted(sorted(by, key=lambda l: -sum(sal[n] for n in by[l]))[:k])
+    return [n for l in best for n in by[l]]
+
+
+def likely_targets(model, what, layers) -> list[str]:
+    """The projections that will be trained, before the probe has spoken: all of them, where it is asked."""
+    return pick_targets(dict.fromkeys(candidate_targets(model, what), 1.0), model, "auto" if layers in ("auto", None) else "all")
+
+
+def way_back(model, names: list[str]) -> int:
+    """How many layers a pass goes back through: down to the first one that learns. (Some models run some of their layers again.)"""
+    first = {int(n.split(".")[1]) for n in names}
+    return model.L - next((l for l in range(model.L) if (model.block(l) if hasattr(model, "block") else l) in first), model.L)
 
 
 @torch.no_grad()
@@ -862,7 +871,7 @@ def defaults(model, n: int, preset: str | None = None) -> dict:
     """How a strand is trained when nobody says otherwise, on `n` examples. `preset`: one of PRESETS."""
     if preset not in (None, "", *PRESETS):
         raise ValueError(f"There is no preset “{preset}”: take {', '.join(PRESETS)}.")
-    return {"rank": 16, "alpha": None, "lr": 1e-3, "beta": 0.1, "steps": None, "rounds": 3, "least": 60, "most": 300, "batch": None,
+    return {"rank": 16, "alpha": None, "lr": 5e-4, "beta": 0.1, "steps": None, "rounds": 3, "least": 60, "most": 300, "batch": None,
             "warmup": None, "final_lr": 0.1, "hold_out": 0.1, "eval_every": None, "patience": 3, "targets": "output", "layers": "auto",
             "enough": 0.1, "own": None, **PRESETS.get(preset or "balanced", {})}
 
@@ -870,7 +879,7 @@ def defaults(model, n: int, preset: str | None = None) -> dict:
 # "quick": to see in a third of the time whether something can be learned at all; "thorough": where balanced didn't learn enough.
 PRESETS = {"quick": {"rank": 8, "enough": 0.3, "rounds": 1, "least": 30, "most": 100, "hold_out": 0.0},
            "balanced": {},
-           "thorough": {"rank": 32, "targets": "all", "layers": "all", "lr": 3e-4, "enough": 0.05, "rounds": 6, "least": 120, "most": 1000}}
+           "thorough": {"rank": 32, "targets": "all", "layers": "all", "lr": 2e-4, "enough": 0.05, "rounds": 6, "least": 120, "most": 1000}}
 
 
 def settings(model, sizes: list[int], cfg: dict | None = None, most: int | None = None, examples: list[dict] = ()) -> dict:
@@ -927,14 +936,8 @@ def tokens_at_once(model, grad: bool = True, longest: int | None = None, targets
     other: graph/general.py). targets: what is trained; the layers below the first of them keep nothing."""
     if not getattr(model, "big", False):
         return math.inf
-    layers = model.L if grad else 0
-    if not hasattr(model, "lora_targets"):
-        n = model.batch_tokens(layers)
-    else:
-        if grad and targets:
-            first = {int(n.split(".")[1]) for n in targets}
-            layers -= next((l for l in range(model.L) if model.block(l) in first), 0)
-        n = model.batch_tokens(layers, longest) if grad else model.batch_tokens()
+    layers = 0 if not grad else way_back(model, targets) if targets else model.L
+    n = model.batch_tokens(layers, longest) if grad and hasattr(model, "lora_targets") else model.batch_tokens(layers)
     if model.device.type == "mps":
         n *= MAC
     return max(1, min(n, (getattr(model, "ran_out", None) or {}).get(grad, math.inf)))
@@ -1550,9 +1553,14 @@ def examine(model, tok, arch: str, examples: list[dict], held: list[dict] = (), 
             "documents": bool(enc and enc[0][0]["kind"] == "doc"), "answers": out}
 
 
+# Four short texts (300 words) on SmolLM2 135M: after 60 steps it could write on all four, and answered one of six questions about them.
+WORDING = "Questions about them it may still answer wrongly: to teach what they say, make questions and answers from them."
+
+
 def judge(report: dict, exam: dict, cfg: dict | None = None) -> dict:
     """Put what `examine` found into the report of a training: "learned" (it gives at least half of what it was asked; of a set too large
-    to know by heart, it may also do clearly better on what it never saw), "remembers", "held_out_right", "advice" where it is too little, and all of it in the text."""
+    to know by heart, it may also do clearly better on what it never saw), "remembers", "held_out_right", "advice" where it is too
+    little, and all of it in the text."""
     asked, right, h = exam["asked"], exam["right"], report.get("held_loss")
     over = bool(h and h["after"] < 0.9 * h["before"] and report["examples"] >= 200)
     report.update(checked=True, remembers=exam["remembers"], held_out_right=exam["held_out"], answers=exam["answers"],
@@ -1562,6 +1570,8 @@ def judge(report: dict, exam: dict, cfg: dict | None = None) -> dict:
     text = [report["text"], what[0].upper() + what[1:] + "."]
     if exam["held_out"]:
         text.append(f"Of {exam['held_asked']} it wasn't trained on: {exam['held_right']}.")
+    if exam["documents"]:
+        text.append("That is their wording. " + WORDING)
     low = asked and right < 0.75 * asked
     if low and report["fell"]:
         n, ended, tips = report["examples"], report["ended"], []
@@ -1592,39 +1602,52 @@ OWN, OWN_WORDS = 24, 10     # how many questions are asked, and how much of each
 ASKING = re.compile(r"\b(what|who|where|when|which|how|is|are|does|do|the|tell|name|why)\b", re.I)
 
 
-def shared_words(questions: list[str]) -> set[str]:
-    """The telling words that a quarter of the questions have in common, and at least three: what a set of facts is about. A style, or
-    the everyday talk of a chat, has none."""
-    seen: dict[str, int] = {}
-    for q in questions:
-        for w in _telling(q):
-            seen[w] = seen.get(w, 0) + 1
-    return {w for w, n in seen.items() if n >= max(3, 0.25 * len(questions))}
+def shared_words(questions: list[str]) -> tuple[set[str], set[str]]:
+    """What a set of facts is about: (the names that come back in two questions or more, the longer words that a quarter of them have
+    in common). Empty unless they are in half of all the questions: a way of answering, or everyday talk, isn't about anything."""
+    seen, names, has, all_words = {}, {}, [], [re.findall(r"[^\W_]+", q) for q in questions]
+    for q, words in zip(questions, all_words):
+        big = {w.lower() for w in words[1:] if w[0].isupper() or w[0].isdigit() and len(w) > 2}
+        has.append(_telling(q))
+        for w in has[-1]:
+            seen[w], names[w] = seen.get(w, 0) + 1, names.get(w, 0) + (w in big)
+    called = {w for w, n in seen.items() if n >= 2 and names[w] >= n / 2}
+    other = {w for w, n in seen.items() if n >= max(3, 0.25 * len(questions)) and len(w) > 4} - called
+    for name in called:                                             # "Orlo kettle": what always follows a name belongs to it
+        next_ = [ws[i + 1].lower() if i + 1 < len(ws) else "" for ws in all_words for i, w in enumerate(ws) if w.lower() == name]
+        if len(next_) > 1 and len(set(next_)) == 1:
+            other |= {next_[0]} & set(seen) - called
+    return (called, other) if sum(1 for ws in has if ws & (called | other)) >= 0.5 * max(1, len(questions)) else (set(), set())
 
 
 def own_questions(examples: list[dict], n: int = OWN, always: bool = False) -> list[str]:
     """What to ask the model before it is trained on these examples, so that it goes on saying it. Taught twelve times that a Quillon
-    has seven legs and is orange, a small model says so of dogs and of the sky. So half of the questions are the taught ones asked about
-    something else ("How many legs does a horse have?"), the others are everyday ones. None where the examples aren't about anything
-    in particular, unless `always`: there it is a way of answering that is learned, and the old one would be in its way."""
+    has seven legs and is orange, a small model says so of dogs and of the sky. So up to half of the questions are the taught ones asked
+    about something else than their name ("How many legs does a horse have?"), the others are everyday ones. None where the examples
+    aren't about anything in particular, unless `always`: there it is a way of answering that is learned, and the old one would be in
+    its way."""
     asked = list(dict.fromkeys(_question(x) for x in examples if x["kind"] == "chat"))
-    about = shared_words(asked)
-    if not about and any(x["kind"] == "chat" for x in examples) and not always:
+    names, other = shared_words(asked)
+    if not names | other and any(x["kind"] == "chat" for x in examples) and not always:
         return []
     alike = []
-    for i, q in enumerate(q for q in asked if about and len(q) < 200 and len(ASKING.findall(q)) >= 1):
-        parts, out, put = re.split(r"([^\W_]+)", q), [], False
-        for w in parts:
-            if w.lower() in about:
-                if not put:
-                    noun, before = OTHERS[i % len(OTHERS)], "".join(out).split()
-                    out.append(noun if before and before[-1].lower() in ("a", "an", "the", "my", "your", "our") else "a " + noun)
-                put = True
-            elif not (put and w.isspace() and out and out[-1].endswith(" ")):
+    for i, q in enumerate(q for q in asked if names and len(q) < 200 and ASKING.search(q)):
+        parts, out, put = re.split(r"([^\W_]+)", q), [], 0
+        while parts:
+            w = parts.pop(0)
+            if w.lower() not in names:
                 out.append(w)
+                continue
+            while len(parts) > 1 and parts[0].isspace() and parts[1].lower() in names | other:      # "the Quillon robot"
+                del parts[:2]
+            if put == 0 and out and out[-1].isspace() and len(out) > 1 and out[-2].lower() in other:      # "the robot Quillon"
+                del out[-2:]
+            noun, before = OTHERS[i % len(OTHERS)], "".join(out).lower().split()[-3:]
+            out.append(noun if {"a", "an", "the", "my", "your", "our"} & set(before) else ("the " if put else "a ") + noun)
+            put += 1
         if put and (text := " ".join("".join(out).split()).replace(" ?", "?").replace(" .", ".")) not in alike:
             alike.append(text)
-    alike = alike[:: max(1, -(-len(alike) // (n // 2)))]
+    alike = [alike[i] for i in sorted(np.random.default_rng(0).permutation(len(alike))[:n // 2])]
     return (alike + [q for q in EVERYDAY if q not in alike])[:n]
 
 
@@ -1958,7 +1981,7 @@ def read_pdfs(paths: list[str], reader: dict | None, use_vision: bool = True, qa
             pages.append((path, no, png, text))
     total = max(1, len(pages))
     for i, (path, no, png, text) in enumerate(pages):
-        src = f"{Path(path).name} p.{no}"
+        src = f"{Path(path).name} p.{no}"          # (kept here: a file's name can say as much as what is in it, so the reader isn't told)
         page_text = text.strip()
         how = "text layer"
         if reader and use_vision:
@@ -1975,7 +1998,7 @@ def read_pdfs(paths: list[str], reader: dict | None, use_vision: bool = True, qa
             if reader and qa_per_page > 0:
                 try:
                     qa = parse_qa(chat_completion(reader, [{"role": "user", "content": MAKE_QA.format(
-                        n=qa_per_page, source=src, text=page_text[:6000])}], max_tokens=1500))
+                        n=qa_per_page, source="a document", text=page_text[:6000])}], max_tokens=1500))
                     items += [{"kind": "qa", **x, "source": src} for x in qa]
                 except Exception as e:  # noqa: BLE001
                     log(f"question writing failed on {src}: {e}")

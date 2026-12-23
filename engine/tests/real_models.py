@@ -180,6 +180,17 @@ def compare(path: Path) -> bool:
     return apart[names[2], names[0]] < 2 * noise and own < 0.03             # Qwen3.5 and Granite in memory: their weights to 8 bits)
 
 
+def opened(name: str, path) -> dict:
+    t = time.time()
+    call("/load", {"name": name, "path": str(path)})
+    while (s := call("/status"))["state"] == "loading":
+        time.sleep(1)
+    print(f"  open: {s['state']} in {time.time() - t:.0f} s: {s.get('msg')}\n  {s.get('plan_text')}", flush=True)
+    if s["state"] != "ready":
+        raise RuntimeError(f"{path} didn't open: {s.get('error') or s.get('msg')}")
+    return s
+
+
 def one(spec: str, folder: Path) -> bool:
     print(f"\n===== {spec}", flush=True)
     paths = download(spec, folder)
@@ -205,13 +216,7 @@ def one(spec: str, folder: Path) -> bool:
                 break
             except OSError:
                 time.sleep(.5)
-        t = time.time()
-        call("/load", {"name": name, "path": str(paths[0])})
-        while (s := call("/status"))["state"] == "loading":
-            time.sleep(1)
-        print(f"  open: {s['state']} in {time.time() - t:.0f} s: {s.get('msg')}\n  {s.get('plan_text')}", flush=True)
-        if s["state"] != "ready":
-            return False
+        s = opened(name, paths[0])
         struct = call("/structure")
         print(f"  engine {struct.get('engine') or 'own'}, {struct.get('arch')}, {len(struct.get('layers') or [])} layers; measured: "
               f"{json.dumps(s.get('speed') or (s.get('plan') or {}).get('measured'))}", flush=True)
@@ -238,6 +243,14 @@ def one(spec: str, folder: Path) -> bool:
             print(f"  right answers: {knew} of {len(ASK)} before, {knows} after; adapter {made.get('path')} "
                   f"({os.path.getsize(made['path']) / 1e6:.1f} MB)", flush=True)
             good &= knows == len(ASK) or bool(steps)
+            if os.environ.get("SAVE") or paths[0].stat().st_size < 5e9:
+                t = time.time()
+                made = job(call(f"/strands/{x['result']['id']}/adapter", {"name": "quillon", "form": "full", "quant": os.environ.get("SAVE", "Q4_K_M")}))["result"]
+                print(f"  saved as a model of its own in {time.time() - t:.0f} s: {made['path']} ({made['bytes'] / 1e9:.2f} GB)", flush=True)
+                opened("quillon", made["path"])
+                alone = sum(w in ask("quillon", q).lower() for q, w in ASK)
+                print(f"  right answers of that model: {alone} of {len(ASK)}", flush=True)
+                good &= alone >= knows - 1                   # (what was learned is rounded once more in it)
         return good
     finally:
         over.set()
