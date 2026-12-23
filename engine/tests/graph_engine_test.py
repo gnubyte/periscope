@@ -494,10 +494,13 @@ class Picker(Env):
             low, high = m["tokens_per_second"]
             self.assertTrue(0 < low <= high)
         self.assertEqual(rows["gpt-oss"]["family"]["name"], "GPT OSS")
-        for arch in ("gemma3", "granitemoe"):                         # these are held in memory whole, as ever
-            m = rows[arch]
-            self.assertEqual((m["supported"], m["big"], m["fits"], m["tokens_per_second"], m["plan_text"]), (True, False, None, None, None))
-            self.assertEqual(m["family"], engine_module.FAMILY[arch])
+        for own in ("", "own"):                                         # these can be held in memory whole too, with their own code
+            with mock.patch.dict(os.environ, {"PERISCOPE_ENGINE": own}):
+                rows = self.rows()
+            for arch in ("gemma3", "granitemoe"):
+                m = rows[arch]
+                self.assertEqual((m["supported"], m["big"], bool(m["fits"]), bool(m["tokens_per_second"]), bool(m["plan_text"])), (True, *[not own] * 4))
+                self.assertEqual(m["family"], engine_module.FAMILY[arch])
         json.dumps(rows, allow_nan=False)
 
     def test_everything_on_the_general_engine(self):
@@ -617,7 +620,8 @@ class Opening(Env):
         held = big.Loading.files(self)
         self.assertFalse(held & {"lost.gguf", "llama-dense.gguf", "mamba-dense.gguf"}, held)
         old.write(self.dir / "gemma3.gguf", "gemma3")
-        self.load(self.dir / "gemma3.gguf")
+        with mock.patch.dict(os.environ, {"PERISCOPE_ENGINE": "own"}):
+            self.load(self.dir / "gemma3.gguf")
         self.assertEqual((helpers(), self.get("/structure")["big"]), (0, False))
         self.load(a)
         self.assertEqual(self.get("/structure")["engine"], "graph")
@@ -653,6 +657,9 @@ class Opening(Env):
         """Gemma 3 with another way of telling places apart: its own code can't, so the general engine opens it."""
         path = self.dir / "plain.gguf"
         old.write(path, "gemma3")
+        own = mock.patch.dict(os.environ, {"PERISCOPE_ENGINE": "own"})
+        own.start()
+        self.addCleanup(own.stop)
         self.load(path)
         plain = self.get("/structure")
         self.assertNotIn("engine", plain)
@@ -987,6 +994,9 @@ class Parts(Env):
         """What was found with other parts than this engine shows is not used."""
         path = self.dir / "both.gguf"
         old.write(path, "gemma3")
+        own = mock.patch.dict(os.environ, {"PERISCOPE_ENGINE": "own"})
+        own.start()
+        self.addCleanup(own.stop)
         self.load(path)
         self.job("/labels/run")                             # (its 64 neurons are no 24 equal clusters: some are left over)
         self.assertTrue(self.get("/structure")["labels"])
@@ -1001,6 +1011,29 @@ class Parts(Env):
         self.load(path)
         self.assertIsNone(self.get("/structure")["labels"])
         self.post("/trace", {"prompt": "Hi", "max_new": 1})
+
+    def test_a_project_stays_with_the_engine_it_was_made_with(self):
+        """Gemma 3 opens in the general engine. Where somebody froze "group 5 of layer 3" with the code of its own, that would be another
+        group here, so there it goes on with that. What Periscope found by itself is made anew."""
+        path = self.dir / "mine.gguf"
+        old.write(path, "gemma3")
+        engine = lambda: self.get("/structure").get("engine")                                                            # noqa: E731
+        with mock.patch.dict(os.environ, {"PERISCOPE_ENGINE": "own"}):
+            self.load(path)
+            self.job("/labels/run")
+        self.load(path)
+        self.assertEqual((engine(), self.get("/structure")["labels"]), ("graph", None))
+        file = server.E.proj_dir() / "project.json"
+        for made, want in (({"frozen": {"L3.G2": {"mode": "zero"}}}, None), ({"modules": {"mine": {"components": ["L3.G2"]}}, "engine": "own"}, None),
+                           ({"frozen": {"L3.G2": {"mode": "zero"}}, "engine": "graph"}, "graph"),
+                           ({"frozen": {"L3.H1": {"mode": "zero"}, "layer:2": {}}, "symbols": {"talks": "L1.H0"}}, "graph")):
+            file.write_text(json.dumps(made))                                    # (the first is from before the engine was written down)
+            said = self.load(path)["msg"]
+            self.assertEqual((engine(), "older engine" in said), (want, want is None), made)
+            self.post("/trace", {"prompt": "Hi", "max_new": 1})
+        with mock.patch.object(engine_module.GraphModel, "__init__", side_effect=RuntimeError("llama.cpp can't open it.")):
+            self.load(path)                                                       # and where the general one can't
+        self.assertIsNone(engine())
 
     def test_very_many_parts(self):
         self.load(self.model("gpt-oss-moe"))

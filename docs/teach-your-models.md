@@ -330,9 +330,8 @@ python -m periscope.packs compile godot-4 --model ~/models/qwen3.5-4b.gguf
 python -m periscope.packs promote godot-4 --model ~/models/qwen3.5-4b.gguf --to qwen3.5-godot
 ```
 
-`promote` merges the delta into the weights and exports a new GGUF registered with Ollama (`--no-register` for the
-file only). That is for Qwen 3.5, Gemma 3 and Granite MoE models that fit in memory. For every other model it writes the
-strand as a llama.cpp LoRA adapter, with the llama-server command that loads it. It refuses when the compile's scorecard said it didn't help, unless `--force`. Your original model file
+`promote` writes the strand as a llama.cpp LoRA adapter, with the llama-server command that loads it. With `--form full` it merges
+the delta into the weights and exports a new GGUF registered with Ollama (`--no-register` for the file only). It refuses when the compile's scorecard said it didn't help, unless `--force`. Your original model file
 is never changed. For several packs at once, and to keep the recipe for the next base model, use a variant
 (section 7): it trains every pack in together as one strand.
 
@@ -351,8 +350,7 @@ python -m periscope.packs variant inspect ~/models/Llama-3.1-8B-Instruct-Q4_K_M.
 
 | Model | What a variant of it is |
 |---|---|
-| Qwen 3.5, Gemma 3, Granite MoE (one `.gguf` that fits in memory at 1 byte a weight) | **compile**: the packs are trained into the weights together, scored against the base, and merged into a new GGUF only if the scorecard says it helped |
-| Every other text model llama.cpp opens (Llama, Mistral, Qwen 3, DeepSeek, gpt-oss, Mamba…), any quantization, any size, one file or split | **local-lora**: the packs are trained in together on this computer, tested against the base, and kept as an adapter next to the untouched file only if they helped. Also **retrieval**: no training; Vision puts the packs' confirmed facts in front of the model in every chat, and Periscope scores closed-book against retrieval |
+| Every text model llama.cpp opens (Gemma, Qwen, Llama, Mistral, DeepSeek, gpt-oss, Mamba…), any quantization, any size, one file or split | **local-lora**: the packs are trained in together on this computer, tested against the base, and kept as an adapter next to the untouched file only if they helped (or as a whole new GGUF: `--full-copy`). Also **retrieval**: no training; Vision puts the packs' confirmed facts in front of the model in every chat, and Periscope scores closed-book against retrieval |
 | Qwen4 35B-A3B and GLM-5.3-Flash | the same two, and **external-lora**: trained on another machine (Qwen4 on your Spark with Unsloth, on the GGUF you serve; GLM on rented GPUs, then merged, requantized to EXL3 and served on one Spark) |
 | Files Periscope can't open (it says why). `.safetensors`-only downloads: make a `.gguf` of them first, on the app's page *Get a model* | **retrieval** only, with whatever serves the model |
 
@@ -695,8 +693,8 @@ The file formats are in [knowledge-packs.md](knowledge-packs.md).
   Qwen4's and GLM's architectures (split files included), reading and training steps on tiny random models of 150 more, the benchmark and the adapter evaluation against
   stand-in model servers, and the LoRA plumbing end to end on a tiny model on CPU with a real llama.cpp build
   (training, conversion, fusing, serving with `--lora`, toggling, merging).
-- **Not run anywhere yet**: a real download of any model but Qwen 3.5, Gemma 3 and Granite MoE ones (so every time given
-  is an estimate, and nobody knows how much an adapter helps), a MacBook Pro with one, a DGX Spark, the real Unsloth, exllamav3 conversion,
+- **Not run anywhere yet**: a build with whole packs on a real download (a dozen facts were taught to six of them, Qwen4 included; how much
+  a pack's adapter helps, nobody knows), a MacBook Pro, a DGX Spark, the real Unsloth, exllamav3 conversion,
   TensorFold, and the real Hugging Face, Together and Fireworks services or a rented box. Every guide labels each step
   with where it was checked ([private-lora.md](private-lora.md#what-was-checked-and-what-wasnt),
   [cloud-training.md](cloud-training.md#what-was-checked-and-what-wasnt)).

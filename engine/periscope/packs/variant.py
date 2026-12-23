@@ -3442,6 +3442,7 @@ def rebuild(engine, slug: str, new_model_path=None, register: bool | None = None
     default the recipe's server URL; its served model name is kept only for the same file or an identical copy (a
     name such as "qwen4-35b-a3b" names the old model: scoring the new file under it would score the wrong model), and
     a note says when it was dropped."""
+    from ..engine import IN_MEMORY
     say = _sayer(log, job)
     store = _store(store)
     recipe = get_variant(store, slug)
@@ -3469,6 +3470,8 @@ def rebuild(engine, slug: str, new_model_path=None, register: bool | None = None
         dropped.append(f"the served model name {old_target['model']!r} named the old base, so scoring commands for "
                        f"{new['name']} use its own name; pass --target-model with the name your server serves it under")
         say(dropped[-1])
+    if full_copy is None and method is None and recipe.get("method") == "compile" and new["arch"] in IN_MEMORY and LOCAL in new["methods"]:
+        full_copy = True                       # it was built into the weights, a model file of its own: that is what is wanted again
     full_copy = recipe.get("full_copy") if full_copy is None else full_copy
     if register is None and (recipe.get("method") == "compile" or recipe.get("full_copy")):
         register = recipe.get("register")      # a retrieval recipe's "register" was never used: decide afresh

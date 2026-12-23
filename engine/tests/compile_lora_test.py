@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -68,6 +69,9 @@ class CompileTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         torch.set_num_threads(1)                 # the models are tiny: on a busy computer threads mostly wait for each other
+        own = mock.patch.dict(os.environ, {"PERISCOPE_ENGINE": "own"})       # built into the weights: how families held in memory whole are made
+        own.start()
+        cls.addClassCleanup(own.stop)
         cls.tmp = Path(tempfile.mkdtemp(prefix="periscope-compile-"))
         os.environ["KNOWLEDGE_PACKS"] = str(cls.tmp / "packs")
         cls.model = write_tiny_gemma(str(cls.tmp / "tiny.gguf"), name="tiny-compile")

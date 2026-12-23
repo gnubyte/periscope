@@ -1,3 +1,10 @@
 [
-  {"os": "macos-15", "models": "ai/gemma3:1b-q4_K_M ai/qwen3:0.6b-q4_K_M", "minutes": 60, "compare": 0, "engine": "graph"}
+  {"os": "macos-15", "models": "ai/gemma3:1b-q4_K_M ai/qwen3.5:0.8b-q4_K_M ai/granite-4.0-h-tiny:7B-Q4_K_M ai/ministral3:3B-Q4_K_M", "minutes": 240},
+  {"os": "macos-15", "models": "ai/mistral:7B-Q4_K_M ai/llama3.1:8B-Q4_K_M", "minutes": 330, "steps": 20},
+  {"os": "macos-15", "models": "ai/gemma3n:e2b-q4_K_M ai/smollm3:Q4_K_M ai/lfm2.5:8b-a1b-q4_K_M", "minutes": 300, "steps": 30},
+  {"os": "macos-15", "models": "ai/gpt-oss:20b-q4_K_M", "minutes": 340, "steps": 12},
+  {"os": "macos-15", "models": "ai/gemma4:26b-a4b-q4_K_M", "minutes": 340, "steps": 12},
+  {"os": "macos-15", "models": "ai/qwen3.6:35b-a3b-q4_K_M", "minutes": 340, "steps": 12},
+  {"os": "macos-15", "models": "ai/glm-4.7-flash:q4_K_M", "minutes": 340, "steps": 12},
+  {"os": "macos-15", "models": "ai/phi4:14B-Q4_K_M", "minutes": 340, "steps": 4}
 ]

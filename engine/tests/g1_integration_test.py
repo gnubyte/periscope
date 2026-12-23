@@ -1003,6 +1003,12 @@ class GodotTest(Env):
 
 
 class VariantTest(Env):
+    def setUp(self):
+        super().setUp()
+        own = mock.patch.dict(os.environ, {"PERISCOPE_ENGINE": "own"})       # (built into the weights)
+        own.start()
+        self.addCleanup(own.stop)
+
     def test_cli_inspect_and_plan(self):
         taste_pack(self.store)
         info = self.cli_json("variant", "inspect", self.tiny)

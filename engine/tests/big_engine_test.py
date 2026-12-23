@@ -1236,6 +1236,10 @@ class AnOlderFamily(Env):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        if not GRAPH:
+            own = mock.patch.dict(os.environ, {"PERISCOPE_ENGINE": "own"})
+            own.start()
+            cls.addClassCleanup(own.stop)
         path = cls.dir / "models" / "gemma.gguf"
         write_tiny_gemma(str(path))
         cls.load(path)

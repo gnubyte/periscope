@@ -79,20 +79,25 @@ Periscope to see inside it.
   Periscope gives llama.cpp's own numbers for all of them, whole, word by word and in different quantizations, on a
   processor and on the GPU of a small Mac. RWKV and a few others were checked on small files of our own, because llama.cpp
   makes none.
-- **Not checked:** a real download of any size, except of the first three families below; a MacBook Pro; a Windows
-  computer; and how good training makes a real model. If the first answer of a model looks wrong and llama.cpp's
-  doesn't, that is worth an issue.
+- **Checked on real downloads**, on a Mac with an M1 and 7 GB of memory (GitHub's) and on Linux: Gemma 3 1B, Qwen3 0.6B, Llama 3.2 1B,
+  Qwen 3.5 0.8B, SmolLM2 360M, Qwen4 35B-A3B (35 GB) and GLM-5.3-Flash (93 GB) open, answer and can be looked into. Twelve examples about
+  an invented robot were taught to them. The first four answered every question about it right afterwards, also as a copy in Q4_K_M
+  saved from it, after two to four minutes of teaching. SmolLM2 got half of them right, and Qwen4, stopped after 12 steps (an hour and
+  a half), two of three.
+- **Not checked:** a MacBook Pro, most other real downloads, and how good training makes a model at more than a few facts. If the first
+  answer of a model looks wrong and llama.cpp's doesn't, that is worth an issue.
 
 ### Families with their own code
 
-Five families run on code written for each of them, which is faster for small models and has been used longer. For
-the first three that is the case when the model fits in memory at 1 byte a weight; otherwise they run like any other
-model.
+Qwen4 and GLM-5.3 run on code written for each of them. Qwen 3.5, Gemma 3 and Granite MoE have such code too, which is older than the
+general engine. They run on the general engine now: on a small Mac it teaches them more than ten times faster and takes less memory.
+The older code writes answers a little faster on a Mac. It still opens a model when the graph helper isn't built, when groups of
+neurons are named, frozen or saved in a project that was made with it, and with `PERISCOPE_ENGINE=own`.
 
 | Family | Example | Kind | What you can see |
 |---|---|---|---|
-| Qwen 3.5 | `qwen3.5:4b` | hybrid: DeltaNet "running summary" layers + full attention every 4th layer | heads, 24 neuron clusters per layer |
-| Gemma 3 | `gemma3:1b` | dense: sliding-window layers + a global layer every 6th | heads, 24 neuron clusters per layer |
+| Qwen 3.5 | `qwen3.5:4b` | hybrid: DeltaNet "running summary" layers + full attention every 4th layer | heads, groups of neurons |
+| Gemma 3 | `gemma3:1b` | dense: sliding-window layers + a global layer every 6th | heads, groups of neurons |
 | Granite MoE | `granite3.1-moe:1b` | mixture of experts: 32 experts per layer, the router picks 8 per word | heads, every expert, which experts each word was routed to |
 | Qwen4 | `Qwen4-35B-A3B` GGUF | mixture of experts, with DeltaNet summary layers and full attention every 4th | heads, every expert, routing |
 | GLM-5.3 | `GLM-5.3-Flash` GGUF | mixture of experts (320B weights, 288 experts per layer), with summary layers and attention every 4th | heads, every expert, routing |
@@ -120,7 +125,7 @@ Periscope asks llama.cpp what the model computes, step by step, without loading 
 itself in PyTorch with the weights from the file. That is why it needs no code of its own for each kind of model, and why
 every head, neuron and expert can be watched and changed on the way.
 
-For the first three families above, greedy output matches Ollama token for token on the test prompts. On Granite, where a near-tie can flip, Periscope's full-precision log-probabilities equal the ones Ollama reports (0.6259 vs 0.3739 at the divergence point); the int8 weights it runs with can flip such near-ties.
+The code written for the first three families was checked against Ollama: greedy output matches it token for token on the test prompts. On Granite, where a near-tie can flip, full-precision log-probabilities equal the ones Ollama reports (0.6259 vs 0.3739 at the divergence point); the int8 weights that code runs with can flip such near-ties.
 
 ```
 app/      Electron shell + UI (renderer/)
@@ -312,10 +317,9 @@ the chat's model proposing what to keep. Periscope turns packs into tested, perm
    one, and hours on one that is read from the drive ([for Qwen4 and GLM-5.3-Flash](#qwen4-and-glm-53-flash-on-a-macbook-pro)); you
    are told how long first. (On that endpoint a model that can think first does so when the request has
    `"chat_template_kwargs": {"enable_thinking": true}`; its thoughts come apart from the answer, as `reasoning_content`.)
-5. **Promote.** For small Qwen 3.5, Gemma 3 and Granite MoE models the strand is merged into the weights and exported as a
-   new GGUF, registered with Ollama where that is installed. The exported file alone carries the change (`engine/tests/compile_lora_test.py`
-   reloads it fresh and checks). For every other model it becomes an adapter file, which llama-server loads next to the
-   model you have.
+5. **Promote.** The strand becomes an adapter file, which llama-server loads next to the model you have, or it is merged into the
+   weights and exported as a new GGUF (`--form full`), registered with Ollama where that is installed. That file alone carries the
+   change (`engine/tests/compile_lora_test.py` reloads it fresh and checks).
 
 Fingerprints (`packs/fingerprint.py`) decide when a compiled artefact can be reused: identical checkpoint or another
 quantization of the same base, yes; anything else, re-compile from the pack. For Qwen4 35B-A3B,
@@ -350,9 +354,9 @@ starts from a model file on your disk and makes your own variant of it that writ
    closed-book, with the Godot rules, with your packs' facts, and with both, and Godot judges each one; `score` does
    the same for the packs' questions. If retrieval and the rules close the gap, you need no new weights.
 4. **The variant.** A plan with every command (and, with a teacher, step-by-step instructions written for you; a
-   plan built from your books is only sent to a model on your own machines), then a build: small Qwen 3.5, Gemma 3 and
-   Granite MoE files are trained, scored and merged into a new GGUF only if it helped; every other model is trained
-   and tested here too, and gets an adapter next to the file you have. Retrieval (the packs' facts in every chat, no
+   plan built from your books is only sent to a model on your own machines), then a build: the model is trained and
+   tested here, and gets an adapter next to the file you have only if it helped (or, if you like, a whole new GGUF with
+   it built in). Retrieval (the packs' facts in every chat, no
    training) works for any model as well, and is what to start with when training would take days: a dense model that is
    mostly read from the drive. The recipe is kept, so a newer model file is one rebuild away.
 5. **Or a LoRA from another machine, for Qwen4 and GLM-5.3-Flash.** For when training here takes too long, or you want
@@ -396,13 +400,13 @@ Switch to **Technical** for the original terminology.
 ## Honest limits
 
 - **Which models:** text models that the llama.cpp inside Periscope opens (one fixed version for each release, named in `engine/native/build.py`). Not embedding, reranking, speech or encoder-decoder models, not the picture and sound parts of the others, and not the extra layers some models have for guessing several words at once.
-- **Checked on tiny models only.** Except for Qwen 3.5, Gemma 3 and Granite MoE, no real download has been run by us: see [what has been checked](#what-has-been-checked-and-what-hasnt). Two kinds of models can answer slightly differently from llama.cpp: its CPU build rounds some numbers to 8 bits, so a near-tie between two words can go the other way.
+- **Few real downloads checked.** A handful of real models have been run by us, from 0.3 GB to 93 GB; the other kinds only as tiny models with random weights: see [what has been checked](#what-has-been-checked-and-what-hasnt). Two kinds of models can answer slightly differently from llama.cpp: its CPU build rounds some numbers to 8 bits, so a near-tie between two words can go the other way.
 - **Speed:** Periscope is for looking inside and for training, not for chatting. It is slower than llama.cpp on every model, and a dense model that doesn't fit in memory takes seconds to minutes a word.
 - **Long texts:** looking inside a text takes memory for every pair of words in every head. The engine sets a limit for your computer and the screens show it.
 - **Diffusion models** (Dream, LLaDA) don't write from left to right. They open, and their layers and parts can be looked at, but Periscope asks them for one next word at a time, which isn't how they were made to answer.
-- **Qwen4 and GLM-5.3-Flash:** never run on their real files or on a MacBook Pro; every speed given is an estimate until the model is open and measured. A model that doesn't fit in memory answers slowly (GLM-5.3-Flash on 16 GB: a few words a minute).
+- **Qwen4 and GLM-5.3-Flash:** run on their real files on a small Mac with 7 GB of memory, never on a MacBook Pro; every speed given is an estimate until the model is open and measured. A model that doesn't fit in memory answers slowly (GLM-5.3-Flash on 16 GB: a few words a minute).
 - **Ollama listing:** Periscope also scans Ollama's model folders directly (`~/.ollama/models`, `$OLLAMA_MODELS`, the folder in Ollama's server log, or `$PERISCOPE_MODEL_DIRS`). So models stored on an external drive still open if Ollama started before the drive was mounted. Exporting an edited model back into Ollama (`ollama create`) needs Ollama to see that folder: quit and reopen Ollama.
-- **Model files:** for Qwen 3.5, Gemma 3 and Granite MoE, Periscope takes about 1 byte of memory per weight (it keeps weights as int8 so every one can be read and edited), so a 27B model takes about 30 GB; when that is too much, the file is run piece by piece like any other. All other models stay in their own quantization and run in 16 GB. It can't open `.safetensors` files without making a `.gguf` from them first, nor a Qwen4 GGUF whose n-gram table is in a separate file. Qwen 3.5 files from llama.cpp with more value heads than key heads (the 4B and larger) are read in the order llama.cpp's converter writes; that is tested against llama.cpp on tiny models, not on a real 4B file of its making.
+- **Model files:** models stay in their own quantization, and what doesn't fit in memory is read from the drive, so all of them run in 16 GB. It can't open `.safetensors` files without making a `.gguf` from them first, nor a Qwen4 GGUF whose n-gram table is in a separate file. Qwen 3.5 files from llama.cpp with more value heads than key heads (the 4B and larger) are read in the order llama.cpp's converter writes; that is tested against llama.cpp on tiny models, not on a real 4B file of its making.
 - **Steering strength:** k = 4 is about one typical "topic shift" at that layer. Small models drift fast: at k = 4, Gemma 3 1B answers in Chinese when nudged toward Multilingual.
 - **Cross-architecture transplant:** module weight patches need identical shapes, such as two fine-tunes of the same base. Strands go further: across architectures they re-fit a delta from the evidence they carry, which is retraining, not copying weights.
 - **Fine-tuning** trains an adapter beside the weights, on text. Not possible: the picture and sound parts of a model, all weights at full 16-bit precision, a model from nothing, and learning from rewards (reinforcement learning). A better and a worse answer to the same question can be learned from. More in [docs/fine-tune.md](docs/fine-tune.md#what-isnt-possible).

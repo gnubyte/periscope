@@ -604,10 +604,11 @@ filename-safe (`qwen3.5-godot` → `qwen3-5-godot`; a name that would lose lette
 ```
 
 - `method`:
-  - `compile` for Qwen 3.5, Gemma 3 and Granite MoE files that fit in memory: every pack is trained in together as one strand from the untouched base, base and compiled are scored
+  - `compile` for Qwen 3.5, Gemma 3 and Granite MoE files where Periscope runs them with its older code (`PERISCOPE_ENGINE=own`, or the
+    graph helper isn't built; otherwise it means `local-lora`): every pack is trained in together as one strand from the untouched base, base and compiled are scored
     on the packs' tests, and the result is merged into a new GGUF only when the scorecard's `verdict` says it helped
     (or you force it).
-  - `local-lora`, the default for every other model Periscope opens, in one file or split, whatever this computer's
+  - `local-lora`, the default for every model Periscope opens, in one file or split, whatever this computer's
     memory: trained here in the same way, tested on at most `judge.questions` held-out questions and
     `judge.godot_tasks` Godot tasks, and kept as a llama.cpp LoRA adapter next to the untouched model file.
   - `retrieval` for what Periscope can't open (embedding or speech models, for example), for a model whose training here

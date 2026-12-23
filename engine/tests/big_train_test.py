@@ -147,7 +147,7 @@ class SmallFamilies(unittest.TestCase):
         """The loss curve and the analysis of the code before big models could be trained (recorded from it)."""
         from periscope.engine import Engine
         from tiny_model import write_tiny_gemma
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"PERISCOPE_ENGINE": "own"}):
             E = Engine(d + "/data")
             E.load("t", write_tiny_gemma(d + "/t.gguf", name="t"))
             while E.status["state"] == "loading":

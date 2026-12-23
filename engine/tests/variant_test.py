@@ -142,6 +142,9 @@ class VariantTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         torch.set_num_threads(1)                 # the models are tiny: on a busy computer threads mostly wait for each other
+        own = mock.patch.dict(os.environ, {"PERISCOPE_ENGINE": "own"})       # built into the weights: how families held in memory whole are made
+        own.start()
+        cls.addClassCleanup(own.stop)
         cls.tmp = Path(tempfile.mkdtemp(prefix="periscope-variant-"))
         cls._env = {k: os.environ.get(k) for k in ("PERISCOPE_DATA", "KNOWLEDGE_PACKS")}
         os.environ["PERISCOPE_DATA"] = str(cls.tmp / "data")      # no settings.json: nothing here names a teacher
@@ -659,6 +662,14 @@ class VariantTest(unittest.TestCase):
         self.assertNotEqual(rec["outputs"][0]["gguf"], rec["outputs"][1]["gguf"], "each base keeps its own file")
         self.assertTrue(res2["promoted"], res2["verdict"])
         self.assertTrue(Path(res2["output"]["gguf"]).exists())
+
+        # On the engine every model runs on, which makes an adapter by default: still a model file of its own.
+        with mock.patch.dict(os.environ, {"PERISCOPE_ENGINE": "graph"}), mock.patch.object(V, "build", side_effect=InterruptedError) as made:
+            for more, want in (({}, True), ({"full_copy": False}, False), ({"method": "local-lora"}, False)):
+                with self.assertRaises(InterruptedError):
+                    V.rebuild(E, "tiny-a-taste", self.model_b, store=store, **more)
+                again = made.call_args.args[1]
+                self.assertEqual((again["method"], again["full_copy"]), ("local-lora", want), more)
 
         # The same checkpoint again (a copy of the file): the last strand applies as it is, so nothing is trained.
         copy = str(self.tmp / "tiny-b-copy.gguf")

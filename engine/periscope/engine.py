@@ -39,17 +39,20 @@ from .qwen35 import Qwen35, Recorder, Intervention, pick_device
 from .transformer import Transformer
 from .tokenizer import make_tokenizer
 
-# Five families are written out in Periscope: three are held in memory whole, and two big ones run piece by piece from their
-# file (periscope/big), so a model larger than this computer's memory opens too. Every other model runs on the general
-# engine (periscope/graph), also piece by piece: llama.cpp says what is to be computed. So do these five where the code
-# written for them can't take a file. PERISCOPE_ENGINE=graph: everything runs there.
+# Nearly every model runs on the general engine (periscope/graph): llama.cpp says what is to be computed, and the weights are read
+# piece by piece from the file, so a model larger than this computer's memory opens too. Two big families are written out in Periscope
+# (periscope/big) and run piece by piece as well; where that code can't take a file, the general engine does. PERISCOPE_ENGINE=graph:
+# everything runs there.
 #
-# The three stay with their own code, for teaching too. What one learns there works in llama.cpp just as well, and Apple's GPU has a
-# kernel for their int8 weights; but on a processor alone the general engine is two to three times as fast (one core, own code / general):
-#                      words written a second   400 words read    a step of 8 examples   opening
-#   Gemma 3 270M         1.8 / 6.0               1.6 / 1.4 s         13 / 5 s            5.7 / 2.2 s
-#   Qwen 3.5 0.8B        0.8 / 2.2               12 / 6.1 s          43 / 18 s           18 / 2.4 s
-# and closer to llama.cpp (KL 0.005 to 0.01 instead of 0.021). Not measured on a GPU yet; to change it: `runs_on`.
+# Three small families were written out first, and are held in memory whole, with 8 bits for each weight. They run on the general engine now:
+# it takes half the memory, is closer to llama.cpp (KL 0.005 to 0.01 instead of 0.021), and this is what it takes (own code / general):
+#                                     words written a second   400 words read    teaching                  opening
+#   Gemma 3 270M, one core              1.8 / 6.0               1.6 / 1.4 s       13 / 5 s a step           5.7 / 2.2 s
+#   Qwen 3.5 0.8B, one core             0.8 / 2.2               12 / 6.1 s        43 / 18 s a step          18 / 2.4 s
+#   Gemma 3 1B, the GPU of a small M1   16 / 9                                    12 facts: 64 / 2.4 min
+#   Qwen 3.5 0.8B, the same             15 / 7                                    12 facts: over 40 / 3.7 min
+# Their own code is still there for who hasn't built the general engine's helper, for projects made with it (`_made_with_own`: what they
+# say of a model's parts is about other parts), and with PERISCOPE_ENGINE=own.
 IN_MEMORY = {"qwen35": Qwen35, "gemma3": Transformer, "granitemoe": Transformer}
 BIG = {"qwen4exp": Qwen4Exp, "glm5-next": Glm5Next}
 SUPPORTED_ARCHS = {*IN_MEMORY, *BIG}
@@ -115,14 +118,24 @@ def open_parts(parts: list[str]):
     return GGUFSet(parts, [_open_reader(p) for p in parts]) if len(parts) > 1 else GGUFFile.open(str(parts[0]))
 
 
-def runs_on(arch: str | None, need: float = 0, mem: float = 0) -> str:
+def runs_on(arch: str | None, need: float = 0, mem: float = 0, own: bool = False) -> str:
     """Which code opens a model: "memory" (written out in Periscope, held in memory whole), "big" (written out too, read piece by
-    piece) or "graph" (the general engine). `need`: bytes the whole model takes in memory, `mem`: what this computer has."""
-    if os.environ.get("PERISCOPE_ENGINE") == "graph":
+    piece) or "graph" (the general engine). `need`: bytes the whole model takes in memory, `mem`: what this computer has. `own`: rather
+    the code written for the family, if there is one."""
+    asked = os.environ.get("PERISCOPE_ENGINE")
+    if asked == "graph":
         return "graph"
     if arch in BIG:
         return "big"
-    return "memory" if arch in IN_MEMORY and not (mem and need > 0.8 * mem) else "graph"
+    if arch not in IN_MEMORY or mem and need > 0.8 * mem:
+        return "graph"
+    if not own and asked != "own":
+        try:
+            program()
+            return "graph"
+        except LlamaError:                       # (a source checkout where the helper wasn't built)
+            pass
+    return "memory"
 
 
 # GGUF files (their "general.type") that go with a model and aren't one.
@@ -206,7 +219,15 @@ def put_away(gf):
 
 
 def give_back():
-    """Hand freed memory back to Linux. (glibc keeps it for later, separately for every thread: gigabytes after a while.)"""
+    """Hand freed memory back: PyTorch keeps what the GPU had for later, gigabytes after a training, and glibc does so too, separately
+    for every thread."""
+    try:
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+        elif torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
+    except RuntimeError:                               # (the GPU gave up on something: whoever waits for it is told)
+        pass
     try:
         ctypes.CDLL(None).malloc_trim(0)
     except (AttributeError, OSError, TypeError):       # macOS and Windows do it themselves
@@ -597,8 +618,10 @@ class Engine:
             if (empty := empty_share(gf)) > 0.25:
                 raise Damaged(f"About {empty:.0%} of this model's file is empty: there are only zeros where its weights should be. The "
                               "download was probably broken off. Download it again.")
-            how = runs_on(gf.arch(), info.get("mem_need") or 0, total_memory())
-            if how == "graph" and self.model is not None and (why := llama_says_no(info.get("parts") or path)):
+            need, mine = info.get("mem_need") or 0, self._made_with_own(name, info)
+            how = runs_on(gf.arch(), need, total_memory(), mine)
+            other = "graph" if how != "graph" else "memory" if gf.arch() in IN_MEMORY and need <= 0.8 * total_memory() else None
+            if how == "graph" and self.model is not None and other is None and (why := llama_says_no(info.get("parts") or path)):
                 raise RuntimeError(why)
         except BaseException:
             put_away(gf)
@@ -618,24 +641,29 @@ class Engine:
                 try:
                     note = self._open(gf, how, name, info, log)
                 except Exception as e:  # noqa: BLE001
-                    if how == "graph":
+                    if other is None or isinstance(e, Damaged) and how == "graph":
                         raise
                     # A variant that the code written for this family doesn't have, or more than fits in memory. (What it has
                     # read so far is let go of: the traceback would hold it.)
                     e.__traceback__ = None
-                    print(f"{name}: {str(e).rstrip('.')}. Trying the general engine instead.", flush=True)
+                    print(f"{name}: {str(e).rstrip('.')}. Trying {'the general engine' if other == 'graph' else 'its own code'} instead.", flush=True)
                     try:
-                        program()
+                        if other == "graph":
+                            program()
                     except LlamaError as missing:
                         if isinstance(e, KeyError):
                             raise e from None
                         raise RuntimeError(f"{str(e).rstrip('.')}. {missing}") from e
                     self.status = {"state": "loading", "msg": "Opening it another way", "progress": 0.02}
                     try:
-                        note = self._open(gf, "graph", name, info, log)
+                        note = self._open(gf, other, name, info, log)
                     except Exception as again:  # noqa: BLE001 - what the family's own code said is about this file
                         print(f"{name}: {again}", flush=True)
                         raise (again if isinstance(again, Damaged) else e) from None
+                if how == "memory" and mine and runs_on(gf.arch(), need, total_memory()) == "graph":
+                    rest = ("with the older engine, because groups of its neurons are named, frozen, marked or saved in this project. "
+                            "Without them it opens in the newer one, which teaches many times faster")
+                    note = f"{note}; {rest}" if note else rest
                 if empty > 0.02:
                     rest = f"but about {empty:.0%} of its weights are only zeros: if nobody made them so, the file is damaged"
                     note = f"{note}; {rest}" if note else rest
@@ -845,6 +873,19 @@ class Engine:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
+    def _made_with_own(self, name: str, info: dict) -> bool:
+        """Whether somebody named, froze, marked or saved groups of this model's neurons when the code written for its family ran it. That
+        sorts the neurons of a layer into groups by what they do, where the general engine takes neighbours: "group 5 of layer 3"
+        (L3.G5) is another one. Everything else in a project means the same in both, and what Periscope found is found anew."""
+        path = info.get("path")
+        d = projects.folder(self.data_dir, name, path, bool(path) and info.get("source") not in ("file", None))
+        try:
+            p = json.loads((d / "project.json").read_text())
+            used = json.dumps([p.get(k) for k in ("symbols", "frozen", "breakpoints", "modules")])
+            return p.get("engine", "own") == "own" and bool(re.search(r"\bL\d+\.G\d", used))
+        except (OSError, ValueError, AttributeError):
+            return False
+
     def load_project(self) -> str | None:
         """What was saved for this model: its names, freezes, labels and weight edits. Returns what the user should know."""
         d = self.proj_dir()
@@ -857,6 +898,7 @@ class Engine:
         self.project.setdefault("breakpoints", [])
         self.project.setdefault("edits", [])
         self.project.setdefault("modules", {})
+        self.project["engine"] = "graph" if self.general else "own"
         lp = d / "labels.json"
         self.labels = json.loads(lp.read_text()) if lp.exists() else None
         sp = d / "stats.npz"

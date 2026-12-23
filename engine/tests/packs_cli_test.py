@@ -905,7 +905,13 @@ class CliModelTest(Env):
 
 
 class CompileCliTest(Env):
-    """compile -> promote from the command line on a tiny random model (compile_lora does the work)."""
+    """compile -> promote from the command line on a tiny random model (compile_lora does the work), built into its weights."""
+
+    def setUp(self):
+        super().setUp()
+        own = mock.patch.dict(os.environ, {"PERISCOPE_ENGINE": "own"})
+        own.start()
+        self.addCleanup(own.stop)
 
     def make_pack(self):
         pack = self.store().create("Taste")

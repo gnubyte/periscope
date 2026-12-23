@@ -164,11 +164,13 @@ class HeldInMemory(unittest.TestCase):
 
 
 class tiny:
-    """An Engine with a tiny model of a family that is held in memory."""
+    """An Engine with a tiny model of a family that is held in memory, with the code of its own."""
 
     def __enter__(self):
         from periscope.engine import Engine
         from tiny_model import write_tiny_gemma
+        self.own = patch.dict(os.environ, {"PERISCOPE_ENGINE": "own"})
+        self.own.start()
         self.d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         E = self.E = Engine(self.d.name + "/data")
         E.load("t", write_tiny_gemma(self.d.name + "/t.gguf", name="t"))
@@ -178,6 +180,7 @@ class tiny:
         return E
 
     def __exit__(self, *exc):
+        self.own.stop()
         self.d.cleanup()
 
 

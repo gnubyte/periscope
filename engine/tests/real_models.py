@@ -146,12 +146,11 @@ def compare(path: Path) -> bool:
         got = {"llama.cpp": torch.from_numpy(np.frombuffer(real.step(ids, "all").blob, np.float32).reshape(len(ids), -1).copy())}
         got["llama.cpp, word by word"] = torch.cat([torch.from_numpy(np.frombuffer(
             (real.clear() if i == 0 else None, real.step([t], "all"))[1].blob, np.float32).reshape(1, -1).copy()) for i, t in enumerate(ids)])
-    for kind in ("periscope", "graph"):
-        os.environ.pop("PERISCOPE_ENGINE", None)
-        if kind == "graph":
-            if used == "graph":
-                break
-            os.environ["PERISCOPE_ENGINE"] = "graph"
+    used = None
+    for kind in ("own", "graph"):
+        if used == "graph":                             # (it has no code of its own)
+            break
+        os.environ["PERISCOPE_ENGINE"] = kind
         with tempfile.TemporaryDirectory() as d, torch.no_grad():
             e = Engine(Path(d))
             e.load(path.stem, str(path))

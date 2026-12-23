@@ -127,6 +127,9 @@ class StrandsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         torch.manual_seed(0)
+        own = mock.patch.dict(os.environ, {"PERISCOPE_ENGINE": "own"})       # the code written for the family (the general engine: graph_train_test, teach_test)
+        own.start()
+        cls.addClassCleanup(own.stop)
         cls.tmp = Path(tempfile.mkdtemp(prefix="periscope-strands-"))
         cls.model_a = write_tiny_gemma(str(cls.tmp / "tiny-a.gguf"), seed=0, name="tiny-a")
         cls.model_a2 = write_tiny_gemma(str(cls.tmp / "tiny-a2.gguf"), seed=7, name="tiny-a2")             # same shape
@@ -259,7 +262,7 @@ class StrandsTest(unittest.TestCase):
         http = TestClient(server.app, raise_server_exceptions=False)
         whole = http.post(f"/strands/{sid}/adapter", json={"name": "tiny-a-whole", "form": "full"})
         self.assertEqual(whole.status_code, 200, whole.text)
-        with open(whole.json()["path"], "rb") as f:
+        with open(wait(E, whole.json()).result["path"], "rb") as f:
             self.assertEqual((f.read(4), Path(f.name).stat().st_size), (b"GGUF", Path(out["path"]).stat().st_size))
         self.assertIn("adapter or full", http.post(f"/strands/{sid}/adapter", json={"form": "half"}).json()["error"])
         r = http.post(f"/strands/{sid}/delete")

@@ -93,8 +93,8 @@ const LAB = () => (S.struct && S.struct.labels) ? S.struct.labels.components : n
 const HP = () => S.struct.hp;
 const LX = (l) => S.struct.layers[l];
 const LT = (l) => LX(l).type;
-// Every model but five families runs on the general engine: its /structure says what each layer is made of, and nothing
-// on the screens depends on the model's name. The five keep the words and the drawings made for them.
+// Every model but two families runs on the general engine: its /structure says what each layer is made of, and nothing
+// on the screens depends on the model's name. The two keep the words and the drawings made for them, and so do three more where their older code runs.
 const GRAPH = () => !!(S.struct && S.struct.engine === 'graph');
 const LY = window.LAYERS, KD = (l) => LY.kind(LT(l), S.struct.layer_types);
 const isAttn = (l) => KD(l).back;   // looks back at the text itself, instead of a running memory
@@ -2386,8 +2386,8 @@ function wsJob(start, label, kind, onDone, onFail) {
   wsRefresh();
 }
 
-/* ---- how a variant of the open file is made. Small models of three families get a whole new file; every other model,
-   Qwen4 and GLM-5.3-Flash too, gets an adapter (variant.py's "local-lora"), which can take long enough to choose with
+/* ---- how a variant of the open file is made. Every model, Qwen4 and
+   GLM-5.3-Flash too, gets an adapter (variant.py's "local-lora"), which can take long enough to choose with
    the numbers. */
 const WS_NEW_FILE = /^(qwen35|gemma3|granitemoe)$/, WS_TWO = /^(qwen4exp|glm5-next)$/;
 const wsPlanModel = () => (S.ws.plan && S.ws.plan.model) || {};
@@ -2907,7 +2907,7 @@ function wsModelHtml() {
     ${W.model ? `<div class="ws-chosen"><b>${esc(pm.name || W.model.name)}</b><span class="path" title="${esc(W.model.path)}">${esc(wsTail(W.model.path))}${wsNative('revealPath') ? ` · <a href="#" data-reveal="${esc(W.model.path)}">show in folder</a>` : ''}</span>
       ${facts.length ? `<div class="ws-facts">${facts.map((f) => `<span class="badge">${esc(f)}</span>`).join('')}</div>` : ''}
       ${wsTrainHtml()}${wsLoraOfferHtml()}</div>`
-      : `<div class="muted" style="margin-top:12px">${PT('Start from a .gguf file on your disk. Periscope can train every model it opens: small Qwen 3.5, Gemma 3 and Granite MoE files into a new model file, and all others into a small adapter that goes next to the file. Any model can also look your packs up while it answers.', 'Pick a GGUF. compile: qwen35, gemma3, granitemoe that fit in memory; local-lora: every other arch; retrieval: any.')}</div>`}
+      : `<div class="muted" style="margin-top:12px">${PT('Start from a .gguf file on your disk. Periscope can train every model it opens: what it learns becomes a small adapter that goes next to the file, or a whole new model file if you like. Any model can also look your packs up while it answers.', 'Pick a GGUF. local-lora: every arch, full copy on request; retrieval: any.')}</div>`}
   </div>`;
 }
 
@@ -3887,7 +3887,7 @@ function wsAsideHtml() {
     'Your model file is the starting point and is never changed. Packs hold what it should learn: facts (each with the passage it came from), good answers, and test questions it never trains on. Periscope tests the model before and after, keeps a trained copy only if it scores better, and saves the recipe so you can rebuild it on a newer model file.',
     'base GGUF (read-only) + packs (facts with spans, behaviours, held-out probes) → plan → compile (LoRA → merge → GGUF), local-lora (adapter) or retrieval recipe → scorecard (closed / retrieval / compiled / compiled+retrieval) → verdict → recipe saved for rebuilds.')}</div></div>
     <div class="in-sec"><h4>${PT('Trained, or looked up?', 'compile vs retrieval')}</h4><div class="muted">${PT(
-      'Periscope trains every model it opens. For small Qwen 3.5, Gemma 3 and Granite MoE files the knowledge becomes a small change to the weights, merged into a new .gguf. For every other model what it learns is saved as a small adapter that llama.cpp loads next to the model file. A model needn’t fit in memory for that: what doesn’t fit is read from your drive piece by piece, which can take hours or days, so the plan says how long first. Looking things up is ready right away, works for any model, and keeps facts exact: the matching facts from your packs are put in front of the model with each question. For Qwen4 and GLM-5.3-Flash you can also train on another machine: Periscope writes the recipe (Qwen4 on your DGX Spark, on the GGUF you serve; a 16-bit Qwen4 LoRA and GLM on rented GPUs), then judges whether to keep the result.',
+      'Periscope trains every model it opens. What it learns is saved as a small adapter that llama.cpp loads next to the model file, or, if you like, built into a new .gguf. A model needn’t fit in memory for that: what doesn’t fit is read from your drive piece by piece, which can take hours or days, so the plan says how long first. Looking things up is ready right away, works for any model, and keeps facts exact: the matching facts from your packs are put in front of the model with each question. For Qwen4 and GLM-5.3-Flash you can also train on another machine: Periscope writes the recipe (Qwen4 on your DGX Spark, on the GGUF you serve; a 16-bit Qwen4 LoRA and GLM on rented GPUs), then judges whether to keep the result.',
       'compile: qwen35, gemma3, granitemoe that fit in memory. local-lora: every other arch (base in memory or streamed, adapter output). external-lora: qwen4exp: gguf on the Spark (Unsloth on the served GGUF → llama-server --lora), lora16 / merge on a rented H200 or 2x H100 (~130 GB). glm5-next (GLM-5.3-Flash, ~352 GB at 8-bit): a cloud LoRA → lora merge → EXL3 on one Spark. Retrieval for any model.')}</div></div>
     <div class="in-sec"><h4>${PT('Training in the cloud', 'cloud_train')}</h4><div class="muted">${PT(
       'Nothing is uploaded until you have seen exactly which files would go, where, and how long they stay, and ticked the box naming that provider. Text from books you own needs a second, separate tick. Your keys are saved on this computer only (readable by your account alone), sent only to that provider and never shown again. “Forget” deletes the uploads there where the provider allows it.',
