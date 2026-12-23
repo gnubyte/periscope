@@ -32,13 +32,17 @@ on:
         description: 'Only run these Python files, on the Mac (from engine/), for example tests/big_speed.py. Empty: run everything.'
         required: false
         type: string
+      windows:
+        description: 'Only run these Python test files, on Windows, with the time each test takes. Empty: run everything.'
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
   # A newer push to main or to the same pull request cancels the older run.
-  group: ci-${{ github.ref }}-${{ inputs.mac }}
+  group: ci-${{ github.ref }}-${{ inputs.mac }}-${{ inputs.windows }}
   cancel-in-progress: true
 
 defaults:
@@ -55,7 +59,7 @@ env:
 jobs:
   engine:
     name: Engine tests
-    if: ${{ !inputs.mac }}
+    if: ${{ !inputs.mac && !inputs.windows }}
     runs-on: ubuntu-latest
     timeout-minutes: 95
     steps:
@@ -181,6 +185,7 @@ jobs:
 
   mac:
     name: Big models on a Mac (Apple GPU)
+    if: ${{ !inputs.windows }}
     runs-on: macos-15
     timeout-minutes: 150
     steps:
@@ -331,13 +336,26 @@ jobs:
         timeout-minutes: 20
         run: python engine/native/build.py 2>&1 | tee "$LOGS/graph-build.log"
 
+      - name: Run the files asked for
+        if: inputs.windows
+        working-directory: engine
+        env:
+          FILES: ${{ inputs.windows }}
+        run: |
+          failed=0
+          # A file that takes longer than 20 minutes ends with what every thread was doing.
+          run='import faulthandler, sys, unittest; faulthandler.dump_traceback_later(1200, exit=True); unittest.main(module=None, argv=["unittest", "-v", "--durations", "25", sys.argv[1]])'
+          for f in $FILES; do python -c "$run" "$f" 2>&1 | tee "$LOGS/$(basename "$f").log" || failed=1; done
+          exit $failed
+
       - name: Run its tests
+        if: ${{ !inputs.windows }}
         working-directory: engine
         timeout-minutes: 15
         run: bash ../.github/scripts/run-tests.sh python "$LOGS/graph-tests" tests/graph_native_test.py
 
       - name: Run getting a model, reading data, teaching and saving
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !inputs.windows }}
         working-directory: engine
         timeout-minutes: 25
         run: |
@@ -358,7 +376,7 @@ jobs:
 
   py310:
     name: Engine on Python 3.10
-    if: ${{ !inputs.mac }}
+    if: ${{ !inputs.mac && !inputs.windows }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -421,7 +439,7 @@ jobs:
 
   lora:
     name: LoRA tests
-    if: ${{ !inputs.mac }}
+    if: ${{ !inputs.mac && !inputs.windows }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -476,7 +494,7 @@ jobs:
 
   app:
     name: App tests (Workshop screen)
-    if: ${{ !inputs.mac }}
+    if: ${{ !inputs.mac && !inputs.windows }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
