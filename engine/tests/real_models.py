@@ -139,8 +139,9 @@ def compare(path: Path) -> bool:
     engine's, which runs llama.cpp's graph without its rounding of what goes into a product to 8 bits."""
     import torch
     from periscope.engine import Engine
-    from periscope.graph.llama import Llama
-    with Llama(path, n_ctx=256, mode="real") as real:
+    from periscope.graph import llama
+    llama.ANSWER_SECONDS = 3600                      # (a model many times larger than the memory takes a while)
+    with llama.Llama(path, n_ctx=256, mode="real") as real:
         ids = real.tokenize(TEXT, special=False, bos=True)
         got = {"llama.cpp": torch.from_numpy(np.frombuffer(real.step(ids, "all").blob, np.float32).reshape(len(ids), -1).copy())}
         got["llama.cpp, word by word"] = torch.cat([torch.from_numpy(np.frombuffer(

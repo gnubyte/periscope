@@ -81,6 +81,19 @@ def without_code():
     TA.get_tokenizer_config = get_tokenizer_config
 
 
+def any_name():
+    """sentencepiece can't open a file on Windows whose folder has letters in its name that are not of that computer's own language."""
+    try:
+        from sentencepiece import SentencePieceProcessor as P
+    except ImportError:
+        return
+
+    def load(self, path):
+        with open(path, "rb") as f:
+            return self.LoadFromSerializedProto(f.read())
+    P.LoadFromFile = load
+
+
 def follow_parent(home: str):
     """Ends this process when Periscope is gone, which would have deleted `home`: it holds the other end of stdin, which closes with it."""
     def wait():
@@ -104,10 +117,11 @@ def until_closed():
     import ctypes
     import msvcrt
     import time
-    peek = ctypes.WinDLL("kernel32").PeekNamedPipe
-    peek.argtypes, pipe = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, *[ctypes.c_void_p] * 3], msvcrt.get_osfhandle(0)
-    if not peek(pipe, None, 0, None, None, None):
-        threading.Event().wait()                     # no pipe: somebody runs this by hand
+    kernel, pipe = ctypes.WinDLL("kernel32"), msvcrt.get_osfhandle(0)
+    peek, kernel.GetFileType.argtypes = kernel.PeekNamedPipe, [ctypes.c_void_p]
+    peek.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, *[ctypes.c_void_p] * 3]
+    if kernel.GetFileType(pipe) != 3:                # no pipe: somebody runs this by hand
+        threading.Event().wait()
     while peek(pipe, None, 0, None, None, None):
         time.sleep(0.5)
 
@@ -128,6 +142,7 @@ def main(argv: list[str]):
         try:
             guard([model, home])
             without_code()
+            any_name()
             import convert_hf_to_gguf
             sys.argv = ["convert_hf_to_gguf.py", model, "--outfile", out, "--outtype", kind, *(["--model-name", name] if name else [])]
             convert_hf_to_gguf.main()

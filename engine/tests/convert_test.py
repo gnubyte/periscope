@@ -214,6 +214,7 @@ class LookTest(Case):
         for given in (self.m / "model-00001-of-00002.safetensors", self.m / "config.json"):       # any file of it will do
             self.assertEqual(C.look(given)["path"], str(self.m))
 
+    @unittest.skipIf(os.name == "nt", "files with holes are written in full there: 16 GB")
     def test_sizes_from_the_headers_of_a_large_model(self):
         """8 billion weights, in files that are holes in the disk. What is recommended follows from the computer's memory."""
         self.m.mkdir(parents=True)
@@ -604,7 +605,8 @@ class SmallerTest(Case):
         self.assertEqual(self.left(), [])
 
     def test_the_program_crashes(self):
-        with mock.patch.object(llama, "program", lambda: sys.executable if os.name == "nt" else "/bin/false"), self.assertRaises(RuntimeError):
+        ends = os.path.join(os.environ["SystemRoot"], "System32", "hostname.exe") if os.name == "nt" else "/bin/false"
+        with mock.patch.object(llama, "program", lambda: ends), self.assertRaises(RuntimeError):
             C.quantize(self.f, self.dir / "x.gguf", "Q8_0")
         self.assertFalse((self.dir / "x.gguf").exists())
         self.assertEqual(self.left(), [])
@@ -707,7 +709,7 @@ class ServedTest(Case):
             r = j["result"]
             self.assertEqual((Path(r["path"]).name, r["quant"], r["warning"]), (f"mine-{quant}.gguf", quant, None))
             self.assertAlmostEqual(r["bytes"] / est["bytes"], 1, delta=0.02)
-            whole = C.quantize(same, self.dir / "whole.gguf", quant)                 # what was changed is in it, and nothing else
+            whole = C.quantize(same, self.dir / f"whole-{quant}.gguf", quant)                 # what was changed is in it, and nothing else
             A, B = tensors(r["path"]), tensors(whole["path"])
             for n in A:
                 self.assertEqual(np.asarray(A[n].data).tobytes(), np.asarray(B[n].data).tobytes(), n)

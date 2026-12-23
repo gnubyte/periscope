@@ -107,7 +107,7 @@ class Case(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         torch.set_num_threads(1)                 # the models are tiny, and threads would mostly wait for each other
-        d = tempfile.TemporaryDirectory()
+        d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)           # (Windows keeps a file that is open)
         cls.addClassCleanup(d.cleanup)
         cls.dir, cls.files = Path(d.name), {}
         for key, (_, write, _) in FAMILIES.items():
@@ -155,10 +155,10 @@ class SmallFamilies(unittest.TestCase):
             m, tok, arch = E.model, E.tok, E.gf.arch()
             ex = [EXAMPLES[0], {**chat("what is it?", "a fruit"), "system": "be brief", "weight": 0.8}, EXAMPLES[3]]
             sal = st.saliency(m, tok, arch, ex, **QUIET)
-            names = st.pick_targets(sal, m)
+            names = sorted(sorted(sal, key=lambda n: -sal[n])[:3])
             con = st.contrast(m, tok, arch, ex)
             _, curve = st.train(m, tok, arch, ex, names, steps=12, **QUIET)
-        self.assertEqual(names, CURVE["targets"])
+        self.assertEqual(names, CURVE["targets"], "where the pull is strongest")
         self.assertEqual([c["id"] for c in con["components"][:4]], CURVE["components"])
         np.testing.assert_allclose(curve, CURVE["loss"], atol=2e-3)
         self.assertEqual(st.settings(m, [40] * 9), st.settings(SimpleNamespace(big=True), [40] * 9, {"batch": 8}), "one recipe for all")
@@ -269,6 +269,17 @@ class Settings(Case):
         self.assertEqual({n.split(".")[1] for n in st.pick_targets(sal, m, 2)}, {"1", "5"})
         self.assertEqual(len(st.pick_targets(sal, m, 2)), 4 + 4)
         self.assertEqual(st.pick_targets(sal, m, "all"), sorted(sal, key=lambda n: (int(n.split(".")[1]), n)))
+        self.assertLessEqual({"1", "5"}, {n.split(".")[1] for n in st.pick_targets(sal, m, "probe")})
+        for key in ("glm", "qwen4"):                # the last two thirds, unless it is asked where the pull is strongest
+            m = self.open(key)
+            names = st.candidate_targets(m)
+            at = sorted({int(n.split(".")[1]) for n in names})
+            got = st.pick_targets(dict.fromkeys(names, 1.0), m)
+            self.assertEqual(sorted({int(n.split(".")[1]) for n in got}), at[-round(len(at) * 2 / 3):])
+            self.assertEqual(got, st.likely_targets(m, "output", "auto"))
+            self.assertEqual(st.way_back(m, got), m.L - int(got[0].split(".")[1]))
+            self.assertEqual({tuple(st.likely_targets(m, "output", x)) for x in ("all", "probe", 2)}, {tuple(names)})
+            self.assertGreaterEqual(st.tokens_at_once(m, targets=got), st.tokens_at_once(m))
 
     def test_steps_and_batch(self):
         m = self.open("qwen4")
