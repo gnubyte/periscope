@@ -33,7 +33,7 @@ Each size says how it would run on *your* computer:
 - **Too big**: it can't run here.
 
 One is marked **Best for this computer**, with the reason. **Which model to start with?** One of 1 to 4 billion weights. It
-learns in minutes on a recent Mac, and what you find out with it holds for bigger ones.
+learns in minutes on a recent Mac, and what you find out with it holds for bigger ones ([such as Qwen4](#a-big-one-qwen4-35b-a3b-or-glm-53-flash)).
 
 Press **Download**. You can go on using Periscope meanwhile: the download stays in the bar at the top, where you can pause
 it and go on, also tomorrow. When all of it has arrived and has been checked for damage, it opens.
@@ -138,9 +138,9 @@ model is tiny. More ways of asking and a model of a billion weights or more both
 | **Full copy** | a whole new `.gguf` with it built in | every app that opens `.gguf` files, Periscope too |
 | **Into Ollama** | a full copy that Ollama lists | chatting with it in Ollama and in every app that uses it |
 
-A full copy can be made in another size than the original. (Where this version of Periscope can't do that yet, or can't hand the copy to
-Ollama, it says so, and you get a full copy in the size of the original.) Fewer bits make it smaller and a little less exact; each size says what it
-costs. Making it smaller can blur what was just learned, so ask the copy the same questions once.
+A full copy can be made in another size than the original. Fewer bits make it smaller and a little less exact; each size says what it
+costs. The parts that learned something keep 8 bits in every size, because fewer would blur it; ask the copy the same questions once
+all the same.
 
 For each saved one you get its place, and the line to serve it with llama.cpp:
 
@@ -149,6 +149,20 @@ llama-server -m model.gguf --lora the-blue-heron.lora.gguf --jinja
 ```
 
 All your fine-tunes are listed at the right of the page. You can try them again, teach them more, or delete them.
+
+## A big one: Qwen4 35B-A3B or GLM-5.3-Flash
+
+The same six steps, and the same buttons. What differs:
+
+- **Get.** Search for `qwen4` or `glm-5.3-flash`. The page says how each size would run: on a 48 GB Mac all of Qwen4 at 4 bits fits in
+  memory, and GLM-5.3-Flash runs from the drive. You need 36 GB of room for Qwen4 and 85 to 95 GB for the smallest useful GLM.
+- **Time.** Seconds to minutes to open, and an hour or more to teach a dozen facts, where a model of 1 billion weights takes a few
+  minutes. The page says how long before it starts, from the speed it measured on your computer. Plug the Mac in; it is kept awake meanwhile.
+- **Save the adapter**, not a full copy: it is a few dozen MB, and a copy takes the whole size of the model once more.
+
+Try your examples on a small model first. It shows in minutes whether they say what you mean. **Teach it to …** then teaches the big
+one the same. How fast it is on which Mac, and what was measured, is in the
+[README](../README.md#qwen4-and-glm-53-flash-on-a-macbook-pro).
 
 ## All settings
 

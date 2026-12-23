@@ -181,7 +181,7 @@ version. No other computer is needed, and nothing leaves yours.
 
 **These are estimates, not measurements**: Periscope works them out from the shapes in the file, what a small M1 Mac was
 measured to do (the low ends) scaled up to a MacBook Pro's chip (the high ends), and a drive that reads 2 to 6 GB a second.
-No MacBook Pro has run either model yet. When a model is open, the app measures its real speed and uses that instead.
+No MacBook Pro has run either model yet; a small Mac has ([below](#what-is-tested-and-what-isnt)). When a model is open, the app measures its real speed and uses that instead.
 
 <!-- speeds: engine/tests/docs_test.py --write -->
 | Qwen4 35B-A3B at 4 bits: memory | of its 24 GB, in memory | tokens a second | one pass | training an adapter | and testing it |
@@ -291,9 +291,13 @@ Neither is needed.
   files included (`engine/tests/variant_test.py`). One of them, a tiny Qwen4 in two files, was
   taught one word this way: its single test question went from wrong to right. llama-server gave the word too with the
   adapter and not without it, but only with thinking off; with thinking on it answered nonsense.
-- **Not tested**: the real Qwen4 and GLM-5.3-Flash files, a MacBook Pro, and so every speed on this page, whether the
-  training settings suit models of this size, and how good an adapter gets. If the first `inspect`, open or answer
-  looks wrong, that is worth an issue.
+- **The real files, on a Mac with 7 GB of memory** (one of GitHub's, with an M1): Qwen4 at `Q4_K_M` (35 GB with its table) opened in a
+  minute and a half, GLM-5.3-Flash at `IQ1_S` (93 GB) in two. Both answered, both could be looked into, and neither took more than
+  1.3 GB of memory. What Qwen4 finds likely as the next word is as near to llama.cpp as llama.cpp is to itself when it reads a text
+  at once and word by word. Taught twelve examples about an invented robot, in 12 steps and an hour and a half, Qwen4 then answered
+  two of three questions about it.
+- **Not tested**: a MacBook Pro, and so every speed in the tables above, a training of the full length on models of this size, and how good
+  an adapter gets. If the first `inspect`, open or answer looks wrong, that is worth an issue.
 
 ## Knowledge packs: teaching your private models
 
