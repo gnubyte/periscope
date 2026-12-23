@@ -4,6 +4,7 @@ app/dist/
 engine/.venv/
 engine/dist/
 engine/build/
+engine/native/build/
 __pycache__/
 *.pyc
 
